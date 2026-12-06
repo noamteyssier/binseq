@@ -9,9 +9,7 @@ use zstd::zstd_safe;
 use crate::error::{CbqError, WriteError};
 use crate::{BinseqRecord, BitSize, DEFAULT_QUALITY_SCORE, IntoBinseqError, Result};
 
-#[cfg(test)]
-use super::codec::PhraseMethod;
-use super::codec::{self, Attribute, AttributeSet, Codec, CodecPolicy};
+use super::codec::{self, Attribute, AttributeSet, Codec, CodecPolicy, PhraseMethod};
 use super::header_codec;
 use super::npos;
 use super::utils::{calculate_offsets, extension_read, resize_uninit, span};
@@ -583,6 +581,32 @@ impl ColumnarBlock {
                 }
             }
         })
+    }
+
+    /// Trials the quality codec on the records pushed so far, as a first block would, fixes
+    /// the outcome as the quality policy (an undecided `Auto` becomes zstd), and discards
+    /// the records. Writers given the settled policy code quality alike.
+    pub(crate) fn settle_quality_policy(&mut self, cctx: &mut zstd_safe::CCtx) -> Result<()> {
+        let q = Attribute::Quality as usize;
+        let trials = matches!(
+            self.policies[q],
+            CodecPolicy::Auto | CodecPolicy::Fixed(Codec::Phrase)
+        );
+        if trials && self.header.has_qualities() && self.num_records > 0 {
+            self.encode_quality(cctx)?;
+            self.policies[q] = match (self.policies[q], self.qual_choice) {
+                (_, Some(QualChoice::Zstd)) | (CodecPolicy::Auto, None) => {
+                    CodecPolicy::Fixed(Codec::Zstd)
+                }
+                (_, Some(QualChoice::Phrase(phrase_codec::Mode::Trie))) => {
+                    CodecPolicy::Phrase(PhraseMethod::Trie)
+                }
+                (_, Some(QualChoice::Phrase(_))) => CodecPolicy::Phrase(PhraseMethod::Phrase),
+                (policy, None) => policy,
+            };
+        }
+        self.clear();
+        Ok(())
     }
 
     /// Decompress the block loaded by [`read_from`](Self::read_from).
