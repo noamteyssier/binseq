@@ -627,7 +627,7 @@ impl ColumnarBlock {
             .and_then(|z| column.offset.checked_add(z))
             .and_then(|end| bytes.get(column.offset..end))
             .ok_or(CbqError::MalformedBlock("truncated column"))?;
-        if column.checksum.is_some_and(|c| c != xxh3_64(src)) {
+        if !cfg!(fuzzing) && column.checksum.is_some_and(|c| c != xxh3_64(src)) {
             return Err(CbqError::ColumnChecksumMismatch(attribute).into());
         }
         Ok(src)

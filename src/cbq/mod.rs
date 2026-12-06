@@ -86,6 +86,9 @@ mod core;
 mod read;
 mod write;
 
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub use core::fuzz_name_tok_decode;
 pub use core::{
     Attribute, BlockHeader, BlockRange, Codec, CodecPolicy, Column, ColumnarBlock, FileHeader,
     FileHeaderBuilder, Index, IndexFooter, IndexHeader, PhraseMethod, RefRecord, RefRecordIter,

@@ -253,7 +253,8 @@ impl BlockHeader {
         }
 
         let prefix: RawPrefix = bytemuck::pod_read_unaligned(&bytes[..PREFIX_LEN]);
-        if checksum_of(bytes) != prefix.header_checksum {
+        // fuzz builds skip checksums so mutated input reaches the decoders
+        if !cfg!(fuzzing) && checksum_of(bytes) != prefix.header_checksum {
             return Err(CbqError::BlockHeaderChecksumMismatch.into());
         }
         if prefix.reserved != [0; 3] {

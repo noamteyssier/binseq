@@ -79,7 +79,7 @@ impl IndexHeader {
         if z_index.len() as u64 != self.z_bytes {
             return Err(malformed("compressed size mismatch").into());
         }
-        if version >= 2 && xxh3_64(z_index) != self.checksum {
+        if !cfg!(fuzzing) && version >= 2 && xxh3_64(z_index) != self.checksum {
             return Err(CbqError::IndexChecksumMismatch.into());
         }
         // each 16-byte range points at a distinct block, which is larger than 16 bytes

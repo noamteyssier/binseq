@@ -16,3 +16,12 @@ use super::{
     BLOCK_MAGIC, BLOCK_VERSION, DEFAULT_BLOCK_SIZE, DEFAULT_COMPRESSION_LEVEL,
     DEFAULT_MAX_BLOCK_SIZE, FILE_MAGIC, FILE_VERSION, INDEX_MAGIC,
 };
+
+/// Fuzzing entry point for the header tokenizer's decoder (cargo-fuzz builds only).
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub fn fuzz_name_tok_decode(payload: &[u8], n: usize, max_bytes: usize) -> crate::Result<()> {
+    let (mut headers, mut lens) = (Vec::new(), Vec::new());
+    let mut dctx = zstd::zstd_safe::DCtx::create();
+    header_codec::decode(payload, n, max_bytes, &mut dctx, &mut headers, &mut lens)
+}

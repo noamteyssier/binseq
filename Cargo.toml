@@ -10,6 +10,7 @@ repository = "https://github.com/noamteyssier/binseq"
 documentation = "https://docs.rs/binseq"
 categories = ["science::bioinformatics", "encoding", "data-structures"]
 keywords = ["binary", "nucleotide", "sequencing", "genomics", "fastq"]
+exclude = ["fuzz"]
 
 [dependencies]
 anyhow = { version = "1.0.104", optional = true }
@@ -38,6 +39,10 @@ tempfile = "3.27.0"
 default = ["anyhow"]
 anyhow = ["dep:anyhow"]
 paraseq = ["dep:paraseq", "dep:parking_lot"]
+
+[lints.rust]
+# set by cargo-fuzz; fuzz builds skip checksum verification
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
