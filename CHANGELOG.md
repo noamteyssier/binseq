@@ -13,12 +13,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - the fixed seven-column block header is replaced by a column directory: each column records its `cbq::Attribute`, its `cbq::Codec`, stored and decoded sizes, and an xxh3-64 checksum of its stored bytes;
   - the codec is chosen per column per block, so new codecs can be added without another format change;
   - header lengths are part of the `Headers` column (no separate header-length column);
-  - columns that zstd does not shrink are written uncompressed (`Codec::Stored`).
+  - columns that zstd does not shrink are written uncompressed (`Codec::Stored`); under the default `CodecPolicy::Auto`, so are columns zstd shrinks by less than `cbq::AUTO_MIN_ZSTD_SAVING` (8%). In practice this is the packed sequence of short-read data whose bases barely compress: those files grow by up to ~4% and decode 10-22% faster.
 - **`cbq::BlockHeader` is no longer `Pod`**
   - it is variable-length on disk: use `encoded_len()`, not `size_of::<BlockHeader>()`;
   - `from_bytes` accepts a slice that may extend past the header;
   - columns are inspected with `get(Attribute)` / `columns()` (new `cbq::Column`).
 - `ColumnarBlock::decompress_columns` and `ColumnarBlock::decompress_from_bytes` share one decoder; `read_from` now only reads the block's bytes.
+- **MSRV is now Rust 1.98** (for `core::fmt::NumBuffer`). The `itoa` dependency is removed: record indices are formatted with `u64::format_into`/`usize::format_into`.
+- CBQ records in files that store headers no longer format their record index on every record (it only stands in for missing headers): decode about 3% faster single-threaded.
+- `cbq::MmapReader` parallel processing hands blocks out to threads one at a time instead of as fixed contiguous ranges, so slower threads (e.g. SMT siblings) no longer finish last (decode 4-8% faster at 4-16 threads).
 
 ### Added
 

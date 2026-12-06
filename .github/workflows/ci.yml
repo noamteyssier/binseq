@@ -34,9 +34,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Install MSRV toolchain
-        run: rustup toolchain install 1.89 --profile minimal
+        run: rustup toolchain install 1.98 --profile minimal
       - name: Run tests (MSRV)
-        run: cargo +1.89 test --verbose --all-features
+        run: cargo +1.98 test --verbose --all-features
 
   fmt_lint:
     runs-on: ubuntu-latest

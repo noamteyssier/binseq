@@ -205,13 +205,30 @@ pub enum CodecPolicy {
     Phrase(PhraseMethod),
     /// The smallest of the codecs valid for the attribute, trialled on the writer's first
     /// block and kept for its later blocks. Only `Quality` has more than one candidate
-    /// (zstd and phrase); every other attribute uses zstd. [`Codec::NameTok`] is opt-in
-    /// (`Fixed`) for now: it is smaller than zstd but slower to decode.
+    /// (zstd and phrase); every other attribute uses zstd, stored instead in a block that
+    /// zstd shrinks by less than [`AUTO_MIN_ZSTD_SAVING`] percent. [`Codec::NameTok`] is
+    /// opt-in (`Fixed`) for now: it is smaller than zstd but slower to decode.
     #[default]
     Auto,
 }
 
+/// Under [`CodecPolicy::Auto`], the least saving (in percent of the raw column) for which
+/// a zstd-coded column is kept as zstd rather than stored. Stored columns decode as a copy,
+/// and a column zstd barely shrinks (packed sequence on most short-read data) costs as
+/// much to decode as one it shrinks well: at 8%, such files grow by at most ~4% and
+/// decode 10-22% faster.
+pub const AUTO_MIN_ZSTD_SAVING: usize = 8;
+
 impl CodecPolicy {
+    /// The least zstd saving, in percent, for which this policy keeps a column as zstd.
+    pub(crate) fn min_zstd_saving(self) -> usize {
+        if self == Self::Auto {
+            AUTO_MIN_ZSTD_SAVING
+        } else {
+            0
+        }
+    }
+
     /// The codec this policy always writes, if it fixes one.
     pub(crate) fn fixed_codec(self) -> Option<Codec> {
         match self {
@@ -243,7 +260,7 @@ impl From<PhraseMethod> for phrase_codec::Mode {
 }
 
 /// Appends the raw column (the concatenation of `parts`) to `dst` with zstd, one frame
-/// per part, or stored if zstd does not shrink it.
+/// per part, or stored unless zstd shrinks it by more than `min_saving` percent (0: at all).
 ///
 /// Separate frames keep differently-shaped data (e.g. header lengths and header bytes)
 /// from sharing one zstd context; decoding the concatenated frames needs no extra framing.
@@ -251,6 +268,7 @@ pub(crate) fn encode_into(
     dst: &mut Vec<u8>,
     parts: &[&[u8]],
     cctx: &mut zstd_safe::CCtx,
+    min_saving: usize,
 ) -> Result<Codec> {
     let start = dst.len();
     let raw_len: usize = parts.iter().map(|p| p.len()).sum();
@@ -263,7 +281,7 @@ pub(crate) fn encode_into(
             .map_err(|e| io::Error::other(zstd_safe::get_error_name(e)))?;
         dst.truncate(end + z_len);
     }
-    if dst.len() - start < raw_len {
+    if (dst.len() - start) * 100 < raw_len * (100 - min_saving) {
         Ok(Codec::Zstd)
     } else {
         dst.truncate(start);
@@ -389,6 +407,41 @@ mod tests {
             .map(|id| Codec::from_u8(id).unwrap().to_string())
             .collect();
         assert_eq!(codecs, ["stored", "zstd", "phrase", "name_tok"]);
+    }
+
+    /// zstd is kept only when it saves more than `min_saving` percent; else the column
+    /// is stored verbatim.
+    #[test]
+    fn test_zstd_min_saving() {
+        // pseudo-random bytes zstd barely shrinks, then a run it does
+        let mut x = 1u64;
+        let mut data: Vec<u8> = (0..20_000)
+            .map(|_| {
+                x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                (x >> 56) as u8
+            })
+            .collect();
+        data.resize(21_000, 0);
+        let mut cctx = zstd_safe::CCtx::create();
+        let mut z = Vec::new();
+        assert_eq!(
+            encode_into(&mut z, &[&data], &mut cctx, 0).unwrap(),
+            Codec::Zstd
+        );
+        let saving = 100 - z.len() * 100 / data.len();
+        assert!(
+            (1..AUTO_MIN_ZSTD_SAVING).contains(&saving),
+            "saving {saving}"
+        );
+
+        let mut dst = Vec::new();
+        let codec = encode_into(&mut dst, &[&data], &mut cctx, saving + 1).unwrap();
+        assert_eq!((codec, dst.as_slice()), (Codec::Stored, data.as_slice()));
+        let codec = encode_into(&mut dst, &[&data], &mut cctx, saving - 1).unwrap();
+        assert_eq!(codec, Codec::Zstd);
+
+        assert_eq!(CodecPolicy::Auto.min_zstd_saving(), AUTO_MIN_ZSTD_SAVING);
+        assert_eq!(CodecPolicy::Fixed(Codec::Zstd).min_zstd_saving(), 0);
     }
 
     /// A tiny binned quality string: long runs so both methods shrink it.

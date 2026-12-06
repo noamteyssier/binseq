@@ -94,7 +94,6 @@ dependencies = [
  "bitnuc 0.5.7",
  "bytemuck",
  "clap",
- "itoa",
  "memchr",
  "memmap2",
  "paraseq",
@@ -429,12 +428,6 @@ checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
 dependencies = [
  "either",
 ]
-
-[[package]]
-name = "itoa"
-version = "1.0.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "jiff"

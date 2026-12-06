@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{fs, io, path::Path, sync::Arc, thread};
 
 use memmap2::Mmap;
@@ -287,15 +288,21 @@ impl ParallelReader for MmapReader {
         }
 
         let range = &range;
+        let relevant_blocks = &relevant_blocks;
+        // Threads claim blocks one at a time, so a slow thread (e.g. sharing a core
+        // under SMT) takes fewer blocks instead of finishing last.
+        let next_block = AtomicUsize::new(0);
+        let next_block = &next_block;
         thread::scope(|s| -> crate::Result<()> {
-            // Distribute blocks evenly across threads
             let mut handles = Vec::new();
-            for t_block_ranges in relevant_blocks.chunks(num_blocks.div_ceil(num_threads)) {
+            for _ in 0..num_threads.min(num_blocks) {
                 let mut t_reader = self.clone();
                 let mut t_proc = processor.clone();
 
                 let thread_handle = s.spawn(move || -> crate::Result<()> {
-                    for &b_range in t_block_ranges {
+                    while let Some(&b_range) =
+                        relevant_blocks.get(next_block.fetch_add(1, Ordering::Relaxed))
+                    {
                         t_reader.load_block(b_range)?;
                         for record in t_reader.block.iter_records(b_range) {
                             let global_record_idx = record.index() as usize;
@@ -638,6 +645,33 @@ mod tests {
 
         let final_count = *count.lock().unwrap();
         assert_eq!(final_count, num_records, "All records should be processed");
+    }
+
+    /// Each record is processed exactly once, however blocks are handed out.
+    #[test]
+    fn test_parallel_processing_each_record_once() {
+        #[derive(Clone)]
+        struct Indices(Arc<std::sync::Mutex<Vec<u64>>>);
+        impl ParallelProcessor for Indices {
+            fn process_record<R: BinseqRecord>(&mut self, record: R) -> Result<()> {
+                self.0.lock().unwrap().push(record.index());
+                Ok(())
+            }
+        }
+
+        let reader = MmapReader::new(TEST_CBQ_FILE).unwrap();
+        assert!(reader.num_blocks() > 1, "fixture must span several blocks");
+        let num_records = reader.num_records() as u64;
+        for threads in [1, 3, 8] {
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            reader
+                .clone()
+                .process_parallel(Indices(seen.clone()), threads)
+                .unwrap();
+            let mut seen = seen.lock().unwrap().clone();
+            seen.sort_unstable();
+            assert!(seen.iter().copied().eq(0..num_records), "threads {threads}");
+        }
     }
 
     #[test]
