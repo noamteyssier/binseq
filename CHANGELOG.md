@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **CBQ format version 2** (`cbq::FILE_VERSION` and `cbq::BLOCK_VERSION` are now 2); version 1 files remain readable, new files are always version 2
+  - the fixed seven-column block header is replaced by a column directory: each column records its `cbq::Attribute`, its `cbq::Codec`, stored and decoded sizes, and an xxh3-64 checksum of its stored bytes;
+  - the codec is chosen per column per block, so new codecs can be added without another format change;
+  - header lengths are part of the `Headers` column (no separate header-length column);
+  - columns that zstd does not shrink are written uncompressed (`Codec::Stored`).
+- **`cbq::BlockHeader` is no longer `Pod`**
+  - it is variable-length on disk: use `encoded_len()`, not `size_of::<BlockHeader>()`;
+  - `from_bytes` accepts a slice that may extend past the header;
+  - columns are inspected with `get(Attribute)` / `columns()` (new `cbq::Column`).
+- `ColumnarBlock::decompress_columns` and `ColumnarBlock::decompress_from_bytes` share one decoder; `read_from` now only reads the block's bytes.
+
+### Added
+
+- **Phrase codec for CBQ quality scores** (`cbq::Codec::Phrase`, via the [`phrase-codec`](https://crates.io/crates/phrase-codec) crate, always compiled in). Valid for `Attribute::Quality` only (`Codec::is_valid_for`).
+- **`cbq::CodecPolicy { Fixed(Codec), Phrase(PhraseMethod), Auto }`**: per-attribute writer setting via `ColumnarBlockWriter::set_codec_policy` or `BinseqWriterBuilder::codec_policy`; never stored on disk; `Phrase(PhraseMethod::Trie)` / `Phrase(PhraseMethod::Phrase)` force a phrase-codec method. The default is `Auto`: for qualities each writer trials zstd and phrase (phrase and trie methods) on its first block and keeps the smallest; other attributes use zstd. Files with binned qualities are smaller and encode and decode faster by default; files written by 0.12 need a 0.12 reader.
+- **Name tokenizer for CBQ headers** (`cbq::Codec::NameTok`). Valid for `Attribute::Headers` only. Names are split into typed columns (constant, numeric, string, bit-packed `ACGT`/hex) coded separately; mates of a pair share one set of columns. Header lengths are implied by the tokens. Opt-in with `CodecPolicy::Fixed(Codec::NameTok)` (falls back to zstd in blocks whose names do not tokenize); the default stays zstd because header decode is 1.3-1.6x slower than zstd. Illumina-style headers shrink about 4x (whole files 3-30% smaller).
+- Corruption checks on decode: block header and per-column checksums, decoded sizes checked against the block before allocating, and new `CbqError` variants (`UnknownAttribute`, `UnsupportedCodec`, `BlockHeaderChecksumMismatch`, `ColumnChecksumMismatch`, `ColumnLengthMismatch`, `MalformedBlock`).
+
+### Fixed
+
+- A CBQ file with headers enabled in which every header in a block was empty could not be read back (panic).
+
 ## [0.11.0] 
 
 ### Changed

@@ -278,6 +278,59 @@ pub enum CbqError {
 
     #[error("Unable to cast bytes to Index - likely an alignment error")]
     IndexCastingError,
+
+    /// A column uses a codec this library does not support
+    #[error("Unsupported codec id {codec} for CBQ column {attribute:?}")]
+    UnsupportedCodec {
+        attribute: crate::cbq::Attribute,
+        codec: u8,
+    },
+
+    /// A block header's stored checksum does not match its contents
+    #[error("CBQ block header checksum mismatch (corrupt file)")]
+    BlockHeaderChecksumMismatch,
+
+    /// A column's stored checksum does not match its bytes
+    #[error("CBQ column {0:?} checksum mismatch (corrupt file)")]
+    ColumnChecksumMismatch(crate::cbq::Attribute),
+
+    /// A column decoded to a different size than the block requires
+    #[error("CBQ column {attribute:?} has length {found}, expected {expected}")]
+    ColumnLengthMismatch {
+        attribute: crate::cbq::Attribute,
+        expected: u64,
+        found: u64,
+    },
+
+    /// The file's `block_size` exceeds the limit this reader allows
+    #[error(
+        "block_size {block_size} bytes exceeds this reader's limit of {limit} bytes; raise it with {setting}"
+    )]
+    BlockSizeExceedsLimit {
+        block_size: u64,
+        limit: u64,
+        setting: &'static str,
+    },
+
+    /// A block is structurally invalid
+    #[error("Malformed CBQ block: {0}")]
+    MalformedBlock(&'static str),
+
+    /// The file header is structurally invalid
+    #[error("Malformed CBQ file header: {0}")]
+    MalformedFileHeader(&'static str),
+
+    /// The embedded index is structurally invalid
+    #[error("Malformed CBQ index: {0}")]
+    MalformedIndex(&'static str),
+
+    /// The index's stored checksum does not match its compressed bytes
+    #[error("CBQ index checksum mismatch (corrupt file)")]
+    IndexChecksumMismatch,
+
+    /// A writer string cannot be recorded in the file header
+    #[error("Invalid CBQ writer string: {0}")]
+    InvalidWriterString(&'static str),
 }
 
 #[derive(thiserror::Error, Debug)]

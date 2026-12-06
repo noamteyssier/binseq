@@ -1,0 +1,43 @@
+[package]
+name = "binseq-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+binseq = { path = ".." }
+
+# keep this crate out of the parent package
+[workspace]
+
+[[bin]]
+name = "block_header"
+path = "fuzz_targets/block_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "block_decode"
+path = "fuzz_targets/block_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stream_reader"
+path = "fuzz_targets/stream_reader.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "name_tok"
+path = "fuzz_targets/name_tok.rs"
+test = false
+doc = false
+bench = false

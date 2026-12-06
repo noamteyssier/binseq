@@ -58,6 +58,18 @@ impl BinseqReader {
         }
     }
 
+    /// Decode only `attributes` (and their dependencies); see [`cbq::AttributeSet`].
+    ///
+    /// Note: This setting applies to CBQ readers only.
+    pub fn set_decode(&mut self, attributes: cbq::AttributeSet) {
+        match self {
+            Self::Bq(_) | Self::Vbq(_) => {
+                // no-op
+            }
+            Self::Cbq(reader) => reader.set_decode(attributes),
+        }
+    }
+
     pub fn set_default_quality_score(&mut self, score: u8) {
         match self {
             Self::Bq(reader) => reader.set_default_quality_score(score),

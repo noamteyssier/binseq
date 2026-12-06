@@ -1,15 +1,28 @@
 mod block;
 mod block_header;
+mod codec;
 mod header;
+mod header_codec;
 mod index;
+mod npos;
 pub(crate) mod utils;
 
 pub use block::{ColumnarBlock, RefRecord, RefRecordIter};
-pub use block_header::BlockHeader;
+pub use block_header::{BlockHeader, Column};
+pub use codec::{Attribute, AttributeSet, Codec, CodecPolicy, PhraseMethod};
 pub use header::{FileHeader, FileHeaderBuilder};
 pub use index::{BlockRange, Index, IndexFooter, IndexHeader};
 
 use super::{
-    BLOCK_MAGIC, BLOCK_VERSION, DEFAULT_BLOCK_SIZE, DEFAULT_COMPRESSION_LEVEL, FILE_MAGIC,
-    FILE_VERSION, INDEX_MAGIC,
+    BLOCK_MAGIC, BLOCK_VERSION, DEFAULT_BLOCK_SIZE, DEFAULT_COMPRESSION_LEVEL,
+    DEFAULT_MAX_BLOCK_SIZE, FILE_MAGIC, FILE_VERSION, INDEX_MAGIC,
 };
+
+/// Fuzzing entry point for the header tokenizer's decoder (cargo-fuzz builds only).
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub fn fuzz_name_tok_decode(payload: &[u8], n: usize, max_bytes: usize) -> crate::Result<()> {
+    let (mut headers, mut lens) = (Vec::new(), Vec::new());
+    let mut dctx = zstd::zstd_safe::DCtx::create();
+    header_codec::decode(payload, n, max_bytes, &mut dctx, &mut headers, &mut lens)
+}

@@ -1,31 +1,62 @@
 use std::{fs, io, path::Path, sync::Arc, thread};
 
 use memmap2::Mmap;
-use zstd::{stream::copy_decode, zstd_safe};
+use zstd::zstd_safe;
 
 use crate::{
     BinseqRecord, ParallelProcessor, ParallelReader, Result,
     cbq::core::{
-        BlockHeader, BlockRange, ColumnarBlock, FileHeader, Index, IndexFooter, IndexHeader,
+        AttributeSet, BlockHeader, BlockRange, ColumnarBlock, FileHeader, Index, IndexFooter,
+        IndexHeader,
     },
+    cbq::{DEFAULT_MAX_BLOCK_SIZE, INDEX_MAGIC},
+    error::CbqError,
 };
+
+/// Rejects a file whose `block_size` exceeds the reader's `limit`, naming the `setting`
+/// that raises it.
+fn check_block_size(header: &FileHeader, limit: u64, setting: &'static str) -> Result<()> {
+    if header.block_size > limit {
+        return Err(CbqError::BlockSizeExceedsLimit {
+            block_size: header.block_size,
+            limit,
+            setting,
+        }
+        .into());
+    }
+    Ok(())
+}
 
 /// A reader for CBQ files operating on generic readers (streaming).
 pub struct Reader<R: io::Read> {
     inner: R,
     pub block: ColumnarBlock,
     iheader: Option<IndexHeader>,
+    /// Bytes consumed through the last complete block
+    pos: u64,
 }
 impl<R: io::Read> Reader<R> {
-    pub fn new(mut inner: R) -> Result<Self> {
+    /// Opens a stream, rejecting files whose `block_size` exceeds
+    /// [`DEFAULT_MAX_BLOCK_SIZE`](crate::cbq::DEFAULT_MAX_BLOCK_SIZE).
+    pub fn new(inner: R) -> Result<Self> {
+        Self::with_max_block_size(inner, DEFAULT_MAX_BLOCK_SIZE)
+    }
+
+    /// Opens a stream, rejecting files whose `block_size` exceeds `max_block_size` bytes
+    /// (which bounds the memory a block may take to decode). `u64::MAX` means unlimited.
+    pub fn with_max_block_size(mut inner: R, max_block_size: u64) -> Result<Self> {
         let mut header_buf = [0u8; size_of::<FileHeader>()];
         inner.read_exact(&mut header_buf)?;
         let header = FileHeader::from_bytes(&header_buf)?;
+        check_block_size(&header, max_block_size, "Reader::with_max_block_size")?;
+        let mut block = ColumnarBlock::new(header);
+        block.max_block_size = max_block_size;
 
         Ok(Self {
             inner,
-            block: ColumnarBlock::new(header),
+            block,
             iheader: None,
+            pos: header_buf.len() as u64,
         })
     }
 
@@ -34,10 +65,13 @@ impl<R: io::Read> Reader<R> {
         self.block.set_default_quality_score(score);
     }
 
+    /// Decode only `attributes` (and their dependencies); see [`AttributeSet`].
+    pub fn set_decode(&mut self, attributes: AttributeSet) {
+        self.block.set_decode(attributes);
+    }
+
     pub fn read_block(&mut self) -> Result<Option<BlockHeader>> {
-        let mut iheader_buf = [0u8; size_of::<IndexHeader>()];
-        let mut diff_buf = [0u8; size_of::<BlockHeader>() - size_of::<IndexHeader>()];
-        let mut header_buf = [0u8; size_of::<BlockHeader>()];
+        let mut iheader_buf = [0u8; IndexHeader::V1_LEN];
 
         // Attempt to read the index header
         match self.inner.read_exact(&mut iheader_buf) {
@@ -52,22 +86,27 @@ impl<R: io::Read> Reader<R> {
         }
 
         // The stream is exhausted, no more blocks to read
-        if let Ok(iheader) = IndexHeader::from_bytes(&iheader_buf) {
-            self.iheader = Some(iheader);
+        if iheader_buf.starts_with(INDEX_MAGIC) {
+            let version = self.block.header.version;
+            let mut buf = iheader_buf.to_vec();
+            buf.resize(IndexHeader::encoded_len(version), 0);
+            self.inner.read_exact(&mut buf[IndexHeader::V1_LEN..])?;
+            self.iheader = Some(IndexHeader::from_bytes(&buf, version)?);
             return Ok(None);
         }
-        // attempt to read the rest of the block header
-        match self.inner.read_exact(&mut diff_buf) {
-            Ok(()) => {}
-            Err(e) => {
-                return Err(e.into());
-            }
-        }
-        header_buf[..iheader_buf.len()].copy_from_slice(&iheader_buf);
-        header_buf[iheader_buf.len()..].copy_from_slice(&diff_buf);
+        // read enough of the block header to learn its length, then the rest of it
+        let mut header_buf = iheader_buf.to_vec();
+        header_buf.resize(BlockHeader::PEEK_LEN, 0);
+        self.inner
+            .read_exact(&mut header_buf[iheader_buf.len()..])?;
+        let header_len = BlockHeader::encoded_len_from(&header_buf)?;
+        header_buf.resize(header_len, 0);
+        self.inner
+            .read_exact(&mut header_buf[BlockHeader::PEEK_LEN..])?;
 
         let header = BlockHeader::from_bytes(&header_buf)?;
         self.block.read_from(&mut self.inner, header)?;
+        self.pos += (header_len + header.block_len()) as u64;
 
         Ok(Some(header))
     }
@@ -77,16 +116,15 @@ impl<R: io::Read> Reader<R> {
             return Ok(None);
         };
         let mut z_index_buf = Vec::new();
-        let mut index_buf = Vec::new();
         let mut footer_buf = [0u8; size_of::<IndexFooter>()];
 
-        // Read the index data from the reader
-        z_index_buf.resize(header.z_bytes as usize, 0);
-
-        // Reads the compressed index data
-        self.inner.read_exact(&mut z_index_buf)?;
-        copy_decode(z_index_buf.as_slice(), &mut index_buf)?;
-        let index = Index::from_bytes(&index_buf)?;
+        // Read the compressed index (bounded by what the stream actually holds)
+        io::Read::read_to_end(
+            &mut io::Read::take(&mut self.inner, header.z_bytes),
+            &mut z_index_buf,
+        )?;
+        // block offsets (and so the index size) are bounded by the bytes before the index
+        let index = header.decode(&z_index_buf, self.block.header.version, self.pos)?;
 
         // Read the footer data from the reader
         self.inner.read_exact(&mut footer_buf)?;
@@ -118,39 +156,30 @@ impl Clone for MmapReader {
     }
 }
 impl MmapReader {
+    /// Opens a file, rejecting it if its `block_size` exceeds
+    /// [`DEFAULT_MAX_BLOCK_SIZE`](crate::cbq::DEFAULT_MAX_BLOCK_SIZE).
     pub fn new<P: AsRef<Path>>(path: P) -> Result<Self> {
+        Self::with_max_block_size(path, DEFAULT_MAX_BLOCK_SIZE)
+    }
+
+    /// Opens a file, rejecting it if its `block_size` exceeds `max_block_size` bytes
+    /// (which bounds the memory a block may take to decode). `u64::MAX` means unlimited.
+    pub fn with_max_block_size<P: AsRef<Path>>(path: P, max_block_size: u64) -> Result<Self> {
         let file = fs::File::open(path)?;
 
         // Load the mmap
         let inner = unsafe { Mmap::map(&file) }?;
 
-        // Build the header
-        let header = FileHeader::from_bytes(&inner[..size_of::<FileHeader>()])?;
-
-        // build the index
-        let index = {
-            // Load the index footer
-            let footer_start = inner.len() - size_of::<IndexFooter>();
-            let mut footer_buf = [0u8; size_of::<IndexFooter>()];
-            footer_buf.copy_from_slice(&inner[footer_start..]);
-            let index_footer = IndexFooter::from_bytes(&footer_buf)?;
-
-            // Find the coordinates of the compressed index
-            let z_index_start = footer_start - index_footer.bytes as usize;
-            let z_index_slice = &inner[z_index_start..footer_start];
-
-            // Decompress the index
-            let mut index_buf = Vec::default();
-            copy_decode(z_index_slice, &mut index_buf)?;
-
-            // Load the index
-            Index::from_bytes(&index_buf)
-        }?;
+        let header = FileHeader::from_bytes(&inner)?;
+        check_block_size(&header, max_block_size, "MmapReader::with_max_block_size")?;
+        let index = Index::load(&inner, header.version)?;
+        let mut block = ColumnarBlock::new(header);
+        block.max_block_size = max_block_size;
 
         Ok(Self {
             inner: Arc::new(inner),
             index: Arc::new(index),
-            block: ColumnarBlock::new(header),
+            block,
             dctx: zstd_safe::DCtx::create(),
         })
     }
@@ -158,6 +187,11 @@ impl MmapReader {
     /// Update the default quality score for this reader
     pub fn set_default_quality_score(&mut self, score: u8) {
         self.block.set_default_quality_score(score);
+    }
+
+    /// Decode only `attributes` (and their dependencies); see [`AttributeSet`].
+    pub fn set_decode(&mut self, attributes: AttributeSet) {
+        self.block.set_decode(attributes);
     }
 
     #[must_use]
@@ -187,15 +221,14 @@ impl MmapReader {
 
     fn load_block(&mut self, range: BlockRange) -> Result<()> {
         let header_start = range.offset as usize;
-        let header_end = size_of::<BlockHeader>() + header_start;
-        let block_header = {
-            let mut block_header_buf = [0u8; size_of::<BlockHeader>()];
-            block_header_buf.copy_from_slice(&self.inner[header_start..header_end]);
-            BlockHeader::from_bytes(&block_header_buf)
-        }?;
-
-        let data_end = header_end + block_header.block_len();
-        let block_data_slice = &self.inner[header_end..data_end];
+        let truncated = || CbqError::MalformedBlock("truncated block");
+        let block_header =
+            BlockHeader::from_bytes(self.inner.get(header_start..).ok_or_else(truncated)?)?;
+        let header_end = header_start + block_header.encoded_len();
+        let block_data_slice = header_end
+            .checked_add(block_header.block_len())
+            .and_then(|end| self.inner.get(header_end..end))
+            .ok_or_else(truncated)?;
         self.block
             .decompress_from_bytes(block_data_slice, block_header, &mut self.dctx)?;
         Ok(())
@@ -206,12 +239,11 @@ impl MmapReader {
     /// Note: This requires reading slices from the file so it will be IO-bound.
     pub fn iter_block_headers(&self) -> impl Iterator<Item = Result<BlockHeader>> {
         self.index.iter_blocks().map(|range| {
-            let mut block_header_buf = [0u8; size_of::<BlockHeader>()];
-            block_header_buf.copy_from_slice(
-                &self.inner
-                    [range.offset as usize..range.offset as usize + size_of::<BlockHeader>()],
-            );
-            BlockHeader::from_bytes(&block_header_buf)
+            let bytes = self
+                .inner
+                .get(range.offset as usize..)
+                .ok_or(CbqError::MalformedBlock("truncated block"))?;
+            BlockHeader::from_bytes(bytes)
         })
     }
 }
@@ -296,6 +328,67 @@ mod tests {
 
     const TEST_CBQ_FILE: &str = "./data/subset.cbq";
 
+    // ==================== Version 1 compatibility ====================
+
+    /// The fixture is a version 1 file: pin its decoded contents so the legacy read
+    /// path stays byte-exact (digest recorded from binseq 0.11.0, which wrote it).
+    #[test]
+    fn test_v1_fixture_decodes_identically() {
+        let reader = MmapReader::new(TEST_CBQ_FILE).unwrap();
+        assert_eq!(reader.header().version, 1);
+        assert!(
+            reader
+                .iter_block_headers()
+                .all(|h| h.unwrap().version() == 1)
+        );
+
+        let mut file = std::fs::File::open(TEST_CBQ_FILE).unwrap();
+        let mut stream = Reader::new(&mut file).unwrap();
+        let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+        let mut cumulative = 0;
+        while let Some(bh) = stream.read_block().unwrap() {
+            stream.block.decompress_columns().unwrap();
+            cumulative += bh.num_records;
+            for rec in stream.block.iter_records(BlockRange::new(0, cumulative)) {
+                for part in [
+                    rec.sheader(),
+                    rec.sseq(),
+                    rec.squal(),
+                    rec.xheader(),
+                    rec.xseq(),
+                    rec.xqual(),
+                ] {
+                    hasher.update(&(part.len() as u64).to_le_bytes());
+                    hasher.update(part);
+                }
+            }
+        }
+        assert_eq!(cumulative, reader.num_records() as u64);
+        assert_eq!(hasher.digest(), V1_FIXTURE_DIGEST);
+    }
+
+    const V1_FIXTURE_DIGEST: u64 = 16_703_204_984_403_897_397;
+
+    #[test]
+    fn test_v1_fixture_decodes_sequences_only() {
+        let mut full = MmapReader::new(TEST_CBQ_FILE).unwrap();
+        let mut seq = full.clone();
+        seq.set_decode(AttributeSet::new(&[crate::cbq::Attribute::Seq]));
+        let ranges: Vec<_> = full.index.iter_blocks().collect();
+        for range in ranges {
+            full.load_block(range).unwrap();
+            seq.load_block(range).unwrap();
+            let pairs = full
+                .block
+                .iter_records(range)
+                .zip(seq.block.iter_records(range));
+            for (f, s) in pairs {
+                assert_eq!((f.sseq(), f.xseq()), (s.sseq(), s.xseq()));
+                assert!(s.squal().is_empty() && s.sheader().is_empty());
+            }
+        }
+    }
+
     // ==================== MmapReader Basic Tests ====================
 
     #[test]
@@ -357,9 +450,7 @@ mod tests {
 
     /// A CBQ file containing zero records (e.g. produced when an upstream
     /// filter discards every read) has an empty index. Reading the index
-    /// back must not fail: `bytemuck::try_cast_slice` rejects the empty
-    /// decompressed buffer because its dangling pointer is not aligned for
-    /// `BlockRange`, so `Index::from_bytes` needs an explicit empty guard.
+    /// back must not fail.
     #[test]
     fn test_read_index_empty_file() {
         use std::io::Cursor;
@@ -384,6 +475,127 @@ mod tests {
         let index = reader.index();
         assert_eq!(index.num_records(), 0);
         assert_eq!(index.num_blocks(), 0);
+    }
+
+    // ==================== Corrupt / Truncated File Tests ====================
+
+    /// A small v2 file with several blocks, written at zstd level 5.
+    fn make_small_cbq() -> Vec<u8> {
+        use crate::{SequencingRecordBuilder, cbq::ColumnarBlockWriter, cbq::FileHeaderBuilder};
+        let header = FileHeaderBuilder::new().block_size(256).build();
+        let mut writer = ColumnarBlockWriter::new(Vec::new(), header).unwrap();
+        writer.set_compression_level(5).unwrap();
+        for i in 0..20u8 {
+            let seq = [b"ACGT"[i as usize % 4]; 30];
+            let record = SequencingRecordBuilder::default()
+                .s_seq(&seq)
+                .s_qual(&[b'I'; 30])
+                .s_header(b"read")
+                .build()
+                .unwrap();
+            writer.push(record).unwrap();
+        }
+        writer.finish().unwrap();
+        writer.inner_data().to_vec()
+    }
+
+    /// Reads every block and the index from a stream, as a streaming consumer would.
+    fn stream_all(bytes: &[u8]) -> Result<Option<Index>> {
+        let mut reader = Reader::new(bytes)?;
+        while reader.read_block()?.is_some() {
+            reader.block.decompress_columns()?;
+        }
+        reader.read_index()
+    }
+
+    #[test]
+    fn test_small_file_roundtrip_and_levels() {
+        let bytes = make_small_cbq();
+        let header = FileHeader::from_bytes(&bytes).unwrap();
+        let index = Index::load(&bytes, header.version).unwrap();
+        assert!(index.num_blocks() > 1);
+        assert_eq!(index.num_records(), 20);
+        assert_eq!(stream_all(&bytes).unwrap().unwrap().num_records(), 20);
+
+        let mut reader = Reader::new(bytes.as_slice()).unwrap();
+        let block = reader.read_block().unwrap().unwrap();
+        for (_, column) in block.columns() {
+            let expected = if column.codec() == Ok(crate::cbq::Codec::Zstd) {
+                5
+            } else {
+                0
+            };
+            assert_eq!(column.codec_param(), expected);
+        }
+    }
+
+    #[test]
+    fn test_index_corruption_detected() {
+        let bytes = make_small_cbq();
+        let footer = IndexFooter::from_bytes(&bytes[bytes.len() - 16..]).unwrap();
+        let z_start = bytes.len() - 16 - footer.bytes as usize;
+        for i in z_start..bytes.len() - 16 {
+            let mut bad = bytes.clone();
+            bad[i] ^= 0x01;
+            assert!(Index::load(&bad, 2).is_err(), "byte {i}");
+            assert!(stream_all(&bad).is_err(), "byte {i}");
+        }
+        // an oversized footer length errors instead of underflowing
+        let mut bad = bytes.clone();
+        let n = bad.len();
+        bad[n - 16..n - 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(Index::load(&bad, 2).is_err());
+    }
+
+    #[test]
+    fn test_block_size_limit() {
+        // the v1 fixture, claiming a 6 GiB block_size (version 1 headers have no checksum)
+        let mut bytes = std::fs::read(TEST_CBQ_FILE).unwrap();
+        bytes[24..32].copy_from_slice(&(6u64 << 30).to_le_bytes());
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(&bytes).unwrap();
+
+        let err = MmapReader::new(file.path()).err().unwrap().to_string();
+        assert!(err.contains("MmapReader::with_max_block_size"), "{err}");
+        let err = Reader::new(bytes.as_slice()).err().unwrap().to_string();
+        assert!(err.contains("Reader::with_max_block_size"), "{err}");
+
+        let reader = MmapReader::with_max_block_size(file.path(), u64::MAX).unwrap();
+        let expected = MmapReader::new(TEST_CBQ_FILE).unwrap().num_records();
+        assert_eq!(reader.num_records(), expected);
+        let mut reader = Reader::with_max_block_size(bytes.as_slice(), 6 << 30).unwrap();
+        while reader.read_block().unwrap().is_some() {
+            reader.block.decompress_columns().unwrap();
+        }
+        assert!(reader.read_index().unwrap().is_some());
+    }
+
+    #[test]
+    fn test_stream_index_size_bounded() {
+        // an index claiming more bytes than precede it errors before decompressing
+        let mut bytes = make_small_cbq();
+        let footer = IndexFooter::from_bytes(&bytes[bytes.len() - 16..]).unwrap();
+        let header_start = bytes.len() - 16 - footer.bytes as usize - 32;
+        bytes[header_start + 8..header_start + 16].copy_from_slice(&(1u64 << 40).to_le_bytes());
+        let err = stream_all(&bytes).err().unwrap().to_string();
+        assert!(err.contains("invalid uncompressed size"), "{err}");
+    }
+
+    #[test]
+    fn test_truncated_files_error() {
+        let bytes = make_small_cbq();
+        for len in 0..bytes.len() {
+            let cut = &bytes[..len];
+            let mmap_path = FileHeader::from_bytes(cut).and_then(|h| Index::load(cut, h.version));
+            assert!(mmap_path.is_err(), "len {len}");
+            // a stream cut at a block boundary just looks shorter, but never yields an index
+            assert!(!matches!(stream_all(cut), Ok(Some(_))), "len {len}");
+        }
+        for len in [0, 10, 63, 64, bytes.len() - 1] {
+            let mut file = NamedTempFile::new().unwrap();
+            file.write_all(&bytes[..len]).unwrap();
+            assert!(MmapReader::new(file.path()).is_err(), "len {len}");
+        }
     }
 
     // ==================== Default Quality Score Tests ====================

@@ -4,7 +4,10 @@ use zstd::zstd_safe;
 
 use crate::{
     Result, SequencingRecord,
-    cbq::core::{BlockHeader, ColumnarBlock, FileHeader, Index, IndexFooter, IndexHeader},
+    cbq::core::{
+        Attribute, BlockHeader, CodecPolicy, ColumnarBlock, FileHeader, Index, IndexFooter,
+        IndexHeader,
+    },
 };
 
 /// Writer for CBQ files operating on generic writers (streaming).
@@ -66,9 +69,7 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
     fn init_compressor(&mut self) -> Result<()> {
         // Initialize the compressor with the compression level
         self.cctx
-            .set_parameter(zstd_safe::CParameter::CompressionLevel(
-                self.block.header.compression_level,
-            ))
+            .set_parameter(zstd_safe::CParameter::CompressionLevel(self.block.level))
             .map_err(|e| io::Error::other(zstd_safe::get_error_name(e)))?;
 
         // Set long distance matching
@@ -82,6 +83,32 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
         self.block.header
     }
 
+    /// Sets the zstd level (negative values select zstd's fast modes) for blocks written
+    /// from now on. Each zstd column records it in its
+    /// [`codec_param`](crate::cbq::Column::codec_param).
+    pub fn set_compression_level(&mut self, level: i32) -> Result<()> {
+        self.block.level = level;
+        self.init_compressor()
+    }
+
+    /// The zstd level used for blocks written from now on.
+    pub fn compression_level(&self) -> i32 {
+        self.block.level
+    }
+
+    /// Sets how the codec of `attribute`'s column is chosen for blocks written from now on.
+    ///
+    /// The default is [`CodecPolicy::Auto`] for every attribute. Fails if a fixed codec is
+    /// not valid for the attribute (see [`Codec::is_valid_for`](crate::cbq::Codec::is_valid_for)).
+    pub fn set_codec_policy(&mut self, attribute: Attribute, policy: CodecPolicy) -> Result<()> {
+        self.block.set_codec_policy(attribute, policy)
+    }
+
+    /// The codec policy of `attribute`.
+    pub fn codec_policy(&self, attribute: Attribute) -> CodecPolicy {
+        self.block.policies[attribute as usize]
+    }
+
     /// Push a record to the writer.
     ///
     /// Always returns `Ok(true)` on success: CBQ encodes N's explicitly, so records are never skipped.
@@ -91,6 +118,25 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
         }
         self.block.push(record)?;
         Ok(true)
+    }
+
+    /// Pushes a record to the sample for [`settle_codec_policies`](Self::settle_codec_policies);
+    /// `Ok(false)` once the sample fills a block.
+    #[cfg(feature = "paraseq")]
+    pub(crate) fn push_sample(&mut self, record: SequencingRecord) -> Result<bool> {
+        if !self.block.can_fit(&record) {
+            return Ok(false);
+        }
+        self.block.push(record)?;
+        Ok(true)
+    }
+
+    /// Decides the codecs that would be trialled on this writer's first block from the
+    /// pushed sample, fixes them as its policies and discards the sample, so writers made
+    /// from it (e.g. per-thread writers) all code alike.
+    #[cfg(feature = "paraseq")] // only the parallel FASTX encoder settles codecs up front
+    pub(crate) fn settle_codec_policies(&mut self) -> Result<()> {
+        self.block.settle_quality_policy(&mut self.cctx)
     }
 
     pub fn flush(&mut self) -> Result<()> {
@@ -109,12 +155,13 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
     fn write_index(&mut self) -> Result<()> {
         let index = Index::from_block_headers(&self.headers);
         let z_index = index.encoded()?;
-        let header = IndexHeader::new(index.size(), z_index.len() as u64);
+        let header = IndexHeader::new(index.size(), &z_index);
         let footer = IndexFooter::new(z_index.len() as u64);
 
         // Write the index to the inner writer
         {
-            self.inner.write_all(header.as_bytes())?;
+            self.inner
+                .write_all(header.to_bytes(self.block.header.version))?;
             self.inner.write_all(&z_index)?;
             self.inner.write_all(footer.as_bytes())?;
         }
@@ -169,7 +216,13 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
         Ok(())
     }
 
+    /// Ingests all of `other`, completed blocks and incomplete block, after the records
+    /// already in this writer, so record order is kept.
     pub fn ingest(&mut self, other: &mut ColumnarBlockWriter<Vec<u8>>) -> Result<()> {
+        if !other.headers.is_empty() {
+            // our incomplete block holds earlier records than `other`'s completed blocks
+            self.flush()?;
+        }
         self.ingest_completed(other)?;
         self.ingest_incompleted(other)?;
         Ok(())
@@ -364,15 +417,9 @@ mod tests {
         Ok(())
     }
 
-    /// Multiple local writers draining into one global writer (as distinct
-    /// threads would) must preserve every record without loss or duplication.
-    ///
-    /// Note: input *order* is not preserved across independent locals. When one
-    /// local's full `ingest` leaves a tail in the global incomplete block, a
-    /// later local's `ingest_completed` writes its completed blocks ahead of
-    /// that buffered tail. The guarantee is multiset equality, not sequence
-    /// equality — which matches real parallel writing, where threads merge into
-    /// the global in lock-acquisition order rather than input order.
+    /// Multiple local writers draining into one global writer in turn (as ordered
+    /// threads would) must keep every record in order, even when the global writer holds
+    /// an incomplete block as a local brings completed ones.
     #[test]
     fn test_multiple_locals_ingest_into_global() -> Result<()> {
         let block_size = 64;
@@ -388,17 +435,16 @@ mod tests {
                 local.push(record(seq))?;
                 expected.push(seq.clone());
             }
-            // per-batch drain followed by a thread-final full ingest
-            global.ingest_completed(&mut local)?;
             global.ingest(&mut local)?;
         }
 
         global.finish()?;
 
-        let mut read_back = read_all_sequences(global.inner);
-        read_back.sort();
-        expected.sort();
-        assert_eq!(read_back, expected, "records lost or duplicated on merge");
+        let read_back = read_all_sequences(global.inner);
+        assert_eq!(
+            read_back, expected,
+            "records lost, duplicated or reordered on merge"
+        );
 
         Ok(())
     }
