@@ -1083,6 +1083,10 @@ impl<'a> Iterator for RefRecordIter<'a> {
             Some(record)
         }
     }
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        self.index = self.index.saturating_add(n);
+        self.next()
+    }
 }
 
 /// A convenience struct for creating global indices as `&[u8]` buffers

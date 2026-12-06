@@ -94,7 +94,7 @@ pub use core::{
     Column, ColumnarBlock, FileHeader, FileHeaderBuilder, Index, IndexFooter, IndexHeader,
     PhraseMethod, RefRecord, RefRecordIter,
 };
-pub use read::{MmapReader, Reader};
+pub use read::{BlockRef, MmapReader, Reader};
 pub use write::ColumnarBlockWriter;
 
 /// The magic number for CBQ files.

@@ -121,7 +121,7 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
     pub fn push(&mut self, record: SequencingRecord) -> Result<bool> {
         self.ensure_not_sampling("push to")?;
         if !self.block.can_fit(&record) {
-            self.flush()?;
+            self.flush_block()?;
         }
         self.block.push(record)?;
         Ok(true)
@@ -173,7 +173,19 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
         Ok(())
     }
 
+    /// Writes the records pushed so far as a block, even if it is not full, and flushes
+    /// the inner writer, so a reader on the other end of a stream sees them now.
+    ///
+    /// Each early block costs some compression ratio; flush on a timer or at natural
+    /// boundaries, not after every record.
     pub fn flush(&mut self) -> Result<()> {
+        self.flush_block()?;
+        self.inner.flush()?;
+        Ok(())
+    }
+
+    /// Writes the current block, if it holds any records.
+    fn flush_block(&mut self) -> Result<()> {
         self.ensure_not_sampling("flush")?;
         if let Some(header) = self.block.flush_to(&mut self.inner, &mut self.cctx)? {
             self.headers.push(header);
@@ -181,9 +193,13 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
         Ok(())
     }
 
+    /// Writes the last block and the index, then flushes the inner writer.
+    ///
+    /// Must be called: a stream without its index reads as truncated.
     pub fn finish(&mut self) -> Result<()> {
-        self.flush()?;
+        self.flush_block()?;
         self.write_index()?;
+        self.inner.flush()?;
         Ok(())
     }
 
@@ -245,7 +261,7 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
         if !self.block.can_ingest(&other.block) {
             // Make space by flushing the current block
             // Then ingest the incomplete block from the other
-            self.flush()?;
+            self.flush_block()?;
         }
         self.block.take_incomplete(&other.block)?;
 
@@ -260,7 +276,7 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
     pub fn ingest(&mut self, other: &mut ColumnarBlockWriter<Vec<u8>>) -> Result<()> {
         if !other.headers.is_empty() {
             // our incomplete block holds earlier records than `other`'s completed blocks
-            self.flush()?;
+            self.flush_block()?;
         }
         self.ingest_completed(other)?;
         self.ingest_incompleted(other)?;
@@ -294,7 +310,7 @@ mod tests {
     use super::*;
     use crate::{
         BinseqRecord, SequencingRecordBuilder,
-        cbq::{BlockRange, Reader, core::FileHeaderBuilder},
+        cbq::{Reader, core::FileHeaderBuilder},
     };
 
     /// Build a `FileHeader` for sequence-only records with the given block size.
@@ -320,20 +336,39 @@ mod tests {
     fn read_all_sequences(bytes: Vec<u8>) -> Vec<Vec<u8>> {
         let mut reader = Reader::new(Cursor::new(bytes)).expect("failed to open reader");
         let mut out = Vec::new();
-        let mut cumulative = 0u64;
-        while let Some(block_header) = reader.read_block().expect("failed to read block") {
-            cumulative += block_header.num_records;
-            // `read_block` only loads the compressed columns; decode them before iterating.
-            reader
-                .block
-                .decompress_columns()
-                .expect("failed to decompress block");
-            let range = BlockRange::new(0, cumulative);
-            for rec in reader.block.iter_records(range) {
+        while let Some(block) = reader.next_block().expect("failed to read block") {
+            for rec in block.records() {
                 out.push(rec.sseq().to_vec());
             }
         }
         out
+    }
+
+    /// `flush` makes pushed records readable before `finish`; until then the stream
+    /// reads as truncated.
+    #[test]
+    fn test_flush_makes_records_visible() -> crate::Result<()> {
+        let mut w = ColumnarBlockWriter::new(Vec::new(), header(1 << 20))?;
+        for seq in &sample_sequences()[..3] {
+            w.push(record(seq))?;
+        }
+        w.flush()?;
+
+        let mut reader = Reader::new(w.inner_data())?;
+        assert!(reader.next_block()?.is_some());
+        assert!(reader.next_block().is_err(), "no index yet: truncated");
+        let mut reader = Reader::new(w.inner_data())?;
+        reader.allow_truncated(true);
+        let mut n = 0;
+        while let Some(block) = reader.next_block()? {
+            n += block.num_records();
+        }
+        assert_eq!(n, 3);
+
+        w.push(record(&sample_sequences()[3]))?;
+        w.finish()?;
+        assert_eq!(read_all_sequences(w.inner_data().to_vec()).len(), 4);
+        Ok(())
     }
 
     /// 64 distinct fixed-length sequences (each unique by index).

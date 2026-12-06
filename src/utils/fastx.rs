@@ -558,8 +558,13 @@ mod tests {
                 // the first batch is binned, so every block (uniform ones too) is phrase-coded
                 let mut reader = Reader::new(Cursor::new(&reference)).unwrap();
                 let mut n_blocks = 0;
-                while let Some(bh) = reader.read_block().unwrap() {
-                    let codec = bh.get(Attribute::Quality).unwrap().codec().unwrap();
+                while let Some(block) = reader.next_block().unwrap() {
+                    let codec = block
+                        .header()
+                        .get(Attribute::Quality)
+                        .unwrap()
+                        .codec()
+                        .unwrap();
                     assert_eq!(codec, Codec::Phrase);
                     n_blocks += 1;
                 }

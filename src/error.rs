@@ -339,6 +339,12 @@ pub enum CbqError {
     /// A writer string cannot be recorded in the file header
     #[error("Invalid CBQ writer string: {0}")]
     InvalidWriterString(&'static str),
+
+    /// A stream ended before its index: the writer stopped early or the data was cut off
+    #[error(
+        "CBQ stream ended without its index after byte {offset} (truncated file?); use Reader::allow_truncated to read it anyway"
+    )]
+    Truncated { offset: u64 },
 }
 
 #[derive(thiserror::Error, Debug)]

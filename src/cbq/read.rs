@@ -8,7 +8,7 @@ use crate::{
     BinseqRecord, ParallelProcessor, ParallelReader, Result,
     cbq::core::{
         AttributeSet, BlockHeader, BlockRange, ColumnarBlock, FileHeader, Index, IndexFooter,
-        IndexHeader,
+        IndexHeader, RefRecord, RefRecordIter, utils::extension_read,
     },
     cbq::{DEFAULT_MAX_BLOCK_SIZE, INDEX_MAGIC},
     error::CbqError,
@@ -28,11 +28,38 @@ fn check_block_size(header: &FileHeader, limit: u64, setting: &'static str) -> R
     Ok(())
 }
 
-/// A reader for CBQ files operating on generic readers (streaming).
+/// A streaming reader for CBQ files over any [`io::Read`] (pipes, sockets, stdin).
+///
+/// Blocks are decoded one at a time, so memory stays bounded by the block size.
+/// The index trailer is read and checked when the stream ends; a stream that
+/// ends without one is an error ([`CbqError::Truncated`]) unless
+/// [`allow_truncated`](Self::allow_truncated) is set.
+///
+/// ```no_run
+/// # fn main() -> binseq::Result<()> {
+/// use binseq::{BinseqRecord, cbq::Reader};
+/// let mut reader = Reader::new(std::io::stdin().lock())?;
+/// while let Some(block) = reader.next_block()? {
+///     for record in block.records() {
+///         println!("{}", record.index());
+///     }
+/// }
+/// # Ok(())
+/// # }
+/// ```
 pub struct Reader<R: io::Read> {
     inner: R,
-    pub block: ColumnarBlock,
-    iheader: Option<IndexHeader>,
+    block: ColumnarBlock,
+    zbuf: Vec<u8>,
+    dctx: zstd_safe::DCtx<'static>,
+    /// Header and record range of the decoded block
+    current: Option<(BlockHeader, BlockRange)>,
+    /// Next record of the current block for [`next_record`](Self::next_record)
+    cursor: usize,
+    /// Records read so far
+    num_records: u64,
+    index: Option<Index>,
+    allow_truncated: bool,
     /// Bytes consumed through the last complete block
     pos: u64,
 }
@@ -56,9 +83,21 @@ impl<R: io::Read> Reader<R> {
         Ok(Self {
             inner,
             block,
-            iheader: None,
+            zbuf: Vec::new(),
+            dctx: zstd_safe::DCtx::create(),
+            current: None,
+            cursor: 0,
+            num_records: 0,
+            index: None,
+            allow_truncated: false,
             pos: header_buf.len() as u64,
         })
+    }
+
+    /// The file header.
+    #[must_use]
+    pub fn header(&self) -> &FileHeader {
+        &self.block.header
     }
 
     /// Update the default quality score for this reader
@@ -71,28 +110,80 @@ impl<R: io::Read> Reader<R> {
         self.block.set_decode(attributes);
     }
 
-    pub fn read_block(&mut self) -> Result<Option<BlockHeader>> {
-        let mut iheader_buf = [0u8; IndexHeader::V1_LEN];
+    /// End quietly at the last complete block when the stream ends without its index
+    /// (for example, a file whose writer crashed) instead of returning
+    /// [`CbqError::Truncated`].
+    pub fn allow_truncated(&mut self, allow: bool) {
+        self.allow_truncated = allow;
+    }
 
-        // Attempt to read the index header
-        match self.inner.read_exact(&mut iheader_buf) {
-            Ok(()) => {}
-            Err(e) => {
-                if e.kind() == io::ErrorKind::UnexpectedEof {
-                    // no more bytes, the stream is exhausted
-                    return Ok(None);
-                }
-                return Err(e.into());
+    /// The file's index, once the stream has been read to its end.
+    #[must_use]
+    pub fn index(&self) -> Option<&Index> {
+        self.index.as_ref()
+    }
+
+    /// Reads and decodes the next block; `None` at the end of the stream.
+    pub fn next_block(&mut self) -> Result<Option<BlockRef<'_>>> {
+        let Some(header) = self.read_raw_block()? else {
+            self.current = None;
+            return Ok(None);
+        };
+        self.block
+            .decompress_from_bytes(&self.zbuf, header, &mut self.dctx)?;
+        self.num_records += header.num_records;
+        let range = BlockRange::new(self.pos, self.num_records);
+        self.current = Some((header, range));
+        self.cursor = 0;
+        Ok(Some(BlockRef {
+            block: &self.block,
+            header,
+            range,
+        }))
+    }
+
+    /// Reads the next record, decoding a new block when the current one is used up;
+    /// `None` at the end of the stream.
+    ///
+    /// For throughput, prefer [`next_block`](Self::next_block) and iterate its records.
+    pub fn next_record(&mut self) -> Result<Option<RefRecord<'_>>> {
+        loop {
+            if let Some((_, range)) = self.current
+                && self.cursor < self.block.num_records
+            {
+                self.cursor += 1;
+                return Ok(self.block.iter_records(range).nth(self.cursor - 1));
+            }
+            if self.next_block()?.is_none() {
+                return Ok(None);
             }
         }
+    }
 
-        // The stream is exhausted, no more blocks to read
+    /// Reads the next block's header and stored column bytes into `zbuf`, or the index
+    /// at the end of the stream (returning `None`).
+    fn read_raw_block(&mut self) -> Result<Option<BlockHeader>> {
+        if self.index.is_some() {
+            return Ok(None);
+        }
+        match self.try_read_raw_block() {
+            Err(crate::Error::IoError(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                if self.allow_truncated {
+                    Ok(None)
+                } else {
+                    Err(CbqError::Truncated { offset: self.pos }.into())
+                }
+            }
+            other => other,
+        }
+    }
+
+    fn try_read_raw_block(&mut self) -> Result<Option<BlockHeader>> {
+        let mut iheader_buf = [0u8; IndexHeader::V1_LEN];
+        self.inner.read_exact(&mut iheader_buf)?;
+
         if iheader_buf.starts_with(INDEX_MAGIC) {
-            let version = self.block.header.version;
-            let mut buf = iheader_buf.to_vec();
-            buf.resize(IndexHeader::encoded_len(version), 0);
-            self.inner.read_exact(&mut buf[IndexHeader::V1_LEN..])?;
-            self.iheader = Some(IndexHeader::from_bytes(&buf, version)?);
+            self.index = Some(self.read_index(&iheader_buf)?);
             return Ok(None);
         }
         // read enough of the block header to learn its length, then the rest of it
@@ -106,32 +197,60 @@ impl<R: io::Read> Reader<R> {
             .read_exact(&mut header_buf[BlockHeader::PEEK_LEN..])?;
 
         let header = BlockHeader::from_bytes(&header_buf)?;
-        self.block.read_from(&mut self.inner, header)?;
+        extension_read(&mut self.inner, &mut self.zbuf, header.block_len())?;
         self.pos += (header_len + header.block_len()) as u64;
 
         Ok(Some(header))
     }
 
-    pub fn read_index(&mut self) -> Result<Option<Index>> {
-        let Some(header) = self.iheader else {
-            return Ok(None);
-        };
-        let mut z_index_buf = Vec::new();
-        let mut footer_buf = [0u8; size_of::<IndexFooter>()];
+    /// Reads the index trailer whose first bytes are `prefix`.
+    fn read_index(&mut self, prefix: &[u8]) -> Result<Index> {
+        let version = self.block.header.version;
+        let mut buf = prefix.to_vec();
+        buf.resize(IndexHeader::encoded_len(version), 0);
+        self.inner.read_exact(&mut buf[prefix.len()..])?;
+        let header = IndexHeader::from_bytes(&buf, version)?;
 
-        // Read the compressed index (bounded by what the stream actually holds)
-        io::Read::read_to_end(
-            &mut io::Read::take(&mut self.inner, header.z_bytes),
-            &mut z_index_buf,
-        )?;
+        // `z_bytes` is untrusted: grow with the bytes the stream actually holds
+        let z_len = usize::try_from(header.z_bytes)
+            .map_err(|_| CbqError::MalformedIndex("index size overflows usize"))?;
+        extension_read(&mut self.inner, &mut buf, z_len)?;
         // block offsets (and so the index size) are bounded by the bytes before the index
-        let index = header.decode(&z_index_buf, self.block.header.version, self.pos)?;
+        let index = header.decode(&buf, version, self.pos)?;
 
-        // Read the footer data from the reader
+        let mut footer_buf = [0u8; size_of::<IndexFooter>()];
         self.inner.read_exact(&mut footer_buf)?;
-        let _footer = IndexFooter::from_bytes(&footer_buf)?;
+        IndexFooter::from_bytes(&footer_buf)?;
 
-        Ok(Some(index))
+        Ok(index)
+    }
+}
+
+/// A decoded block from a [`Reader`].
+#[derive(Clone, Copy)]
+pub struct BlockRef<'a> {
+    block: &'a ColumnarBlock,
+    header: BlockHeader,
+    range: BlockRange,
+}
+impl<'a> BlockRef<'a> {
+    /// The block's header (record count and column directory).
+    #[must_use]
+    pub fn header(&self) -> &BlockHeader {
+        &self.header
+    }
+
+    /// Number of records in this block.
+    #[must_use]
+    pub fn num_records(&self) -> usize {
+        self.block.num_records
+    }
+
+    /// The block's records; [`RefRecord::index`](crate::BinseqRecord::index) is the
+    /// record's position in the whole stream.
+    #[must_use]
+    pub fn records(&self) -> RefRecordIter<'a> {
+        self.block.iter_records(self.range)
     }
 }
 
@@ -353,10 +472,9 @@ mod tests {
         let mut stream = Reader::new(&mut file).unwrap();
         let mut hasher = xxhash_rust::xxh3::Xxh3::new();
         let mut cumulative = 0;
-        while let Some(bh) = stream.read_block().unwrap() {
-            stream.block.decompress_columns().unwrap();
-            cumulative += bh.num_records;
-            for rec in stream.block.iter_records(BlockRange::new(0, cumulative)) {
+        while let Some(block) = stream.next_block().unwrap() {
+            cumulative += block.num_records() as u64;
+            for rec in block.records() {
                 for part in [
                     rec.sheader(),
                     rec.sseq(),
@@ -464,8 +582,8 @@ mod tests {
 
         let empty_cbq = make_empty_cbq();
         let mut reader = Reader::new(Cursor::new(empty_cbq)).unwrap();
-        while reader.read_block().unwrap().is_some() {}
-        let index = reader.read_index().unwrap().expect("index should exist");
+        assert!(reader.next_block().unwrap().is_none());
+        let index = reader.index().expect("index should exist");
         assert_eq!(index.num_records(), 0);
         assert_eq!(index.num_blocks(), 0);
     }
@@ -507,12 +625,13 @@ mod tests {
     }
 
     /// Reads every block and the index from a stream, as a streaming consumer would.
-    fn stream_all(bytes: &[u8]) -> Result<Option<Index>> {
+    fn stream_all(bytes: &[u8]) -> Result<Index> {
         let mut reader = Reader::new(bytes)?;
-        while reader.read_block()?.is_some() {
-            reader.block.decompress_columns()?;
-        }
-        reader.read_index()
+        while reader.next_block()?.is_some() {}
+        Ok(reader
+            .index()
+            .expect("a complete stream has an index")
+            .clone())
     }
 
     #[test]
@@ -522,11 +641,11 @@ mod tests {
         let index = Index::load(&bytes, header.version).unwrap();
         assert!(index.num_blocks() > 1);
         assert_eq!(index.num_records(), 20);
-        assert_eq!(stream_all(&bytes).unwrap().unwrap().num_records(), 20);
+        assert_eq!(stream_all(&bytes).unwrap().num_records(), 20);
 
         let mut reader = Reader::new(bytes.as_slice()).unwrap();
-        let block = reader.read_block().unwrap().unwrap();
-        for (_, column) in block.columns() {
+        let block = reader.next_block().unwrap().unwrap();
+        for (_, column) in block.header().columns() {
             let expected = if column.codec() == Ok(crate::cbq::Codec::Zstd) {
                 5
             } else {
@@ -571,10 +690,8 @@ mod tests {
         let expected = MmapReader::new(TEST_CBQ_FILE).unwrap().num_records();
         assert_eq!(reader.num_records(), expected);
         let mut reader = Reader::with_max_block_size(bytes.as_slice(), 6 << 30).unwrap();
-        while reader.read_block().unwrap().is_some() {
-            reader.block.decompress_columns().unwrap();
-        }
-        assert!(reader.read_index().unwrap().is_some());
+        while reader.next_block().unwrap().is_some() {}
+        assert!(reader.index().is_some());
     }
 
     #[test]
@@ -588,6 +705,58 @@ mod tests {
         assert!(err.contains("invalid uncompressed size"), "{err}");
     }
 
+    /// With `allow_truncated`, any cut after the file header reads the complete blocks
+    /// before it and stops quietly.
+    #[test]
+    fn test_allow_truncated_recovers_complete_blocks() {
+        let bytes = make_small_cbq();
+        let header = FileHeader::from_bytes(&bytes).unwrap();
+        let index = Index::load(&bytes, header.version).unwrap();
+        let blocks: Vec<_> = index.iter_blocks().collect();
+        let footer = IndexFooter::from_bytes(&bytes[bytes.len() - 16..]).unwrap();
+        let index_start = bytes.len()
+            - size_of::<IndexFooter>()
+            - footer.bytes as usize
+            - IndexHeader::encoded_len(header.version);
+        for len in size_of::<FileHeader>()..bytes.len() {
+            let mut reader = Reader::new(&bytes[..len]).unwrap();
+            reader.allow_truncated(true);
+            let mut n = 0;
+            while let Some(block) = reader.next_block().unwrap() {
+                n += block.num_records() as u64;
+            }
+            // the complete blocks are those whose end lies within the cut
+            let ends = blocks.iter().skip(1).map(|b| b.offset as usize);
+            let complete = ends
+                .chain([index_start])
+                .zip(&blocks)
+                .filter(|(end, _)| *end <= len);
+            let expected = complete.last().map_or(0, |(_, b)| b.cumulative_records);
+            if reader.index().is_none() {
+                assert_eq!(n, expected, "len {len}");
+            }
+        }
+    }
+
+    /// `next_record` yields the same records, with the same global indices, as `next_block`.
+    #[test]
+    fn test_next_record_matches_next_block() {
+        let bytes = make_small_cbq();
+        let mut by_block = Vec::new();
+        let mut reader = Reader::new(bytes.as_slice()).unwrap();
+        while let Some(block) = reader.next_block().unwrap() {
+            by_block.extend(block.records().map(|r| (r.index(), r.sseq().to_vec())));
+        }
+        let mut by_record = Vec::new();
+        let mut reader = Reader::new(bytes.as_slice()).unwrap();
+        while let Some(r) = reader.next_record().unwrap() {
+            by_record.push((r.index(), r.sseq().to_vec()));
+        }
+        assert_eq!(by_block.len(), 20);
+        assert_eq!(by_block, by_record);
+        assert_eq!(reader.index().unwrap().num_records(), 20);
+    }
+
     #[test]
     fn test_truncated_files_error() {
         let bytes = make_small_cbq();
@@ -595,9 +764,18 @@ mod tests {
             let cut = &bytes[..len];
             let mmap_path = FileHeader::from_bytes(cut).and_then(|h| Index::load(cut, h.version));
             assert!(mmap_path.is_err(), "len {len}");
-            // a stream cut at a block boundary just looks shorter, but never yields an index
-            assert!(!matches!(stream_all(cut), Ok(Some(_))), "len {len}");
+            // every cut is an error, including one at a block boundary
+            assert!(stream_all(cut).is_err(), "len {len}");
         }
+        // a cut at a block boundary is reported as truncation, not an I/O error
+        let header = FileHeader::from_bytes(&bytes).unwrap();
+        let index = Index::load(&bytes, header.version).unwrap();
+        let boundary = index.iter_blocks().nth(1).unwrap().offset as usize;
+        let err = stream_all(&bytes[..boundary]).err().unwrap();
+        assert!(
+            matches!(err, crate::Error::CbqError(CbqError::Truncated { offset }) if offset == boundary as u64),
+            "{err}"
+        );
         for len in [0, 10, 63, 64, bytes.len() - 1] {
             let mut file = NamedTempFile::new().unwrap();
             file.write_all(&bytes[..len]).unwrap();
