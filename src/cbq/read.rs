@@ -1,4 +1,6 @@
+use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::{fs, io, path::Path, sync::Arc, thread};
 
 use memmap2::Mmap;
@@ -125,14 +127,12 @@ impl<R: io::Read> Reader<R> {
 
     /// Reads and decodes the next block; `None` at the end of the stream.
     pub fn next_block(&mut self) -> Result<Option<BlockRef<'_>>> {
-        let Some(header) = self.read_raw_block()? else {
+        let Some((header, range)) = self.next_raw_block()? else {
             self.current = None;
             return Ok(None);
         };
         self.block
             .decompress_from_bytes(&self.zbuf, header, &mut self.dctx)?;
-        self.num_records += header.num_records;
-        let range = BlockRange::new(self.pos, self.num_records);
         self.current = Some((header, range));
         self.cursor = 0;
         Ok(Some(BlockRef {
@@ -158,6 +158,105 @@ impl<R: io::Read> Reader<R> {
                 return Ok(None);
             }
         }
+    }
+
+    /// Reads the next block's stored bytes into `zbuf` and counts its records.
+    fn next_raw_block(&mut self) -> Result<Option<(BlockHeader, BlockRange)>> {
+        let offset = self.pos;
+        let Some(header) = self.read_raw_block()? else {
+            return Ok(None);
+        };
+        self.num_records += header.num_records;
+        Ok(Some((header, BlockRange::new(offset, self.num_records))))
+    }
+
+    /// Decodes blocks on `num_threads` threads, passing the records in `range` to
+    /// `processor`. Threads take turns reading one block's bytes from the stream and
+    /// decode outside the lock, so at most one block per thread is held in memory.
+    ///
+    /// Returns the stream's record count if it was read to its end.
+    fn process_stream<P: ParallelProcessor>(
+        self,
+        processor: &P,
+        num_threads: usize,
+        range: Range<usize>,
+    ) -> Result<Option<usize>>
+    where
+        R: Send,
+    {
+        struct Shared<R: io::Read> {
+            reader: Reader<R>,
+            /// No more blocks will be handed out (end of stream, end of range or an error)
+            stop: bool,
+            /// The stream was read to its end
+            exhausted: bool,
+        }
+
+        let num_threads = crate::parallel::clamp_threads(num_threads);
+        let template = self.block.clone(); // carries the decode settings
+        let shared = Mutex::new(Shared {
+            reader: self,
+            stop: false,
+            exhausted: false,
+        });
+        let lock = || shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let range = &range;
+
+        thread::scope(|s| -> Result<()> {
+            let handles: Vec<_> = (0..num_threads)
+                .map(|_| {
+                    let mut block = template.clone();
+                    let mut proc = processor.clone();
+                    s.spawn(move || -> Result<()> {
+                        let mut zbuf = Vec::new();
+                        let mut dctx = zstd_safe::DCtx::create();
+                        let mut work = || -> Result<()> {
+                            loop {
+                                let (header, b_range) = {
+                                    let mut g = lock();
+                                    if g.stop {
+                                        return Ok(());
+                                    }
+                                    let Some((header, b_range)) = g.reader.next_raw_block()? else {
+                                        g.stop = true;
+                                        g.exhausted = true;
+                                        return Ok(());
+                                    };
+                                    let end = b_range.cumulative_records as usize;
+                                    if end - header.num_records as usize >= range.end {
+                                        g.stop = true;
+                                        return Ok(());
+                                    }
+                                    if end <= range.start {
+                                        continue; // before the range: read, never decoded
+                                    }
+                                    std::mem::swap(&mut g.reader.zbuf, &mut zbuf);
+                                    (header, b_range)
+                                };
+                                block.decompress_from_bytes(&zbuf, header, &mut dctx)?;
+                                for record in block.iter_records(b_range) {
+                                    if range.contains(&(record.index() as usize)) {
+                                        proc.process_record(record)?;
+                                    }
+                                }
+                                proc.on_batch_complete()?;
+                            }
+                        };
+                        if let Err(e) = work() {
+                            lock().stop = true; // the other threads stop at their next block
+                            return Err(e);
+                        }
+                        proc.on_thread_complete()
+                    })
+                })
+                .collect();
+            handles.into_iter().try_for_each(|h| h.join().unwrap())
+        })?;
+
+        let shared = shared.into_inner().unwrap_or_else(PoisonError::into_inner);
+        Ok(shared
+            .exhausted
+            .then_some(shared.reader.num_records as usize))
     }
 
     /// Reads the next block's header and stored column bytes into `zbuf`, or the index
@@ -223,6 +322,37 @@ impl<R: io::Read> Reader<R> {
         IndexFooter::from_bytes(&footer_buf)?;
 
         Ok(index)
+    }
+}
+
+/// Decodes a stream on several threads; see [`ParallelReader`].
+///
+/// One thread at a time reads a block's bytes from the stream; decoding runs in
+/// parallel. Records before a range's start are read but not decoded, and reading
+/// stops once the range is done. A range past the end of the stream is reported as
+/// an error after the stream's records in it have been processed.
+impl<R: io::Read + Send> ParallelReader for Reader<R> {
+    fn process_parallel<P: ParallelProcessor>(
+        self,
+        processor: P,
+        num_threads: usize,
+    ) -> Result<()> {
+        self.process_stream(&processor, num_threads, 0..usize::MAX)?;
+        Ok(())
+    }
+
+    fn process_parallel_range<P: ParallelProcessor>(
+        self,
+        processor: P,
+        num_threads: usize,
+        range: Range<usize>,
+    ) -> Result<()> {
+        // the record count is unknown until the end, so only `start <= end` is checked up front
+        crate::parallel::validate_range(usize::MAX, &range)?;
+        if let Some(total) = self.process_stream(&processor, num_threads, range.clone())? {
+            crate::parallel::validate_range(total, &range)?;
+        }
+        Ok(())
     }
 }
 
@@ -823,6 +953,129 @@ mod tests {
 
         let final_count = *count.lock().unwrap();
         assert_eq!(final_count, num_records, "All records should be processed");
+    }
+
+    /// `(index, sseq, squal, xseq)` of a record.
+    type Collected = (u64, Vec<u8>, Vec<u8>, Vec<u8>);
+
+    /// Collects every record it is given.
+    #[derive(Clone, Default)]
+    struct Collect(Arc<std::sync::Mutex<Vec<Collected>>>);
+    impl ParallelProcessor for Collect {
+        fn process_record<R: BinseqRecord>(&mut self, r: R) -> Result<()> {
+            let rec = (
+                r.index(),
+                r.sseq().to_vec(),
+                r.squal().to_vec(),
+                r.xseq().to_vec(),
+            );
+            self.0.lock().unwrap().push(rec);
+            Ok(())
+        }
+    }
+    impl Collect {
+        fn sorted(&self) -> Vec<Collected> {
+            let mut v = self.0.lock().unwrap().clone();
+            v.sort_unstable();
+            v
+        }
+    }
+
+    fn stream_reader() -> Reader<std::fs::File> {
+        Reader::new(std::fs::File::open(TEST_CBQ_FILE).unwrap()).unwrap()
+    }
+
+    /// A stream decoded in parallel yields the same records as the mmap reader, for
+    /// whole files and ranges.
+    #[test]
+    fn test_stream_parallel_matches_mmap() {
+        let mmap = MmapReader::new(TEST_CBQ_FILE).unwrap();
+        let n = mmap.num_records();
+        let expected = Collect::default();
+        mmap.clone().process_parallel(expected.clone(), 4).unwrap();
+        let expected = expected.sorted();
+        assert_eq!(expected.len(), n);
+        for threads in [1, 3, 8] {
+            let got = Collect::default();
+            stream_reader()
+                .process_parallel(got.clone(), threads)
+                .unwrap();
+            assert!(got.sorted() == expected, "threads {threads}");
+        }
+        for range in [0..1, 5..n / 2, n / 3..n, n - 1..n, 7..7] {
+            let got = Collect::default();
+            stream_reader()
+                .process_parallel_range(got.clone(), 3, range.clone())
+                .unwrap();
+            let want: Vec<_> = expected[range.clone()].to_vec();
+            assert!(got.sorted() == want, "range {range:?}");
+        }
+    }
+
+    #[derive(Clone)]
+    struct Fail;
+    impl ParallelProcessor for Fail {
+        fn process_record<R: BinseqRecord>(&mut self, _: R) -> Result<()> {
+            Err(std::io::Error::other("stop").into())
+        }
+    }
+
+    #[test]
+    fn test_stream_parallel_errors() {
+        let n = MmapReader::new(TEST_CBQ_FILE).unwrap().num_records();
+        let p = Collect::default();
+        assert!(
+            stream_reader()
+                .process_parallel_range(p.clone(), 2, 0..n + 1)
+                .is_err()
+        );
+        assert!(
+            stream_reader()
+                .process_parallel_range(p.clone(), 2, n..n + 1)
+                .is_err()
+        );
+        #[allow(clippy::reversed_empty_ranges)]
+        let backwards = 5..2;
+        assert!(
+            stream_reader()
+                .process_parallel_range(p, 2, backwards)
+                .is_err()
+        );
+
+        // a truncated stream errors unless allowed, which then reads its complete blocks
+        let bytes = std::fs::read(TEST_CBQ_FILE).unwrap();
+        let cut = &bytes[..bytes.len() * 2 / 3];
+        assert!(
+            Reader::new(cut)
+                .unwrap()
+                .process_parallel(Collect::default(), 4)
+                .is_err()
+        );
+        let mut reader = Reader::new(cut).unwrap();
+        reader.allow_truncated(true);
+        let got = Collect::default();
+        reader.process_parallel(got.clone(), 4).unwrap();
+        let got = got.sorted();
+        assert!(!got.is_empty() && got.len() < n);
+        assert!(
+            got.iter().map(|r| r.0).eq(0..got.len() as u64),
+            "a prefix of the records"
+        );
+
+        // a processor error stops the run and is returned
+        assert!(stream_reader().process_parallel(Fail, 4).is_err());
+    }
+
+    /// Decode settings on the reader apply to every worker.
+    #[test]
+    fn test_stream_parallel_respects_set_decode() {
+        let mut reader = stream_reader();
+        reader.set_decode(AttributeSet::new(&[crate::cbq::Attribute::Seq]));
+        let got = Collect::default();
+        reader.process_parallel(got.clone(), 3).unwrap();
+        let got = got.sorted();
+        assert!(!got.is_empty());
+        assert!(got.iter().all(|r| !r.1.is_empty() && r.2.is_empty()));
     }
 
     /// Each record is processed exactly once, however blocks are handed out.
