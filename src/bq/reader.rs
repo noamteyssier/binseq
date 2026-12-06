@@ -14,6 +14,7 @@ use super::header::{FileHeader, SIZE_HEADER};
 use crate::{
     BinseqRecord, DEFAULT_QUALITY_SCORE, Error, ParallelProcessor, ParallelReader,
     error::{ReadError, Result},
+    record::segment_out_of_range,
 };
 
 /// A zero-copy view of a single record in a memory-mapped BQ file.
@@ -55,56 +56,89 @@ impl<'a> RefRecord<'a> {
     }
 }
 
-impl BinseqRecord for RefRecord<'_> {
-    fn bitsize(&self) -> BitSize {
+/// Packed access: BQ records store 2-bit (or 4-bit) words, not ASCII. Records passed to a
+/// [`ParallelProcessor`] are decoded and implement [`BinseqRecord`]; these are not.
+impl RefRecord<'_> {
+    #[must_use]
+    pub fn bitsize(&self) -> BitSize {
         self.config.bitsize
     }
-    fn index(&self) -> u64 {
+    /// The record's 0-based index in the file.
+    #[must_use]
+    pub fn index(&self) -> u64 {
         self.id
     }
-    fn sheader(&self) -> &[u8] {
+    /// The record index as text (empty unless set by the reader).
+    #[must_use]
+    pub fn sheader(&self) -> &[u8] {
         &self.header_buf[..self.header_len]
     }
-    fn xheader(&self) -> &[u8] {
-        self.sheader()
-    }
-
-    fn flag(&self) -> Option<u64> {
+    #[must_use]
+    pub fn flag(&self) -> Option<u64> {
         if self.config.flags {
             Some(self.buffer[0])
         } else {
             None
         }
     }
-    fn slen(&self) -> u64 {
+    /// Length of the primary sequence.
+    #[must_use]
+    pub fn slen(&self) -> u64 {
         self.config.slen
     }
-    fn xlen(&self) -> u64 {
+    /// Length of the extended sequence (0 if not paired).
+    #[must_use]
+    pub fn xlen(&self) -> u64 {
         self.config.xlen
     }
-    fn sbuf(&self) -> &[u64] {
+    /// True if the file is paired.
+    #[must_use]
+    pub fn is_paired(&self) -> bool {
+        self.config.xlen > 0
+    }
+    /// The **encoded** primary sequence.
+    #[must_use]
+    pub fn sbuf(&self) -> &[u64] {
         if self.config.flags {
             &self.buffer[1..=(self.config.schunk as usize)]
         } else {
             &self.buffer[..(self.config.schunk as usize)]
         }
     }
-    fn xbuf(&self) -> &[u64] {
+    /// The **encoded** extended sequence (empty if not paired).
+    #[must_use]
+    pub fn xbuf(&self) -> &[u64] {
         if self.config.flags {
             &self.buffer[1 + self.config.schunk as usize..]
         } else {
             &self.buffer[self.config.schunk as usize..]
         }
     }
-    fn squal(&self) -> &[u8] {
+    /// Default quality scores for the primary sequence (BQ stores none).
+    #[must_use]
+    pub fn squal(&self) -> &[u8] {
         &self.qbuf[..self.config.slen as usize]
     }
-    fn xqual(&self) -> &[u8] {
+    /// Default quality scores for the extended sequence (BQ stores none).
+    #[must_use]
+    pub fn xqual(&self) -> &[u8] {
         &self.qbuf[..self.config.xlen as usize]
+    }
+    /// Decodes the primary sequence, appending it to `buf`.
+    pub fn decode_s(&self, buf: &mut Vec<u8>) -> Result<()> {
+        self.bitsize()
+            .decode(self.sbuf(), self.slen() as usize, buf)?;
+        Ok(())
+    }
+    /// Decodes the extended sequence, appending it to `buf`.
+    pub fn decode_x(&self, buf: &mut Vec<u8>) -> Result<()> {
+        self.bitsize()
+            .decode(self.xbuf(), self.xlen() as usize, buf)?;
+        Ok(())
     }
 }
 
-/// A reference to a record in the map with a precomputed decoded buffer slice
+/// A record passed to a [`ParallelProcessor`]: a [`RefRecord`] with its decoded sequences.
 pub(crate) struct BatchRecord<'a> {
     /// The underlying record view (encoded buffer, config, header)
     inner: RefRecord<'a>,
@@ -112,70 +146,40 @@ pub(crate) struct BatchRecord<'a> {
     dbuf: &'a [u8],
 }
 impl BinseqRecord for BatchRecord<'_> {
-    fn bitsize(&self) -> BitSize {
-        self.inner.bitsize()
-    }
     fn index(&self) -> u64 {
         self.inner.index()
-    }
-    fn sheader(&self) -> &[u8] {
-        self.inner.sheader()
-    }
-    fn xheader(&self) -> &[u8] {
-        self.inner.xheader()
     }
     fn flag(&self) -> Option<u64> {
         self.inner.flag()
     }
-    fn slen(&self) -> u64 {
-        self.inner.slen()
+    fn num_segments(&self) -> usize {
+        1 + usize::from(self.inner.is_paired())
     }
-    fn xlen(&self) -> u64 {
-        self.inner.xlen()
-    }
-    fn sbuf(&self) -> &[u64] {
-        self.inner.sbuf()
-    }
-    fn xbuf(&self) -> &[u64] {
-        self.inner.xbuf()
-    }
-    fn decode_s(&self, dbuf: &mut Vec<u8>) -> Result<()> {
-        dbuf.extend_from_slice(self.sseq());
-        Ok(())
-    }
-    fn decode_x(&self, dbuf: &mut Vec<u8>) -> Result<()> {
-        dbuf.extend_from_slice(self.xseq());
-        Ok(())
-    }
-    /// Overridden to slice the precomputed batch-decoded buffer
-    fn sseq(&self) -> &[u8] {
+    fn seg_seq(&self, i: usize) -> &[u8] {
         let config = &self.inner.config;
         let scalar = config.scalar();
-        let mut lbound = 0;
-        let mut rbound = config.slen();
+        let (mut lbound, len) = match (i, self.num_segments()) {
+            (0, _) => (0, config.slen()),
+            (1, 2) => (scalar * config.schunk(), config.xlen()),
+            (i, n) => segment_out_of_range(i, n),
+        };
         if config.flags {
             lbound += scalar;
-            rbound += scalar;
         }
-        self.dbuf.get(lbound..rbound).unwrap_or_default()
+        self.dbuf.get(lbound..lbound + len).unwrap_or_default()
     }
-    /// Overridden to slice the precomputed batch-decoded buffer
-    fn xseq(&self) -> &[u8] {
-        let config = &self.inner.config;
-        let scalar = config.scalar();
-        let mut lbound = scalar * config.schunk();
-        let mut rbound = lbound + config.xlen();
-        if config.flags {
-            lbound += scalar;
-            rbound += scalar;
+    fn seg_qual(&self, i: usize) -> &[u8] {
+        match (i, self.num_segments()) {
+            (0, _) => self.inner.squal(),
+            (1, 2) => self.inner.xqual(),
+            (i, n) => segment_out_of_range(i, n),
         }
-        self.dbuf.get(lbound..rbound).unwrap_or_default()
     }
-    fn squal(&self) -> &[u8] {
-        self.inner.squal()
-    }
-    fn xqual(&self) -> &[u8] {
-        self.inner.xqual()
+    fn seg_header(&self, i: usize) -> &[u8] {
+        if i >= self.num_segments() {
+            segment_out_of_range(i, self.num_segments());
+        }
+        self.inner.sheader()
     }
 }
 
@@ -1085,8 +1089,8 @@ mod tests {
 
     #[allow(deprecated)] // writing BQ is deprecated; these tests read it
     fn build_stream_bytes(paired: bool) -> Vec<u8> {
-        use crate::SequencingRecordBuilder;
         use crate::bq::{FileHeaderBuilder, WriterBuilder};
+        use crate::{SequencingRecord, SequencingSegment};
 
         let header = if paired {
             FileHeaderBuilder::new().slen(64).xlen(32).build().unwrap()
@@ -1102,18 +1106,10 @@ mod tests {
         for i in 0..5 {
             let s_seq = vec![b"ACGT"[i % 4]; 64];
             let x_seq = vec![b"TGCA"[i % 4]; 32];
-            let record = if paired {
-                SequencingRecordBuilder::default()
-                    .s_seq(&s_seq)
-                    .x_seq(&x_seq)
-                    .build()
-                    .unwrap()
-            } else {
-                SequencingRecordBuilder::default()
-                    .s_seq(&s_seq)
-                    .build()
-                    .unwrap()
-            };
+            let mut record = SequencingRecord::new().segment(SequencingSegment::new(&s_seq));
+            if paired {
+                record = record.segment(SequencingSegment::new(&x_seq));
+            }
             writer.push(record).unwrap();
         }
         writer.flush().unwrap();

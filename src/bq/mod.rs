@@ -35,7 +35,7 @@
 //!
 //! ```rust
 //! # #![allow(deprecated)]
-//! use binseq::{bq, SequencingRecordBuilder};
+//! use binseq::{bq, SequencingRecord, SequencingSegment};
 //! use std::io::Cursor;
 //!
 //! // BQ is fixed-length: sequence lengths are set in the header
@@ -46,16 +46,13 @@
 //!     .unwrap();
 //!
 //! let seq = [b'A'; 64];
-//! let record = SequencingRecordBuilder::default()
-//!     .s_seq(&seq)
-//!     .build()
-//!     .unwrap();
+//! let record = SequencingRecord::new().segment(SequencingSegment::new(&seq));
 //! writer.push(record).unwrap();
 //! writer.flush().unwrap();
 //! ```
 //!
-//! Paired records work the same way: set `xlen` on the header and `x_seq` on
-//! the record. For streaming over arbitrary readers/writers (e.g. network
+//! Paired records work the same way: set `xlen` on the header and give the
+//! record a second segment. For streaming over arbitrary readers/writers (e.g. network
 //! sockets) see [`StreamReader`](crate::bq::StreamReader) and the
 //! `network_streaming` example.
 //!

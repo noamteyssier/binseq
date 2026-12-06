@@ -205,7 +205,7 @@ impl<W: Write> Writer<W> {
     ///
     /// ```rust,no_run
     /// use binseq::vbq::{WriterBuilder, FileHeaderBuilder};
-    /// use binseq::SequencingRecordBuilder;
+    /// use binseq::{SequencingRecord, SequencingSegment};
     /// use std::fs::File;
     ///
     /// let header = FileHeaderBuilder::new().qual(true).headers(true).build();
@@ -214,47 +214,20 @@ impl<W: Write> Writer<W> {
     ///     .build(File::create("example.vbq").unwrap())
     ///     .unwrap();
     ///
-    /// let record = SequencingRecordBuilder::default()
-    ///     .s_seq(b"ACGTACGT")
-    ///     .s_qual(b"IIIIFFFF")
-    ///     .s_header(b"seq_001")
-    ///     .flag(42)
-    ///     .build()
-    ///     .unwrap();
-    ///
+    /// let record = SequencingRecord::new()
+    ///     .segment(SequencingSegment::new(b"ACGTACGT").qual(b"IIIIFFFF").header(b"seq_001"))
+    ///     .flag(42);
     /// writer.push(record).unwrap();
     /// writer.finish().unwrap();
     /// ```
     pub fn push(&mut self, record: SequencingRecord) -> Result<bool> {
-        // Check paired status - writer can require paired (record must have R2),
-        // but if writer is single-end, we simply ignore any R2 data in the record.
-        if self.header.paired && !record.is_paired() {
-            return Err(WriteError::ConfigurationMismatch {
-                attribute: "paired",
-                expected: self.header.paired,
-                actual: record.is_paired(),
-            }
-            .into());
-        }
-
-        // For qualities and headers: the writer can require them (record must have them),
-        // but if the writer doesn't need them, we simply ignore any extra data in the record.
-        if self.header.qual && !record.has_qualities() {
-            return Err(WriteError::ConfigurationMismatch {
-                attribute: "qual",
-                expected: self.header.qual,
-                actual: record.has_qualities(),
-            }
-            .into());
-        }
-        if self.header.headers && !record.has_headers() {
-            return Err(WriteError::ConfigurationMismatch {
-                attribute: "headers",
-                expected: self.header.headers,
-                actual: record.has_headers(),
-            }
-            .into());
-        }
+        // the writer ignores segments and attributes it does not store
+        record.validate(
+            1 + usize::from(self.header.paired),
+            false,
+            self.header.headers,
+            self.header.qual,
+        )?;
 
         let record_size = record.configured_size_vbq(
             self.header.paired,
@@ -267,11 +240,11 @@ impl<W: Write> Writer<W> {
         // encode the sequence(s); a `None` means the record was skipped by policy
         let encoded = if self.header.is_paired() {
             self.encoder
-                .encode_paired(record.s_seq, record.x_seq.unwrap_or_default())?
+                .encode_paired(record.s_seq(), record.x_seq().unwrap_or_default())?
                 .map(|(sbuffer, xbuffer)| (sbuffer, Some(xbuffer)))
         } else {
             self.encoder
-                .encode_single(record.s_seq)?
+                .encode_single(record.s_seq())?
                 .map(|sbuffer| (sbuffer, None))
         };
         let Some((sbuffer, xbuffer)) = encoded else {
@@ -495,45 +468,49 @@ impl BlockWriter {
         }
 
         // Write the lengths
-        self.write_length(record.s_seq.len() as u64)?;
-        self.write_length(record.x_seq.map_or(0, <[u8]>::len) as u64)?;
+        self.write_length(record.s_seq().len() as u64)?;
+        // a single-end writer stores no second segment, so its length is 0
+        let xlen = if xbuf.is_some() {
+            record.x_seq().map_or(0, <[u8]>::len)
+        } else {
+            0
+        };
+        self.write_length(xlen as u64)?;
 
         // Write the primary sequence
         self.write_buffer(sbuf)?;
 
         // Write primary quality (only if configured)
         if self.has_qualities
-            && let Some(qual) = record.s_qual
+            && let Some(qual) = record.s_qual()
         {
             self.write_u8buf(qual)?;
         }
 
         // Write primary header (only if configured)
         if self.has_headers
-            && let Some(sheader) = record.s_header
+            && let Some(sheader) = record.s_header()
         {
             self.write_length(sheader.len() as u64)?;
             self.write_u8buf(sheader)?;
         }
 
-        // Write the optional extended sequence
+        // The extended sequence, quality and header (only if the writer is paired)
         if let Some(xbuf) = xbuf {
             self.write_buffer(xbuf)?;
-        }
 
-        // Write extended quality (only if configured)
-        if self.has_qualities
-            && let Some(qual) = record.x_qual
-        {
-            self.write_u8buf(qual)?;
-        }
+            if self.has_qualities
+                && let Some(qual) = record.x_qual()
+            {
+                self.write_u8buf(qual)?;
+            }
 
-        // Write extended header (only if configured)
-        if self.has_headers
-            && let Some(xheader) = record.x_header
-        {
-            self.write_length(xheader.len() as u64)?;
-            self.write_u8buf(xheader)?;
+            if self.has_headers
+                && let Some(xheader) = record.x_header()
+            {
+                self.write_length(xheader.len() as u64)?;
+                self.write_u8buf(xheader)?;
+            }
         }
 
         Ok(())
@@ -716,9 +693,9 @@ impl BlockWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SequencingRecordBuilder;
     use crate::utils::read_u64_le;
     use crate::vbq::{FileHeaderBuilder, header::SIZE_HEADER};
+    use crate::{SequencingRecord, SequencingSegment};
 
     #[test]
     fn test_policy_skipped_records_do_not_fragment_blocks() -> super::Result<()> {
@@ -732,12 +709,12 @@ mod tests {
         let valid = b"ACGT".repeat(25); // 100 bp
         let invalid = b"N".repeat(300); // always skipped by IgnoreSequence
         for _ in 0..200 {
-            let invalid_record = SequencingRecordBuilder::default().s_seq(&invalid).build()?;
+            let invalid_record = SequencingRecord::new().segment(SequencingSegment::new(&invalid));
             assert!(!skipped.push(invalid_record)?);
 
-            let valid_record = SequencingRecordBuilder::default().s_seq(&valid).build()?;
+            let valid_record = SequencingRecord::new().segment(SequencingSegment::new(&valid));
             assert!(plain.push(valid_record)?);
-            let valid_record = SequencingRecordBuilder::default().s_seq(&valid).build()?;
+            let valid_record = SequencingRecord::new().segment(SequencingSegment::new(&valid));
             assert!(skipped.push(valid_record)?);
         }
         plain.finish()?;
@@ -802,10 +779,9 @@ mod tests {
             .build(Vec::new())?;
 
         // Write a single sequence
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"ACGTACGTACGT")
-            .flag(1)
-            .build()?;
+        let record = SequencingRecord::new()
+            .segment(SequencingSegment::new(b"ACGTACGTACGT"))
+            .flag(1);
         source.push(record)?;
 
         // We have not crossed a boundary
@@ -852,10 +828,9 @@ mod tests {
 
         // Write multiple sequences
         for _ in 0..30 {
-            let record = SequencingRecordBuilder::default()
-                .s_seq(b"ACGTACGTACGT")
-                .flag(1)
-                .build()?;
+            let record = SequencingRecord::new()
+                .segment(SequencingSegment::new(b"ACGTACGTACGT"))
+                .flag(1);
             source.push(record)?;
         }
         // We have not crossed a boundary
@@ -902,10 +877,9 @@ mod tests {
 
         // Write multiple sequences (will cross boundary)
         for _ in 0..30000 {
-            let record = SequencingRecordBuilder::default()
-                .s_seq(b"ACGTACGTACGT")
-                .flag(1)
-                .build()?;
+            let record = SequencingRecord::new()
+                .segment(SequencingSegment::new(b"ACGTACGTACGT"))
+                .flag(1);
             source.push(record)?;
         }
 
@@ -956,11 +930,9 @@ mod tests {
         let seq = b"ACGTACGTACGT";
         let qual = vec![40u8; seq.len()];
         for i in 0..5 {
-            let record = SequencingRecordBuilder::default()
-                .s_seq(seq)
-                .s_qual(&qual)
-                .flag(i)
-                .build()?;
+            let record = SequencingRecord::new()
+                .segment(SequencingSegment::new(seq).qual(&qual))
+                .flag(i);
             source.push(record)?;
         }
 
@@ -997,10 +969,9 @@ mod tests {
 
         // Write multiple sequences (will cross boundary)
         for _ in 0..30000 {
-            let record = SequencingRecordBuilder::default()
-                .s_seq(b"ACGTACGTACGT")
-                .flag(1)
-                .build()?;
+            let record = SequencingRecord::new()
+                .segment(SequencingSegment::new(b"ACGTACGTACGT"))
+                .flag(1);
             source.push(record)?;
         }
 
@@ -1065,10 +1036,9 @@ mod tests {
 
         // Write some records
         for i in 0..10 {
-            let record = SequencingRecordBuilder::default()
-                .s_seq(b"ACGTACGTACGT")
-                .flag(i)
-                .build()?;
+            let record = SequencingRecord::new()
+                .segment(SequencingSegment::new(b"ACGTACGTACGT"))
+                .flag(i);
             writer.push(record)?;
         }
 
@@ -1112,10 +1082,9 @@ mod tests {
 
         // Write some records
         for i in 0..10 {
-            let record = SequencingRecordBuilder::default()
-                .s_seq(b"ACGTACGTACGT")
-                .flag(i)
-                .build()?;
+            let record = SequencingRecord::new()
+                .segment(SequencingSegment::new(b"ACGTACGTACGT"))
+                .flag(i);
             writer.push(record)?;
         }
 
@@ -1139,6 +1108,44 @@ mod tests {
         let magic = read_u64_le(&bytes[magic_offset..]);
         assert_eq!(magic, INDEX_END_MAGIC);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_single_end_writer_ignores_second_segment() -> super::Result<()> {
+        use crate::BinseqRecord;
+        let header = FileHeaderBuilder::new().qual(true).headers(true).build();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("single.vbq");
+        let mut writer = WriterBuilder::default()
+            .header(header)
+            .build(std::fs::File::create(&path)?)?;
+        for _ in 0..3 {
+            let record = SequencingRecord::new()
+                .segment(SequencingSegment::new(b"ACGT").qual(b"IIII").header(b"r1"))
+                .segment(
+                    SequencingSegment::new(b"TTGGCC")
+                        .qual(b"FFFFFF")
+                        .header(b"r2"),
+                );
+            writer.push(record)?;
+        }
+        writer.finish()?;
+        drop(writer);
+
+        let mut reader = crate::vbq::MmapReader::new(&path)?;
+        let mut block = reader.new_block();
+        let mut n = 0;
+        while reader.read_block_into(&mut block)? {
+            for record in block.iter() {
+                assert_eq!(record.num_segments(), 1);
+                assert_eq!(record.seg_seq(0), b"ACGT");
+                assert_eq!(record.seg_qual(0), b"IIII");
+                assert_eq!(record.seg_header(0), b"r1");
+                n += 1;
+            }
+        }
+        assert_eq!(n, 3);
         Ok(())
     }
 }

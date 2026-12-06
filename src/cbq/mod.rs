@@ -24,7 +24,8 @@
 //!
 //! ## File Structure
 //!
-//! A CBQ file consists of a [`FileHeader`](crate::cbq::FileHeader), followed by record
+//! A CBQ file consists of a [`FileHeader`](crate::cbq::FileHeader), an optional
+//! [`Metadata`](crate::cbq::Metadata) section of key-value strings, then record
 //! blocks and an embedded [`Index`](crate::cbq::Index). Each record block is a
 //! [`BlockHeader`](crate::cbq::BlockHeader) with block metadata followed by a
 //! [`ColumnarBlock`](crate::cbq::ColumnarBlock) of data. The
@@ -37,6 +38,8 @@
 //! ```text
 //! ┌───────────────────┐
 //! │    File Header    │ 64 bytes
+//! ├───────────────────┤
+//! │     Metadata      │ FileHeader::metadata_len bytes (0 if none)
 //! ├───────────────────┤
 //! │   Block Header    │ 40 + 32 bytes per column
 //! ├───────────────────┤
@@ -80,6 +83,12 @@
 //! 5. `Headers` - header lengths followed by the headers (optional)
 //! 6. `Quality` - quality scores (optional)
 //!
+//! Each record has the same number of segments (a read, its mate, index reads), set in the
+//! file header ([`FileHeader::num_segments`](crate::cbq::FileHeader::num_segments)). The
+//! per-sequence columns (`SeqLen`, `Seq`, `NPos`, `Headers`, `Quality`) hold every segment
+//! of a record in order, so record `r`'s segment `i` is entry `r * num_segments + i`;
+//! `Flags` has one entry per record.
+//!
 //! Version 1 files (seven fixed zstd columns, no checksums) remain readable.
 
 mod core;
@@ -92,7 +101,7 @@ pub use core::fuzz_name_tok_decode;
 pub use core::{
     AUTO_MIN_ZSTD_SAVING, Attribute, AttributeSet, BlockHeader, BlockRange, Codec, CodecPolicy,
     Column, ColumnarBlock, FileHeader, FileHeaderBuilder, Index, IndexFooter, IndexHeader,
-    PhraseMethod, RefRecord, RefRecordIter,
+    MAX_METADATA_LEN, Metadata, PhraseMethod, RefRecord, RefRecordIter,
 };
 pub use read::{BlockRef, MmapReader, Reader};
 pub use write::ColumnarBlockWriter;

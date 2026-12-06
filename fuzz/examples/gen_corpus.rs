@@ -3,8 +3,8 @@
 use std::fs;
 
 use binseq::{
-    SequencingRecordBuilder,
-    cbq::{Attribute, BlockHeader, Codec, CodecPolicy, ColumnarBlockWriter, Reader},
+    SequencingRecord, SequencingSegment,
+    cbq::{Attribute, BlockHeader, Codec, CodecPolicy, ColumnarBlockWriter, Metadata, Reader},
 };
 use binseq_fuzz::file_header;
 
@@ -12,9 +12,19 @@ const FILE_HEADER_LEN: usize = 64;
 
 /// A small file of 2 blocks with every attribute, `policy` applied to `attrs`.
 fn write(paired: bool, attrs: &[Attribute], policy: CodecPolicy) -> Vec<u8> {
-    let mut header = file_header(paired);
+    write_with(paired, attrs, policy, &Metadata::new())
+}
+
+/// [`write`], with a metadata section after the file header.
+fn write_with(
+    paired: bool,
+    attrs: &[Attribute],
+    policy: CodecPolicy,
+    metadata: &Metadata,
+) -> Vec<u8> {
+    let mut header = file_header(1 + u8::from(paired));
     header.block_size = 4096;
-    let mut w = ColumnarBlockWriter::new(Vec::new(), header).unwrap();
+    let mut w = ColumnarBlockWriter::with_metadata(Vec::new(), header, metadata).unwrap();
     for &a in attrs {
         w.set_codec_policy(a, policy).unwrap();
     }
@@ -39,15 +49,14 @@ fn write(paired: bool, attrs: &[Attribute], policy: CodecPolicy) -> Vec<u8> {
             1000 + i * 13,
             2000 + i * 7
         );
-        let mut b = SequencingRecordBuilder::default()
-            .s_seq(&seq)
-            .s_qual(&qual)
-            .s_header(name.as_bytes())
-            .flag(i as u64);
+        let segment = SequencingSegment::new(&seq)
+            .qual(&qual)
+            .header(name.as_bytes());
+        let mut record = SequencingRecord::new().segment(segment).flag(i as u64);
         if paired {
-            b = b.x_seq(&seq).x_qual(&qual).x_header(name.as_bytes());
+            record = record.segment(segment);
         }
-        w.push(b.build().unwrap()).unwrap();
+        w.push(record).unwrap();
     }
     w.finish().unwrap();
     w.inner_data().to_vec()
@@ -117,6 +126,13 @@ fn main() {
             offset = end;
         }
     }
+
+    // metadata only shifts the blocks, so only the stream reader gets a seed with it
+    let mut metadata = Metadata::new();
+    metadata.insert("segment.0", "R1").unwrap();
+    metadata.insert("segment.1", "R2").unwrap();
+    let with_metadata = write_with(true, &all, CodecPolicy::Fixed(Codec::Zstd), &metadata);
+    fs::write("corpus/stream_reader/seed-metadata", with_metadata).unwrap();
 
     // v1 fixture: the file header and first block only (the whole file is ~800KB)
     let v1 = fs::read("../data/subset.cbq").unwrap();

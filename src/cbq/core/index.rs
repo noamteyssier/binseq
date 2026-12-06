@@ -72,9 +72,11 @@ impl IndexHeader {
         Ok(header)
     }
 
-    /// Verifies and decompresses the index stored in `z_index`, requiring every block
-    /// offset to lie in `FileHeader..data_end` (the start of the index header).
-    pub(crate) fn decode(&self, z_index: &[u8], version: u8, data_end: u64) -> Result<Index> {
+    /// Verifies and decompresses the index stored in `z_index` of the file `file`,
+    /// requiring every block offset to lie in `file.data_start()..data_end` (the start of
+    /// the index header).
+    pub(crate) fn decode(&self, z_index: &[u8], file: &FileHeader, data_end: u64) -> Result<Index> {
+        let version = file.version;
         let malformed = |msg| CbqError::MalformedIndex(msg);
         if z_index.len() as u64 != self.z_bytes {
             return Err(malformed("compressed size mismatch").into());
@@ -94,7 +96,7 @@ impl IndexHeader {
             return Err(malformed("uncompressed size mismatch").into());
         }
         let index = Index::from_bytes(&bytes)?;
-        let mut min = size_of::<FileHeader>() as u64;
+        let mut min = file.data_start();
         for range in &index.ranges {
             if range.offset < min || range.offset >= data_end {
                 return Err(malformed("block offset out of order or out of bounds").into());
@@ -150,10 +152,11 @@ pub struct Index {
     ranges: Vec<BlockRange>,
 }
 impl Index {
-    /// Builds the index from a list of block headers
+    /// Builds the index from a list of block headers, the first starting at `data_start`
+    /// ([`FileHeader::data_start`]).
     #[must_use]
-    pub fn from_block_headers(block_headers: &[BlockHeader]) -> Self {
-        let mut offset = size_of::<FileHeader>() as u64;
+    pub fn from_block_headers(block_headers: &[BlockHeader], data_start: u64) -> Self {
+        let mut offset = data_start;
         let mut cumulative_records = 0;
         let mut ranges = Vec::default();
         for block_header in block_headers {
@@ -184,8 +187,9 @@ impl Index {
         Ok(Self { ranges })
     }
 
-    /// Loads the index of a whole CBQ file of the given version from its tail.
-    pub fn load(file: &[u8], version: u8) -> Result<Self> {
+    /// Loads the index of a whole CBQ file, whose header is `header`, from its tail.
+    pub fn load(file: &[u8], header: &FileHeader) -> Result<Self> {
+        let (version, file_header) = (header.version, header);
         let truncated = || CbqError::MalformedIndex("truncated file or index");
         let footer_start = file
             .len()
@@ -198,10 +202,14 @@ impl Index {
             .ok_or_else(truncated)?;
         let header_start = z_start
             .checked_sub(IndexHeader::encoded_len(version))
-            .filter(|&start| start >= size_of::<FileHeader>())
+            .filter(|&start| start as u64 >= file_header.data_start())
             .ok_or_else(truncated)?;
         let header = IndexHeader::from_bytes(&file[header_start..], version)?;
-        header.decode(&file[z_start..footer_start], version, header_start as u64)
+        header.decode(
+            &file[z_start..footer_start],
+            file_header,
+            header_start as u64,
+        )
     }
 
     /// Returns the size of the index in bytes

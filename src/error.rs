@@ -209,9 +209,32 @@ pub enum WriteError {
     #[error("Incompatible headers found in vbq::Writer::ingest. Found ({1:?}) Expected ({0:?})")]
     IncompatibleHeaders(crate::vbq::FileHeader, crate::vbq::FileHeader),
 
-    /// A `SequencingRecord` was built without a primary sequence
-    #[error("SequencingRecordBuilder requires a primary sequence (s_seq)")]
-    MissingSequence,
+    /// A record has fewer segments than the writer writes
+    #[error("Record has {found} segments, but the writer writes {expected}")]
+    SegmentCount { expected: usize, found: usize },
+
+    /// A record built with `SequencingRecord::segment` has more segments than it can hold
+    #[error("Record has {found} segments; use SequencingRecord::from_segments for more than {max}")]
+    TooManySegments { found: usize, max: usize },
+
+    /// BQ and VBQ store at most two segments per record
+    #[error("{format:?} stores at most 2 segments per record, not {segments}")]
+    UnsupportedSegments {
+        format: crate::write::Format,
+        segments: usize,
+    },
+
+    /// Only CBQ stores metadata
+    #[error("{0:?} cannot store metadata; write CBQ")]
+    UnsupportedMetadata(crate::write::Format),
+
+    /// A segment's quality scores are not as long as its sequence
+    #[error("Segment {segment} has {qual} quality scores for {seq} bases")]
+    QualityLength {
+        segment: usize,
+        seq: usize,
+        qual: usize,
+    },
 
     /// FASTX encoding was attempted on an empty input file
     #[cfg(feature = "paraseq")]
@@ -331,6 +354,18 @@ pub enum CbqError {
     /// The embedded index is structurally invalid
     #[error("Malformed CBQ index: {0}")]
     MalformedIndex(&'static str),
+
+    /// The metadata section after the file header is malformed
+    #[error("Malformed CBQ metadata: {0}")]
+    MalformedMetadata(&'static str),
+
+    /// The metadata section's stored checksum does not match its bytes
+    #[error("CBQ metadata checksum mismatch")]
+    MetadataChecksumMismatch,
+
+    /// Metadata that cannot be written (empty or duplicate key, too large)
+    #[error("Invalid CBQ metadata: {0}")]
+    InvalidMetadata(String),
 
     /// The index's stored checksum does not match its compressed bytes
     #[error("CBQ index checksum mismatch (corrupt file)")]

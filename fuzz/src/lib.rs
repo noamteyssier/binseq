@@ -9,9 +9,9 @@ use binseq::{
 pub const MAX_BLOCK_SIZE: u64 = 1 << 24;
 
 /// The file header `block_decode` puts in front of its input (seeds use the same one).
-pub fn file_header(paired: bool) -> FileHeader {
+pub fn file_header(segments: u8) -> FileHeader {
     FileHeaderBuilder::new()
-        .paired(paired)
+        .segments(segments)
         .qualities(true)
         .headers(true)
         .flags(true)
@@ -24,18 +24,12 @@ pub fn drive(bytes: &[u8]) {
     let Ok(mut reader) = Reader::with_max_block_size(bytes, MAX_BLOCK_SIZE) else {
         return;
     };
-    let mut buf = Vec::new();
     while let Ok(Some(block)) = reader.next_block() {
         for rec in block.records() {
-            let _ = (
-                rec.sheader(),
-                rec.xheader(),
-                rec.squal(),
-                rec.xqual(),
-                rec.flag(),
-            );
-            let _ = rec.decode_s(&mut buf);
-            let _ = rec.decode_x(&mut buf);
+            let _ = rec.flag();
+            for segment in rec.segments() {
+                let _ = (segment.seq(), segment.qual(), segment.header());
+            }
         }
     }
 }
@@ -43,6 +37,6 @@ pub fn drive(bytes: &[u8]) {
 /// The `MmapReader` open path without a file: file header, then the trailing index.
 pub fn load_index(bytes: &[u8]) {
     if let Ok(header) = FileHeader::from_bytes(bytes) {
-        let _ = Index::load(bytes, header.version);
+        let _ = Index::load(bytes, &header);
     }
 }

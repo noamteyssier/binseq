@@ -5,7 +5,7 @@ use std::net::{TcpListener, TcpStream};
 use std::thread;
 
 use binseq::bq::{FileHeader, FileHeaderBuilder, StreamReader, WriterBuilder};
-use binseq::{BinseqRecord, Policy, Result, SequencingRecordBuilder};
+use binseq::{Policy, Result, SequencingRecord, SequencingSegment};
 
 fn server(header: FileHeader, sequence: &[u8]) -> Result<()> {
     // Create a listener on localhost:3000
@@ -27,10 +27,9 @@ fn server(header: FileHeader, sequence: &[u8]) -> Result<()> {
 
     // Write sequences in a loop
     for i in 0..10 {
-        let record = SequencingRecordBuilder::default()
-            .s_seq(sequence)
-            .flag(i)
-            .build()?;
+        let record = SequencingRecord::new()
+            .segment(SequencingSegment::new(sequence))
+            .flag(i);
         writer.push(record)?;
         println!("Server: Sent record {i}");
 

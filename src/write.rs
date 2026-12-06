@@ -6,7 +6,7 @@
 //! # Example
 //!
 //! ```rust
-//! use binseq::{write::{BinseqWriter, BinseqWriterBuilder, Format}, SequencingRecordBuilder};
+//! use binseq::{write::{BinseqWriter, BinseqWriterBuilder, Format}, SequencingRecord, SequencingSegment};
 //! use std::io::Cursor;
 //!
 //! // Create a CBQ writer with quality scores and headers
@@ -18,13 +18,8 @@
 //!     .unwrap();
 //!
 //! // Write a record
-//! let record = SequencingRecordBuilder::default()
-//!     .s_seq(b"ACGTACGT")
-//!     .s_qual(b"IIIIIIII")
-//!     .s_header(b"seq1")
-//!     .build()
-//!     .unwrap();
-//!
+//! let record = SequencingRecord::new()
+//!     .segment(SequencingSegment::new(b"ACGTACGT").qual(b"IIIIIIII").header(b"seq1"));
 //! writer.push(record).unwrap();
 //! writer.finish().unwrap();
 //! ```
@@ -35,7 +30,7 @@
 //! and `ingest()` to merge them into a global writer:
 //!
 //! ```rust,no_run
-//! use binseq::{write::{BinseqWriter, BinseqWriterBuilder, Format}, SequencingRecordBuilder};
+//! use binseq::{write::{BinseqWriter, BinseqWriterBuilder, Format}, SequencingRecord, SequencingSegment};
 //! use std::fs::File;
 //!
 //! // Global writer (writes header)
@@ -48,10 +43,7 @@
 //! let mut local = global.new_headless_buffer().unwrap();
 //!
 //! // Write to local buffer
-//! let record = SequencingRecordBuilder::default()
-//!     .s_seq(b"ACGTACGT")
-//!     .build()
-//!     .unwrap();
+//! let record = SequencingRecord::new().segment(SequencingSegment::new(b"ACGTACGT"));
 //! local.push(record).unwrap();
 //!
 //! // Merge into global writer
@@ -129,6 +121,7 @@ impl Format {
 ///
 /// | Setting | BQ | VBQ | CBQ |
 /// |---------|:--:|:---:|:---:|
+/// | `segments(n)` / `paired(true)` | up to 2 | up to 2 | applied |
 /// | `quality(true)` | ignored | applied | applied |
 /// | `headers(true)` | ignored | applied | applied |
 /// | `compression(true)` | ignored | applied | applied |
@@ -139,12 +132,13 @@ impl Format {
 /// | `xlen(n)` | required if paired | ignored | ignored |
 /// | `policy(p)` | applied | applied | ignored |
 /// | `headless(true)` | applied | applied | applied |
+/// | `metadata(k, v)` | error | error | applied |
 ///
 /// Writing BQ ([`Format::Bq`]) and VBQ ([`Format::Vbq`]) is deprecated since 0.12.0; use [`Format::Cbq`].
 #[derive(Debug, Clone)]
 pub struct BinseqWriterBuilder {
     pub(crate) format: Format,
-    pub(crate) paired: bool,
+    pub(crate) segments: u8,
     quality: bool,
     headers: bool,
     flags: bool,
@@ -157,6 +151,7 @@ pub struct BinseqWriterBuilder {
     pub(crate) slen: Option<u32>,
     pub(crate) xlen: Option<u32>,
     codec_policies: Vec<(cbq::Attribute, cbq::CodecPolicy)>,
+    metadata: Vec<(String, String)>,
 }
 
 impl BinseqWriterBuilder {
@@ -165,7 +160,7 @@ impl BinseqWriterBuilder {
     pub fn new(format: Format) -> Self {
         Self {
             format,
-            paired: false,
+            segments: 1,
             quality: false,
             headers: false,
             flags: false,
@@ -178,6 +173,7 @@ impl BinseqWriterBuilder {
             slen: None,
             xlen: None,
             codec_policies: Vec::new(),
+            metadata: Vec::new(),
         }
     }
 
@@ -189,11 +185,45 @@ impl BinseqWriterBuilder {
         self
     }
 
-    /// Set whether records are paired-end
+    /// Set the number of segments per record (default 1). BQ and VBQ support 1 or 2.
     #[must_use]
-    pub fn paired(mut self, paired: bool) -> Self {
-        self.paired = paired;
+    pub fn segments(mut self, segments: u8) -> Self {
+        self.segments = segments.max(1);
         self
+    }
+
+    /// Shorthand for `segments(2)` (paired-end) or `segments(1)`.
+    #[must_use]
+    pub fn paired(self, paired: bool) -> Self {
+        self.segments(1 + u8::from(paired))
+    }
+
+    /// True if configured for exactly two segments.
+    pub(crate) fn is_paired(&self) -> bool {
+        self.segments == 2
+    }
+
+    /// Add a metadata entry, written after the file header (CBQ only; see
+    /// [`cbq::Metadata`]). An empty or repeated key fails at [`build`](Self::build).
+    #[must_use]
+    pub fn metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.metadata.push((key.into(), value.into()));
+        self
+    }
+
+    /// BQ and VBQ store at most two segments, and no metadata.
+    fn check_legacy(&self) -> Result<()> {
+        if !self.metadata.is_empty() {
+            return Err(WriteError::UnsupportedMetadata(self.format).into());
+        }
+        if self.segments > 2 {
+            return Err(WriteError::UnsupportedSegments {
+                format: self.format,
+                segments: self.segments.into(),
+            }
+            .into());
+        }
+        Ok(())
     }
 
     /// Set whether to store quality scores (ignored for BQ)
@@ -285,7 +315,7 @@ impl BinseqWriterBuilder {
             slen: Some(header.slen),
             xlen: (header.xlen > 0).then_some(header.xlen),
             bitsize: Some(header.bits),
-            paired: header.is_paired(),
+            segments: 1 + u8::from(header.is_paired()),
             flags: header.flags,
             ..Self::new(Format::Bq)
         }
@@ -302,7 +332,7 @@ impl BinseqWriterBuilder {
             format: Format::Vbq,
             flags: header.flags,
             quality: header.qual,
-            paired: header.paired,
+            segments: 1 + u8::from(header.paired),
             bitsize: Some(header.bits),
             headers: header.headers,
             compression: header.compressed,
@@ -319,7 +349,8 @@ impl BinseqWriterBuilder {
             flags: header.has_flags(),
             quality: header.has_qualities(),
             headers: header.has_headers(),
-            paired: header.is_paired(),
+            // a file header's segment count is at most u8::MAX
+            segments: u8::try_from(header.num_segments()).unwrap_or(u8::MAX),
             block_size: Some(header.block_size as usize),
             compression_level: header.v1_compression_level(),
             ..Self::new(Format::Cbq)
@@ -376,13 +407,14 @@ impl BinseqWriterBuilder {
     }
 
     fn build_bq<W: Write>(self, writer: W) -> Result<BinseqWriter<W>> {
+        self.check_legacy()?;
         let slen = self.slen.ok_or(WriteError::MissingSequenceLength {
             exp_primary: true,
-            exp_extended: self.paired,
+            exp_extended: self.is_paired(),
             obs_primary: self.slen.is_some(),
             obs_extended: self.xlen.is_some(),
         })?;
-        let xlen = if self.paired || self.xlen.is_some_and(|x| x > 0) {
+        let xlen = if self.is_paired() || self.xlen.is_some_and(|x| x > 0) {
             self.xlen.ok_or(WriteError::MissingSequenceLength {
                 exp_primary: true,
                 exp_extended: true,
@@ -413,8 +445,9 @@ impl BinseqWriterBuilder {
     }
 
     fn build_vbq<W: Write>(self, writer: W) -> Result<BinseqWriter<W>> {
+        self.check_legacy()?;
         let mut header_builder = vbq::FileHeaderBuilder::new()
-            .paired(self.paired)
+            .paired(self.is_paired())
             .qual(self.quality)
             .headers(self.headers)
             .flags(self.flags)
@@ -441,7 +474,7 @@ impl BinseqWriterBuilder {
 
     fn build_cbq<W: Write>(self, writer: W) -> Result<BinseqWriter<W>> {
         let mut header_builder = cbq::FileHeaderBuilder::new()
-            .paired(self.paired)
+            .segments(self.segments)
             .qualities(self.quality)
             .headers(self.headers)
             .flags(self.flags);
@@ -453,7 +486,11 @@ impl BinseqWriterBuilder {
         let mut inner = if self.headless {
             cbq::ColumnarBlockWriter::new_headless(writer, header)?
         } else {
-            cbq::ColumnarBlockWriter::new(writer, header)?
+            let mut metadata = cbq::Metadata::new();
+            for (key, value) in self.metadata {
+                metadata.insert(key, value)?;
+            }
+            cbq::ColumnarBlockWriter::with_metadata(writer, header, &metadata)?
         };
         if let Some(level) = self.compression_level {
             inner.set_compression_level(level)?;
@@ -527,14 +564,21 @@ impl<W: Write> BinseqWriter<W> {
         }
     }
 
-    /// Returns whether this writer is configured for paired-end records
+    /// Returns the number of segments this writer writes per record
+    #[must_use]
+    pub fn num_segments(&self) -> usize {
+        match self {
+            Self::Bq(w) => 1 + usize::from(w.is_paired()),
+            Self::Vbq(w) => 1 + usize::from(w.is_paired()),
+            Self::Cbq(w) => w.header().num_segments(),
+        }
+    }
+
+    /// Returns true if records have more than one segment.
+    #[deprecated(since = "0.12.0", note = "use `num_segments()`")]
     #[must_use]
     pub fn is_paired(&self) -> bool {
-        match self {
-            Self::Bq(w) => w.is_paired(),
-            Self::Vbq(w) => w.is_paired(),
-            Self::Cbq(w) => w.header().is_paired(),
-        }
+        self.num_segments() > 1
     }
 
     /// Returns whether this writer stores quality scores
@@ -636,7 +680,7 @@ impl<W: Write> BinseqWriter<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SequencingRecordBuilder;
+    use crate::{SequencingRecord, SequencingSegment};
     use std::io::Cursor;
 
     #[test]
@@ -759,9 +803,7 @@ mod tests {
             .headers(false)
             .build(Cursor::new(Vec::new()))?;
 
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"ACGTACGTACGT")
-            .build()?;
+        let record = SequencingRecord::new().segment(SequencingSegment::new(b"ACGTACGTACGT"));
 
         let written = writer.push(record)?;
         assert!(written);
@@ -778,9 +820,7 @@ mod tests {
             .headers(false)
             .build(Cursor::new(Vec::new()))?;
 
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"ACGTACGTACGT")
-            .build()?;
+        let record = SequencingRecord::new().segment(SequencingSegment::new(b"ACGTACGTACGT"));
 
         let written = writer.push(record)?;
         assert!(written);
@@ -796,9 +836,7 @@ mod tests {
             .paired(false)
             .build(Cursor::new(Vec::new()))?;
 
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"ACGTACGTACGT")
-            .build()?;
+        let record = SequencingRecord::new().segment(SequencingSegment::new(b"ACGTACGTACGT"));
 
         let written = writer.push(record)?;
         assert!(written);
@@ -874,9 +912,7 @@ mod tests {
         let mut local = global.new_headless_buffer()?;
 
         // Write to local
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"ACGTACGTACGT")
-            .build()?;
+        let record = SequencingRecord::new().segment(SequencingSegment::new(b"ACGTACGTACGT"));
         local.push(record)?;
 
         // Ingest into global
@@ -897,9 +933,7 @@ mod tests {
         let mut local = global.new_headless_buffer()?;
 
         // Write to local
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"ACGTACGTACGT")
-            .build()?;
+        let record = SequencingRecord::new().segment(SequencingSegment::new(b"ACGTACGTACGT"));
         local.push(record)?;
 
         // Ingest into global
@@ -919,9 +953,7 @@ mod tests {
         let mut local = global.new_headless_buffer()?;
 
         // Write to local
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"ACGTACGTACGT")
-            .build()?;
+        let record = SequencingRecord::new().segment(SequencingSegment::new(b"ACGTACGTACGT"));
         local.push(record)?;
 
         // Ingest into global
@@ -958,44 +990,41 @@ mod tests {
 
     /// Helper to create a minimal single-end record (sequence only)
     fn minimal_single_record() -> SequencingRecord<'static> {
-        SequencingRecordBuilder::default()
-            .s_seq(b"ACGTACGTACGTACGTACGTACGTACGTACGT")
-            .build()
-            .unwrap()
+        SequencingRecord::new().segment(SequencingSegment::new(b"ACGTACGTACGTACGTACGTACGTACGTACGT"))
     }
 
     /// Helper to create a minimal paired record (sequences only)
     fn minimal_paired_record() -> SequencingRecord<'static> {
-        SequencingRecordBuilder::default()
-            .s_seq(b"ACGTACGTACGTACGTACGTACGTACGTACGT")
-            .x_seq(b"TGCATGCATGCATGCATGCATGCATGCATGCA")
-            .build()
-            .unwrap()
+        SequencingRecord::new()
+            .segment(SequencingSegment::new(b"ACGTACGTACGTACGTACGTACGTACGTACGT"))
+            .segment(SequencingSegment::new(b"TGCATGCATGCATGCATGCATGCATGCATGCA"))
     }
 
     /// Helper to create a fully-specified single-end record
     fn full_single_record() -> SequencingRecord<'static> {
-        SequencingRecordBuilder::default()
-            .s_seq(b"ACGTACGTACGTACGTACGTACGTACGTACGT")
-            .s_qual(b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII")
-            .s_header(b"read1")
-            .flag(42u64)
-            .build()
-            .unwrap()
+        SequencingRecord::new()
+            .segment(
+                SequencingSegment::new(b"ACGTACGTACGTACGTACGTACGTACGTACGT")
+                    .qual(b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII")
+                    .header(b"read1"),
+            )
+            .flag(42)
     }
 
     /// Helper to create a fully-specified paired record
     fn full_paired_record() -> SequencingRecord<'static> {
-        SequencingRecordBuilder::default()
-            .s_seq(b"ACGTACGTACGTACGTACGTACGTACGTACGT")
-            .s_qual(b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII")
-            .s_header(b"read1")
-            .x_seq(b"TGCATGCATGCATGCATGCATGCATGCATGCA")
-            .x_qual(b"JJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ")
-            .x_header(b"read2")
-            .flag(42u64)
-            .build()
-            .unwrap()
+        SequencingRecord::new()
+            .segment(
+                SequencingSegment::new(b"ACGTACGTACGTACGTACGTACGTACGTACGT")
+                    .qual(b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII")
+                    .header(b"read1"),
+            )
+            .segment(
+                SequencingSegment::new(b"TGCATGCATGCATGCATGCATGCATGCATGCA")
+                    .qual(b"JJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ")
+                    .header(b"read2"),
+            )
+            .flag(42)
     }
 
     // ==================== Writer x Record Specification Matrix ====================
@@ -1084,7 +1113,7 @@ mod tests {
     fn test_configured_size_cbq_single_minimal() {
         let record = minimal_single_record();
         // 32 nucleotides = 1 u64 word = 8 bytes
-        let size = record.configured_size_cbq(false, false, false, false);
+        let size = record.configured_size_cbq(1, false, false, false);
         assert_eq!(size, 8);
     }
 
@@ -1092,7 +1121,7 @@ mod tests {
     fn test_configured_size_cbq_single_with_flags() {
         let record = full_single_record();
         // 32 nucleotides = 8 bytes + 8 bytes flag
-        let size = record.configured_size_cbq(false, true, false, false);
+        let size = record.configured_size_cbq(1, true, false, false);
         assert_eq!(size, 16);
     }
 
@@ -1103,7 +1132,7 @@ mod tests {
         // + 8 bytes flag
         // + 5 bytes header ("read1")
         // + 32 bytes quality
-        let size = record.configured_size_cbq(false, true, true, true);
+        let size = record.configured_size_cbq(1, true, true, true);
         assert_eq!(size, 8 + 8 + 5 + 32);
     }
 
@@ -1112,7 +1141,7 @@ mod tests {
         let record = full_paired_record();
         // s_seq: 32 nucleotides = 8 bytes
         // x_seq: 32 nucleotides = 8 bytes
-        let size = record.configured_size_cbq(true, false, false, false);
+        let size = record.configured_size_cbq(2, false, false, false);
         assert_eq!(size, 16);
     }
 
@@ -1126,7 +1155,7 @@ mod tests {
         // x_header: 5 bytes ("read2")
         // s_qual: 32 bytes
         // x_qual: 32 bytes
-        let size = record.configured_size_cbq(true, true, true, true);
+        let size = record.configured_size_cbq(2, true, true, true);
         assert_eq!(size, 8 + 8 + 8 + 5 + 5 + 32 + 32);
     }
 
@@ -1135,7 +1164,7 @@ mod tests {
         // A paired record being written to a single-end writer
         // should only count R1 data
         let record = full_paired_record();
-        let size = record.configured_size_cbq(false, true, true, true);
+        let size = record.configured_size_cbq(1, true, true, true);
         // Only s_seq (8) + flag (8) + s_header (5) + s_qual (32)
         assert_eq!(size, 8 + 8 + 5 + 32);
     }

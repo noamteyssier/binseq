@@ -24,6 +24,7 @@ use crate::vbq::index::{INDEX_END_MAGIC, INDEX_HEADER_SIZE, IndexHeader};
 use crate::{
     BinseqRecord, ParallelProcessor, ParallelReader,
     error::{ReadError, Result},
+    record::segment_out_of_range,
 };
 
 /// Number of bases packed into each u64 word for the given bitsize
@@ -116,6 +117,9 @@ pub struct RecordBlock {
 
     /// Default quality score for the block
     default_quality_score: u8,
+
+    /// Whether the file is paired (set by the reader that fills the block)
+    paired: bool,
 }
 impl RecordBlock {
     /// Creates a new empty `RecordBlock`.
@@ -135,6 +139,7 @@ impl RecordBlock {
             dctx: zstd_safe::DCtx::create(),
             qbuf: Vec::default(),
             default_quality_score: DEFAULT_QUALITY_SCORE,
+            paired: false,
         }
     }
 
@@ -446,8 +451,6 @@ impl<'a> Iterator for RecordBlockIter<'a> {
             index,
             index_in_block,
             flag: meta.flag,
-            slen: meta.slen,
-            xlen: meta.xlen,
             // Slice into sequences Vec using span
             sbuf: meta.s_seq_span.slice_u64(&self.block.sequences),
             xbuf: meta.x_seq_span.slice_u64(&self.block.sequences),
@@ -470,8 +473,6 @@ pub struct RefRecord<'a> {
     index: u64,
     index_in_block: usize,
     flag: Option<u64>,
-    slen: u64,
-    xlen: u64,
     sbuf: &'a [u64],
     xbuf: &'a [u64],
     squal: &'a [u8],
@@ -483,92 +484,67 @@ pub struct RefRecord<'a> {
 }
 
 impl BinseqRecord for RefRecord<'_> {
-    fn bitsize(&self) -> BitSize {
-        self.bitsize
-    }
-
     fn index(&self) -> u64 {
         self.index
-    }
-
-    fn sheader(&self) -> &[u8] {
-        if self.sheader.is_empty() {
-            &self.header_buf[..self.header_len]
-        } else {
-            self.sheader
-        }
-    }
-
-    fn xheader(&self) -> &[u8] {
-        if self.xheader.is_empty() {
-            &self.header_buf[..self.header_len]
-        } else {
-            self.xheader
-        }
     }
 
     fn flag(&self) -> Option<u64> {
         self.flag
     }
 
-    fn slen(&self) -> u64 {
-        self.slen
+    fn num_segments(&self) -> usize {
+        1 + usize::from(self.block.paired)
     }
 
-    fn xlen(&self) -> u64 {
-        self.xlen
+    fn seg_seq(&self, i: usize) -> &[u8] {
+        let decoded = match (i, self.num_segments()) {
+            (0, _) => self.block.get_decoded_s(self.index_in_block),
+            (1, 2) => self.block.get_decoded_x(self.index_in_block),
+            (i, n) => segment_out_of_range(i, n),
+        };
+        // a block whose sequences are all empty has nothing decoded
+        decoded.unwrap_or_default()
     }
 
-    fn sbuf(&self) -> &[u64] {
+    fn seg_qual(&self, i: usize) -> &[u8] {
+        match (i, self.num_segments()) {
+            (0, _) => self.squal,
+            (1, 2) => self.xqual,
+            (i, n) => segment_out_of_range(i, n),
+        }
+    }
+
+    fn seg_header(&self, i: usize) -> &[u8] {
+        let header = match (i, self.num_segments()) {
+            (0, _) => self.sheader,
+            (1, 2) => self.xheader,
+            (i, n) => segment_out_of_range(i, n),
+        };
+        if header.is_empty() {
+            &self.header_buf[..self.header_len]
+        } else {
+            header
+        }
+    }
+}
+
+/// Packed access to a VBQ record's 2-bit (or 4-bit) encoded sequences.
+impl RefRecord<'_> {
+    #[must_use]
+    pub fn bitsize(&self) -> BitSize {
+        self.bitsize
+    }
+
+    /// The **encoded** primary sequence.
+    #[must_use]
+    pub fn sbuf(&self) -> &[u64] {
         self.sbuf
     }
 
-    fn xbuf(&self) -> &[u64] {
+    /// The **encoded** extended sequence (empty if not paired).
+    #[must_use]
+    pub fn xbuf(&self) -> &[u64] {
         self.xbuf
-    }
-
-    fn squal(&self) -> &[u8] {
-        self.squal
-    }
-
-    fn xqual(&self) -> &[u8] {
-        self.xqual
-    }
-
-    /// Override this method since we can make use of block information
-    fn decode_s(&self, buf: &mut Vec<u8>) -> Result<()> {
-        if let Some(decoded) = self.block.get_decoded_s(self.index_in_block) {
-            buf.extend_from_slice(decoded);
-        } else {
-            self.bitsize()
-                .decode(self.sbuf(), self.slen() as usize, buf)?;
-        }
-        Ok(())
-    }
-
-    /// Override this method since we can make use of block information
-    fn decode_x(&self, buf: &mut Vec<u8>) -> Result<()> {
-        if let Some(decoded) = self.block.get_decoded_x(self.index_in_block) {
-            buf.extend_from_slice(decoded);
-        } else {
-            self.bitsize()
-                .decode(self.xbuf(), self.xlen() as usize, buf)?;
-        }
-        Ok(())
-    }
-
-    /// Override this method since we can make use of block information
-    fn sseq(&self) -> &[u8] {
-        self.block
-            .get_decoded_s(self.index_in_block)
-            .expect("Reader was built without batch-decoding")
-    }
-
-    /// Override this method since we can make use of block information
-    fn xseq(&self) -> &[u8] {
-        self.block
-            .get_decoded_x(self.index_in_block)
-            .expect("Reader was built without batch-decoding")
     }
 }
 
@@ -586,15 +562,12 @@ impl BinseqRecord for RefRecord<'_> {
 ///
 /// fn main() -> Result<()> {
 ///     let mut reader = MmapReader::new("./data/subset.vbq")?;
-///     let mut seq_buffer = Vec::new();
 ///     let mut block = reader.new_block();
 ///
 ///     while reader.read_block_into(&mut block)? {
 ///         for record in block.iter() {
-///             record.decode_s(&mut seq_buffer)?;
-///             println!("Header: {}", std::str::from_utf8(record.sheader()).unwrap_or(""));
-///             println!("Sequence: {}", std::str::from_utf8(&seq_buffer).unwrap_or(""));
-///             seq_buffer.clear();
+///             println!("Header: {}", std::str::from_utf8(record.seg_header(0)).unwrap_or(""));
+///             println!("Sequence: {}", std::str::from_utf8(record.seg_seq(0)).unwrap_or(""));
 ///         }
 ///     }
 ///     Ok(())
@@ -612,9 +585,6 @@ pub struct MmapReader {
 
     /// Total number of records read from the file so far
     total: usize,
-
-    /// Whether to decode sequences at once in each block
-    decode_block: bool,
 
     /// Default quality score for this reader
     default_quality_score: u8,
@@ -643,7 +613,6 @@ impl MmapReader {
             header,
             pos: SIZE_HEADER,
             total: 0,
-            decode_block: true,
             default_quality_score: DEFAULT_QUALITY_SCORE,
         })
     }
@@ -658,11 +627,6 @@ impl MmapReader {
         let mut block = RecordBlock::new(self.header.bits, self.header.block as usize);
         block.set_default_quality_score(self.default_quality_score);
         block
-    }
-
-    /// Sets whether each block's sequences are batch-decoded during parallel processing.
-    pub fn set_decode_block(&mut self, decode_block: bool) {
-        self.decode_block = decode_block;
     }
 
     /// Returns a copy of the file's header.
@@ -736,6 +700,8 @@ impl MmapReader {
 
         // Update the block index
         block.update_index(self.total);
+        block.paired = self.header.is_paired();
+        block.decode_all()?;
 
         self.pos += rbound;
         self.total += header.records as usize;
@@ -880,9 +846,8 @@ impl ParallelReader for MmapReader {
                         record_block.update_index(block_range.cumulative_records as usize);
 
                         // decode the data
-                        if self.decode_block {
-                            record_block.decode_all()?;
-                        }
+                        record_block.paired = header.is_paired();
+                        record_block.decode_all()?;
 
                         // Process records in this block that fall within our range
                         for record in record_block.iter() {
@@ -1032,7 +997,7 @@ mod tests {
             let mut count = 0;
 
             for record in block.iter() {
-                assert!(record.slen() > 0, "Record should have non-zero length");
+                assert!(record.seg_len(0) > 0, "Record should have non-zero length");
                 count += 1;
             }
 
@@ -1052,11 +1017,11 @@ mod tests {
             block.decode_all().unwrap();
 
             if let Some(record) = block.iter().next() {
-                let sseq = record.sseq();
+                let sseq = record.seg_seq(0);
                 assert!(!sseq.is_empty(), "Sequence should not be empty");
 
-                let slen = record.slen();
-                assert_eq!(sseq.len(), slen as usize, "Sequence length mismatch");
+                let slen = record.seg_len(0);
+                assert_eq!(sseq.len(), slen, "Sequence length mismatch");
             }
         }
     }
@@ -1068,7 +1033,7 @@ mod tests {
 
         if reader.read_block_into(&mut block).unwrap() {
             for record in block.iter() {
-                let sheader = record.sheader();
+                let sheader = record.seg_header(0);
                 // Header may be empty if not included in file
                 if !sheader.is_empty() {
                     // Should be valid UTF-8 if present
@@ -1085,8 +1050,8 @@ mod tests {
 
         if reader.read_block_into(&mut block).unwrap() {
             for record in block.iter() {
-                let squal = record.squal();
-                let slen = record.slen() as usize;
+                let squal = record.seg_qual(0);
+                let slen = record.seg_len(0);
 
                 if !squal.is_empty() {
                     assert_eq!(
@@ -1130,34 +1095,6 @@ mod tests {
     }
 
     // ==================== Decode Block Feature Tests ====================
-
-    #[test]
-    fn test_set_decode_block() {
-        let mut reader = MmapReader::new(TEST_VBQ_FILE).unwrap();
-
-        reader.set_decode_block(true);
-        // Just verify it doesn't panic - actual behavior depends on reading
-
-        reader.set_decode_block(false);
-        // Verify we can toggle it
-    }
-
-    #[test]
-    fn test_decode_block_affects_reading() {
-        let mut reader1 = MmapReader::new(TEST_VBQ_FILE).unwrap();
-        reader1.set_decode_block(true);
-        let mut block1 = reader1.new_block();
-
-        let mut reader2 = MmapReader::new(TEST_VBQ_FILE).unwrap();
-        reader2.set_decode_block(false);
-        let mut block2 = reader2.new_block();
-
-        // Both should read successfully
-        let result1 = reader1.read_block_into(&mut block1);
-        let result2 = reader2.read_block_into(&mut block2);
-
-        assert!(result1.is_ok() && result2.is_ok());
-    }
 
     // ==================== Parallel Processing Tests ====================
 
@@ -1293,7 +1230,6 @@ mod tests {
     #[test]
     fn test_get_decoded_s() {
         let mut reader = MmapReader::new(TEST_VBQ_FILE).unwrap();
-        reader.set_decode_block(true);
         let mut block = reader.new_block();
 
         if reader.read_block_into(&mut block).unwrap() && block.n_records() > 0 {
@@ -1307,7 +1243,6 @@ mod tests {
     #[test]
     fn test_get_decoded_x() {
         let mut reader = MmapReader::new(TEST_VBQ_FILE).unwrap();
-        reader.set_decode_block(true);
         let mut block = reader.new_block();
 
         if reader.read_block_into(&mut block).unwrap() && block.n_records() > 0 {
@@ -1395,13 +1330,13 @@ mod tests {
                 block.decode_all().unwrap();
 
                 for record in block.iter() {
-                    let xlen = record.xlen();
+                    let xlen = record.seg_len(1);
 
                     if xlen > 0 {
-                        let xseq = record.xseq();
+                        let xseq = record.seg_seq(1);
                         assert_eq!(
                             xseq.len(),
-                            xlen as usize,
+                            xlen,
                             "Extended sequence length should match xlen"
                         );
                     }

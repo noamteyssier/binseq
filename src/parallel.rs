@@ -74,18 +74,6 @@ impl BinseqReader {
         }
     }
 
-    /// Set whether to decode sequences at once in each block
-    ///
-    /// Note: This setting applies to VBQ readers only.
-    pub fn set_decode_block(&mut self, decode_block: bool) {
-        match self {
-            Self::Bq(_) | Self::Cbq(_) | Self::CbqStream(_) => {
-                // no-op
-            }
-            Self::Vbq(reader) => reader.set_decode_block(decode_block),
-        }
-    }
-
     /// Decode only `attributes` (and their dependencies); see [`cbq::AttributeSet`].
     ///
     /// Note: This setting applies to CBQ readers only.
@@ -108,14 +96,32 @@ impl BinseqReader {
         }
     }
 
+    /// Segments per record (1 for single reads, 2 for pairs).
+    #[must_use]
+    pub fn num_segments(&self) -> usize {
+        match self {
+            Self::Bq(reader) => 1 + usize::from(reader.is_paired()),
+            Self::Vbq(reader) => 1 + usize::from(reader.is_paired()),
+            Self::Cbq(reader) => reader.num_segments(),
+            Self::CbqStream(reader) => reader.header().num_segments(),
+        }
+    }
+
+    /// The file's metadata: `None` for BQ and VBQ, which cannot store it.
+    #[must_use]
+    pub fn metadata(&self) -> Option<&crate::cbq::Metadata> {
+        match self {
+            Self::Bq(_) | Self::Vbq(_) => None,
+            Self::Cbq(reader) => Some(reader.metadata()),
+            Self::CbqStream(reader) => Some(reader.metadata()),
+        }
+    }
+
+    /// Returns true if records have more than one segment.
+    #[deprecated(since = "0.12.0", note = "use `num_segments()`")]
     #[must_use]
     pub fn is_paired(&self) -> bool {
-        match self {
-            Self::Bq(reader) => reader.is_paired(),
-            Self::Vbq(reader) => reader.is_paired(),
-            Self::Cbq(reader) => reader.is_paired(),
-            Self::CbqStream(reader) => reader.header().is_paired(),
-        }
+        self.num_segments() > 1
     }
 
     /// The number of records, or `None` for a stream, whose count is unknown until it
@@ -326,7 +332,7 @@ mod testing {
         let stream = open();
         assert!(matches!(stream, BinseqReader::CbqStream(_)));
         assert_eq!(stream.num_records().unwrap(), None);
-        assert_eq!(stream.is_paired(), file.is_paired());
+        assert_eq!(stream.num_segments(), file.num_segments());
         assert_eq!(count(stream, None), n);
         assert_eq!(count(open(), Some(10..n / 2)), n / 2 - 10);
 
@@ -455,21 +461,6 @@ mod testing {
             let reader = BinseqReader::new(format!("./data/subset.{ext}")).unwrap();
             let processor = TestProcessor::default();
             assert!(reader.process_parallel_range(processor, 0, 100..0).is_err());
-        }
-    }
-
-    #[test]
-    fn test_set_decode_block() {
-        for ext in ["bq", "vbq", "cbq"] {
-            for opt in [true, false] {
-                eprintln!("Testing {ext} - decode {opt}");
-                let mut reader = BinseqReader::new(format!("./data/subset.{ext}")).unwrap();
-                reader.set_decode_block(opt);
-                let num_records = reader.num_records().unwrap().unwrap();
-                let processor = TestProcessor::default();
-                assert!(reader.process_parallel(processor.clone(), 0).is_ok());
-                assert_eq!(*processor.n_records.lock(), num_records);
-            }
         }
     }
 

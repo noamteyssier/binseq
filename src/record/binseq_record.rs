@@ -1,119 +1,228 @@
-use bitnuc_deprec::BitSize;
-
 use crate::Result;
 
-/// Record trait shared between BINSEQ variants.
+/// A record read from any BINSEQ variant: a flag and one or more segments.
 ///
-/// Implemented by the `RefRecord` type of each variant and consumed by
-/// [`ParallelProcessor`](crate::ParallelProcessor) for parallel processing.
+/// Each segment (for example a read mate, or a barcode read) has a sequence, quality
+/// scores and a header. Segments are numbered `0..num_segments()` in the order they were
+/// written. Sequences are ASCII nucleotides.
+///
+/// Implemented by the records each reader passes to a
+/// [`ParallelProcessor`](crate::ParallelProcessor). Use [`segment`](Self::segment) or
+/// [`segments`](Self::segments) for a view of one segment.
+///
+/// # Panics
+///
+/// The `seg_*` methods panic if `i >= num_segments()`.
 pub trait BinseqRecord {
-    /// Returns the bitsize of the record (number of bits per nucleotide)
-    fn bitsize(&self) -> BitSize;
-
     /// Returns the global index of the record.
     fn index(&self) -> u64;
 
     /// Returns the flag value of this record
     fn flag(&self) -> Option<u64>;
 
-    /// Returns the header of this record
-    fn sheader(&self) -> &[u8];
+    /// Returns the number of segments in this record (1 for single reads, 2 for pairs).
+    fn num_segments(&self) -> usize;
 
-    /// Returns the header of the extended/paired sequence (empty if not paired)
-    fn xheader(&self) -> &[u8];
+    /// Returns the sequence of segment `i` (ASCII).
+    fn seg_seq(&self, i: usize) -> &[u8];
 
-    /// Returns the length of the primary sequence of this record
-    fn slen(&self) -> u64;
-
-    /// Returns the length of the extended sequence of this record
-    fn xlen(&self) -> u64;
-
-    /// Returns a reference to the **encoded** primary sequence of this record
-    fn sbuf(&self) -> &[u64];
-
-    /// Returns a reference to the **encoded** extended sequence of this record.
+    /// Returns the quality scores of segment `i`.
     ///
-    /// Empty if no extended sequence is present.
-    fn xbuf(&self) -> &[u64];
+    /// Files without qualities return the reader's default score for every base.
+    fn seg_qual(&self, i: usize) -> &[u8];
 
-    /// Returns a reference to the quality scores of the primary sequence of this record.
+    /// Returns the header of segment `i`.
     ///
-    /// Empty if no quality scores are present.
-    fn squal(&self) -> &[u8] {
-        &[]
+    /// Files without headers return the record's index.
+    fn seg_header(&self, i: usize) -> &[u8];
+
+    /// Returns the length of segment `i`.
+    fn seg_len(&self, i: usize) -> usize {
+        self.seg_seq(i).len()
     }
 
-    /// Returns a reference to the quality scores of the extended sequence of this record.
-    ///
-    /// Empty if no quality scores are present.
-    fn xqual(&self) -> &[u8] {
-        &[]
-    }
-
-    /// Decodes the primary sequence of this record into the provided buffer.
-    fn decode_s(&self, buf: &mut Vec<u8>) -> Result<()> {
-        self.bitsize()
-            .decode(self.sbuf(), self.slen() as usize, buf)?;
-        Ok(())
-    }
-
-    /// Decodes the extended sequence of this record into the provided buffer.
-    fn decode_x(&self, buf: &mut Vec<u8>) -> Result<()> {
-        self.bitsize()
-            .decode(self.xbuf(), self.xlen() as usize, buf)?;
-        Ok(())
-    }
-
-    /// Returns the decoded primary sequence.
-    ///
-    /// Supported by every record passed to a [`ParallelProcessor`](crate::ParallelProcessor).
+    /// Returns a view of segment `i`.
     ///
     /// # Panics
     ///
-    /// The default implementation panics. [`bq::RefRecord`](crate::bq::RefRecord) (from
-    /// [`bq::MmapReader::get`](crate::bq::MmapReader::get) and
-    /// [`bq::StreamReader`](crate::bq::StreamReader)) is a view over the packed data with no
-    /// decoded buffer, so it does not override this; use [`decode_s`](Self::decode_s) instead.
-    fn sseq(&self) -> &[u8] {
-        unimplemented!("This record does not implement direct sequence access");
+    /// Panics if `i >= num_segments()`.
+    fn segment(&self, i: usize) -> Segment<'_, Self> {
+        if i >= self.num_segments() {
+            segment_out_of_range(i, self.num_segments());
+        }
+        Segment {
+            record: self,
+            index: i,
+        }
     }
 
-    /// Returns the decoded extended sequence.
-    ///
-    /// Supported by every record passed to a [`ParallelProcessor`](crate::ParallelProcessor).
-    ///
-    /// # Panics
-    ///
-    /// The default implementation panics. [`bq::RefRecord`](crate::bq::RefRecord) (from
-    /// [`bq::MmapReader::get`](crate::bq::MmapReader::get) and
-    /// [`bq::StreamReader`](crate::bq::StreamReader)) is a view over the packed data with no
-    /// decoded buffer, so it does not override this; use [`decode_x`](Self::decode_x) instead.
-    fn xseq(&self) -> &[u8] {
-        unimplemented!("This record does not implement direct sequence access");
-    }
-
-    /// Decodes the primary sequence into a newly allocated buffer (prefer [`decode_s`](Self::decode_s)).
-    fn decode_s_alloc(&self) -> Result<Vec<u8>> {
-        let mut buf = Vec::with_capacity(self.slen() as usize);
-        self.decode_s(&mut buf)?;
-        Ok(buf)
-    }
-
-    /// Decodes the extended sequence into a newly allocated buffer (prefer [`decode_x`](Self::decode_x)).
-    fn decode_x_alloc(&self) -> Result<Vec<u8>> {
-        let mut buf = Vec::with_capacity(self.xlen() as usize);
-        self.decode_x(&mut buf)?;
-        Ok(buf)
-    }
-
-    /// Returns true if the record is paired.
-    fn is_paired(&self) -> bool {
-        self.xlen() > 0
+    /// Returns a view of every segment, in order.
+    fn segments(&self) -> impl ExactSizeIterator<Item = Segment<'_, Self>> {
+        (0..self.num_segments()).map(move |index| Segment {
+            record: self,
+            index,
+        })
     }
 
     /// Returns true if the record has associated quality scores.
     fn has_quality(&self) -> bool {
-        !self.squal().is_empty()
+        !self.seg_qual(0).is_empty()
+    }
+
+    /// Returns the decoded primary sequence.
+    #[deprecated(since = "0.12.0", note = "use `seg_seq(0)`")]
+    fn sseq(&self) -> &[u8] {
+        self.seg_seq(0)
+    }
+
+    /// Returns the decoded extended sequence (empty if not paired).
+    #[deprecated(since = "0.12.0", note = "use `seg_seq(1)`")]
+    fn xseq(&self) -> &[u8] {
+        x(self, Self::seg_seq)
+    }
+
+    /// Returns the quality scores of the primary sequence.
+    #[deprecated(since = "0.12.0", note = "use `seg_qual(0)`")]
+    fn squal(&self) -> &[u8] {
+        self.seg_qual(0)
+    }
+
+    /// Returns the quality scores of the extended sequence (empty if not paired).
+    #[deprecated(since = "0.12.0", note = "use `seg_qual(1)`")]
+    fn xqual(&self) -> &[u8] {
+        x(self, Self::seg_qual)
+    }
+
+    /// Returns the header of the primary sequence.
+    #[deprecated(since = "0.12.0", note = "use `seg_header(0)`")]
+    fn sheader(&self) -> &[u8] {
+        self.seg_header(0)
+    }
+
+    /// Returns the header of the extended sequence (empty if not paired).
+    #[deprecated(since = "0.12.0", note = "use `seg_header(1)`")]
+    fn xheader(&self) -> &[u8] {
+        x(self, Self::seg_header)
+    }
+
+    /// Returns the length of the primary sequence.
+    #[deprecated(since = "0.12.0", note = "use `seg_len(0)`")]
+    fn slen(&self) -> u64 {
+        self.seg_len(0) as u64
+    }
+
+    /// Returns the length of the extended sequence (0 if not paired).
+    #[deprecated(since = "0.12.0", note = "use `seg_len(1)`")]
+    fn xlen(&self) -> u64 {
+        x(self, Self::seg_seq).len() as u64
+    }
+
+    /// Appends the primary sequence to `buf`.
+    #[deprecated(since = "0.12.0", note = "use `seg_seq(0)`")]
+    fn decode_s(&self, buf: &mut Vec<u8>) -> Result<()> {
+        buf.extend_from_slice(self.seg_seq(0));
+        Ok(())
+    }
+
+    /// Appends the extended sequence to `buf` (nothing if not paired).
+    #[deprecated(since = "0.12.0", note = "use `seg_seq(1)`")]
+    fn decode_x(&self, buf: &mut Vec<u8>) -> Result<()> {
+        buf.extend_from_slice(x(self, Self::seg_seq));
+        Ok(())
+    }
+
+    /// Returns the primary sequence in a new buffer.
+    #[deprecated(since = "0.12.0", note = "use `seg_seq(0).to_vec()`")]
+    fn decode_s_alloc(&self) -> Result<Vec<u8>> {
+        Ok(self.seg_seq(0).to_vec())
+    }
+
+    /// Returns the extended sequence in a new buffer (empty if not paired).
+    #[deprecated(since = "0.12.0", note = "use `seg_seq(1).to_vec()`")]
+    fn decode_x_alloc(&self) -> Result<Vec<u8>> {
+        Ok(x(self, Self::seg_seq).to_vec())
+    }
+
+    /// Returns true if the record has two segments.
+    #[deprecated(since = "0.12.0", note = "use `num_segments()`")]
+    fn is_paired(&self) -> bool {
+        self.num_segments() > 1
+    }
+}
+
+/// Panics for a segment index past the record's segments (shared by the `seg_*` impls).
+#[cold]
+#[track_caller]
+pub(crate) fn segment_out_of_range(i: usize, n: usize) -> ! {
+    panic!("segment {i} out of range ({n} segments)")
+}
+
+/// Segment 1 through `f`, or empty if there is none (what the old `x*` methods returned).
+fn x<'a, R: BinseqRecord + ?Sized>(record: &'a R, f: fn(&'a R, usize) -> &'a [u8]) -> &'a [u8] {
+    if record.num_segments() > 1 {
+        f(record, 1)
+    } else {
+        &[]
+    }
+}
+
+/// A view of one segment of a [`BinseqRecord`].
+///
+/// Holds only a reference to the record and the segment's index; every accessor forwards
+/// to the record.
+pub struct Segment<'a, R: BinseqRecord + ?Sized> {
+    record: &'a R,
+    index: usize,
+}
+
+impl<R: BinseqRecord + ?Sized> Clone for Segment<'_, R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<R: BinseqRecord + ?Sized> Copy for Segment<'_, R> {}
+
+impl<'a, R: BinseqRecord + ?Sized> Segment<'a, R> {
+    /// The segment's position in its record.
+    #[must_use]
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    /// The record this segment belongs to.
+    #[must_use]
+    pub fn record(&self) -> &'a R {
+        self.record
+    }
+
+    /// The sequence length.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.record.seg_len(self.index)
+    }
+
+    /// True if the sequence is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The sequence (ASCII).
+    #[must_use]
+    pub fn seq(&self) -> &'a [u8] {
+        self.record.seg_seq(self.index)
+    }
+
+    /// The quality scores.
+    #[must_use]
+    pub fn qual(&self) -> &'a [u8] {
+        self.record.seg_qual(self.index)
+    }
+
+    /// The header.
+    #[must_use]
+    pub fn header(&self) -> &'a [u8] {
+        self.record.seg_header(self.index)
     }
 }
 
@@ -121,153 +230,91 @@ pub trait BinseqRecord {
 mod tests {
     use super::*;
 
-    /// Minimal implementation exercising only the trait's required methods,
-    /// so that the default-method implementations get covered.
+    /// Implements only the required methods, so the provided ones get covered.
     struct MockRecord {
-        bitsize: BitSize,
-        index: u64,
-        flag: Option<u64>,
-        sbuf: Vec<u64>,
-        xbuf: Vec<u64>,
-        slen: u64,
-        xlen: u64,
-        squal: Vec<u8>,
+        seqs: Vec<&'static [u8]>,
+        quals: Vec<&'static [u8]>,
     }
 
     impl BinseqRecord for MockRecord {
-        fn bitsize(&self) -> BitSize {
-            self.bitsize
-        }
         fn index(&self) -> u64 {
-            self.index
+            7
         }
         fn flag(&self) -> Option<u64> {
-            self.flag
+            Some(3)
         }
-        fn sheader(&self) -> &[u8] {
-            b"seq_header"
+        fn num_segments(&self) -> usize {
+            self.seqs.len()
         }
-        fn xheader(&self) -> &[u8] {
-            b""
+        fn seg_seq(&self, i: usize) -> &[u8] {
+            self.seqs[i]
         }
-        fn slen(&self) -> u64 {
-            self.slen
+        fn seg_qual(&self, i: usize) -> &[u8] {
+            self.quals[i]
         }
-        fn xlen(&self) -> u64 {
-            self.xlen
-        }
-        fn sbuf(&self) -> &[u64] {
-            &self.sbuf
-        }
-        fn xbuf(&self) -> &[u64] {
-            &self.xbuf
-        }
-        fn squal(&self) -> &[u8] {
-            &self.squal
+        fn seg_header(&self, _i: usize) -> &[u8] {
+            b"7"
         }
     }
 
-    fn unpaired_record() -> MockRecord {
-        let seq = b"ACGTACGTAC";
-        let mut sbuf = Vec::new();
-        BitSize::Two.encode(seq, &mut sbuf).unwrap();
+    fn single() -> MockRecord {
         MockRecord {
-            bitsize: BitSize::Two,
-            index: 7,
-            flag: Some(3),
-            sbuf,
-            xbuf: Vec::new(),
-            slen: seq.len() as u64,
-            xlen: 0,
-            squal: Vec::new(),
+            seqs: vec![b"ACGT"],
+            quals: vec![b""],
         }
     }
 
-    fn paired_record() -> MockRecord {
-        let sseq = b"ACGTACGTAC";
-        let xseq = b"TTGGCCAATT";
-        let mut sbuf = Vec::new();
-        let mut xbuf = Vec::new();
-        BitSize::Two.encode(sseq, &mut sbuf).unwrap();
-        BitSize::Two.encode(xseq, &mut xbuf).unwrap();
+    fn triple() -> MockRecord {
         MockRecord {
-            bitsize: BitSize::Two,
-            index: 1,
-            flag: None,
-            sbuf,
-            xbuf,
-            slen: sseq.len() as u64,
-            xlen: xseq.len() as u64,
-            squal: vec![b'I'; sseq.len()],
+            seqs: vec![b"ACGT", b"TT", b""],
+            quals: vec![b"IIII", b"FF", b""],
         }
     }
 
     #[test]
-    fn test_default_index_and_flag() {
-        let record = unpaired_record();
-        assert_eq!(record.index(), 7);
-        assert_eq!(record.flag(), Some(3));
+    fn test_segments() {
+        let record = triple();
+        let segs: Vec<_> = record.segments().collect();
+        assert_eq!(segs.len(), 3);
+        assert_eq!(segs[1].index(), 1);
+        assert_eq!(segs[1].seq(), b"TT");
+        assert_eq!(segs[1].qual(), b"FF");
+        assert_eq!(segs[1].header(), b"7");
+        assert_eq!(segs[0].len(), 4);
+        assert!(segs[2].is_empty());
+        assert_eq!(record.segment(0).record().index(), 7);
     }
 
     #[test]
-    fn test_decode_s() {
-        let record = unpaired_record();
-        let mut buf = Vec::new();
-        record.decode_s(&mut buf).unwrap();
-        assert_eq!(buf, b"ACGTACGTAC");
-    }
-
-    #[test]
-    fn test_decode_x() {
-        let record = paired_record();
-        let mut buf = Vec::new();
-        record.decode_x(&mut buf).unwrap();
-        assert_eq!(buf, b"TTGGCCAATT");
-    }
-
-    #[test]
-    fn test_decode_s_alloc() {
-        let record = unpaired_record();
-        let buf = record.decode_s_alloc().unwrap();
-        assert_eq!(buf, b"ACGTACGTAC");
-    }
-
-    #[test]
-    fn test_decode_x_alloc() {
-        let record = paired_record();
-        let buf = record.decode_x_alloc().unwrap();
-        assert_eq!(buf, b"TTGGCCAATT");
-    }
-
-    #[test]
-    #[should_panic(expected = "does not implement direct sequence access")]
-    fn test_sseq_default_panics() {
-        let record = unpaired_record();
-        let _ = record.sseq();
-    }
-
-    #[test]
-    #[should_panic(expected = "does not implement direct sequence access")]
-    fn test_xseq_default_panics() {
-        let record = unpaired_record();
-        let _ = record.xseq();
-    }
-
-    #[test]
-    fn test_is_paired() {
-        assert!(!unpaired_record().is_paired());
-        assert!(paired_record().is_paired());
+    #[should_panic(expected = "out of range")]
+    fn test_segment_out_of_range() {
+        let _ = single().segment(1);
     }
 
     #[test]
     fn test_has_quality() {
-        assert!(!unpaired_record().has_quality());
-        assert!(paired_record().has_quality());
+        assert!(!single().has_quality());
+        assert!(triple().has_quality());
     }
 
     #[test]
-    fn test_default_xqual_is_empty() {
-        let record = unpaired_record();
-        assert!(record.xqual().is_empty());
+    #[allow(deprecated)]
+    fn test_deprecated_aliases() {
+        let record = triple();
+        assert_eq!(record.sseq(), b"ACGT");
+        assert_eq!(record.xseq(), b"TT");
+        assert_eq!(record.xqual(), b"FF");
+        assert_eq!(record.xlen(), 2);
+        assert!(record.is_paired());
+        let mut buf = Vec::new();
+        record.decode_x(&mut buf).unwrap();
+        assert_eq!(buf, b"TT");
+
+        let record = single();
+        assert_eq!(record.xseq(), b"");
+        assert_eq!(record.xheader(), b"");
+        assert_eq!(record.xlen(), 0);
+        assert!(!record.is_paired());
+        assert_eq!(record.decode_s_alloc().unwrap(), b"ACGT");
     }
 }

@@ -1,4 +1,4 @@
 pub use super::{
-    BinseqReader, BinseqRecord, ParallelProcessor, ParallelReader, SequencingRecord,
-    SequencingRecordBuilder,
+    BinseqReader, BinseqRecord, ParallelProcessor, ParallelReader, Segment, SequencingRecord,
+    SequencingSegment,
 };

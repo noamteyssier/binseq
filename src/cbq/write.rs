@@ -6,7 +6,7 @@ use crate::{
     Result, SequencingRecord,
     cbq::core::{
         Attribute, BlockHeader, CodecPolicy, ColumnarBlock, FileHeader, Index, IndexFooter,
-        IndexHeader,
+        IndexHeader, Metadata,
     },
     error::WriteError,
 };
@@ -46,12 +46,19 @@ impl<W: io::Write + Clone> Clone for ColumnarBlockWriter<W> {
 impl<W: io::Write> ColumnarBlockWriter<W> {
     /// Creates a new writer with the header written to the inner writer
     pub fn new(inner: W, header: FileHeader) -> Result<Self> {
-        // Build the writer
+        Self::with_metadata(inner, header, &Metadata::default())
+    }
+
+    /// Creates a new writer, writing the header and then `metadata` to the inner writer.
+    ///
+    /// The header's metadata length is set from `metadata`, whatever `header` held.
+    pub fn with_metadata(inner: W, mut header: FileHeader, metadata: &Metadata) -> Result<Self> {
+        let section = metadata.encode();
+        // `Metadata::insert` keeps the section within `MAX_METADATA_LEN`
+        header.set_metadata_len(section.len() as u32);
         let mut writer = Self::new_headless(inner, header)?;
-
-        // Ensure the header is written to the file
         writer.inner.write_all(header.as_bytes())?;
-
+        writer.inner.write_all(&section)?;
         Ok(writer)
     }
 
@@ -204,7 +211,7 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
     }
 
     fn write_index(&mut self) -> Result<()> {
-        let index = Index::from_block_headers(&self.headers);
+        let index = Index::from_block_headers(&self.headers, self.block.header.data_start());
         let z_index = index.encoded()?;
         let header = IndexHeader::new(index.size(), &z_index);
         let footer = IndexFooter::new(z_index.len() as u64);
@@ -309,7 +316,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        BinseqRecord, SequencingRecordBuilder,
+        BinseqRecord, SequencingRecord, SequencingSegment,
         cbq::{Reader, core::FileHeaderBuilder},
     };
 
@@ -325,11 +332,10 @@ mod tests {
     }
 
     /// Build a sequence-only record from a sequence slice.
-    fn record(seq: &[u8]) -> SequencingRecord<'_> {
-        SequencingRecordBuilder::default()
-            .s_seq(seq)
-            .build()
-            .expect("failed to build record")
+    macro_rules! record {
+        ($seq:expr) => {
+            SequencingRecord::new().segment(SequencingSegment::new($seq))
+        };
     }
 
     /// Read every sequence back from a finished CBQ byte buffer.
@@ -338,7 +344,7 @@ mod tests {
         let mut out = Vec::new();
         while let Some(block) = reader.next_block().expect("failed to read block") {
             for rec in block.records() {
-                out.push(rec.sseq().to_vec());
+                out.push(rec.seg_seq(0).to_vec());
             }
         }
         out
@@ -350,7 +356,7 @@ mod tests {
     fn test_flush_makes_records_visible() -> crate::Result<()> {
         let mut w = ColumnarBlockWriter::new(Vec::new(), header(1 << 20))?;
         for seq in &sample_sequences()[..3] {
-            w.push(record(seq))?;
+            w.push(record!(seq))?;
         }
         w.flush()?;
 
@@ -365,7 +371,7 @@ mod tests {
         }
         assert_eq!(n, 3);
 
-        w.push(record(&sample_sequences()[3]))?;
+        w.push(record!(&sample_sequences()[3]))?;
         w.finish()?;
         assert_eq!(read_all_sequences(w.inner_data().to_vec()).len(), 4);
         Ok(())
@@ -389,11 +395,11 @@ mod tests {
         let seqs = sample_sequences();
         let mut w = ColumnarBlockWriter::new(Vec::new(), header(1024))?;
         for seq in &seqs[..8] {
-            assert!(w.push_sample(record(seq))?);
+            assert!(w.push_sample(record!(seq))?);
         }
         w.settle_codec_policies()?;
         for seq in &seqs[8..] {
-            w.push(record(seq))?;
+            w.push(record!(seq))?;
         }
         w.finish()?;
         assert_eq!(read_all_sequences(w.inner), seqs[8..].to_vec());
@@ -406,24 +412,24 @@ mod tests {
         let seq = b"ACGTACGT";
 
         let mut w = ColumnarBlockWriter::new(Vec::new(), header(1024))?;
-        w.push(record(seq))?;
-        assert!(w.push_sample(record(seq)).is_err());
+        w.push(record!(seq))?;
+        assert!(w.push_sample(record!(seq)).is_err());
         assert!(
             w.settle_codec_policies().is_err(),
             "would discard a pushed record"
         );
 
         let mut w = ColumnarBlockWriter::new(Vec::new(), header(1024))?;
-        w.push_sample(record(seq))?;
-        assert!(w.push(record(seq)).is_err());
+        w.push_sample(record!(seq))?;
+        assert!(w.push(record!(seq)).is_err());
         assert!(w.flush().is_err());
         assert!(w.finish().is_err());
         let mut local = ColumnarBlockWriter::new_headless(Vec::new(), header(1024))?;
-        local.push(record(seq))?;
+        local.push(record!(seq))?;
         assert!(w.ingest(&mut local).is_err());
         assert!(local.ingest(&mut w).is_err());
         w.settle_codec_policies()?;
-        w.push(record(seq))?;
+        w.push(record!(seq))?;
         Ok(())
     }
 
@@ -441,10 +447,7 @@ mod tests {
             .map(|i| if i % 7 == 0 { b'#' } else { b'F' })
             .collect();
         for seq in &seqs {
-            let rec = SequencingRecordBuilder::default()
-                .s_seq(seq)
-                .s_qual(&qual)
-                .build()?;
+            let rec = SequencingRecord::new().segment(SequencingSegment::new(seq).qual(&qual));
             w.push_sample(rec)?;
         }
         w.settle_codec_policies()?;
@@ -464,7 +467,7 @@ mod tests {
         // Push enough records to flush several completed blocks plus a partial tail.
         let seqs = sample_sequences();
         for seq in &seqs {
-            local.push(record(seq))?;
+            local.push(record!(seq))?;
         }
 
         // There must be both completed blocks (compressed bytes) and an
@@ -520,7 +523,7 @@ mod tests {
         // Simulate batches: push a chunk, drain completed blocks, repeat.
         for chunk in seqs.chunks(7) {
             for seq in chunk {
-                local.push(record(seq))?;
+                local.push(record!(seq))?;
             }
             global.ingest_completed(&mut local)?;
         }
@@ -548,7 +551,7 @@ mod tests {
 
         let seqs = sample_sequences();
         for seq in &seqs {
-            local.push(record(seq))?;
+            local.push(record!(seq))?;
         }
 
         global.ingest(&mut local)?;
@@ -575,7 +578,7 @@ mod tests {
         for group in seqs.chunks(seqs.len().div_ceil(3)) {
             let mut local = ColumnarBlockWriter::new_headless(Vec::new(), header(block_size))?;
             for seq in group {
-                local.push(record(seq))?;
+                local.push(record!(seq))?;
                 expected.push(seq.clone());
             }
             global.ingest(&mut local)?;
@@ -621,7 +624,7 @@ mod tests {
             "test fixture must actually contain N's to exercise npos"
         );
         for seq in &seqs {
-            writer.push(record(seq))?;
+            writer.push(record!(seq))?;
         }
         writer.finish()?;
 
@@ -643,7 +646,7 @@ mod tests {
         let mut global = ColumnarBlockWriter::new(Vec::new(), header(block_size))?;
         let mut local = ColumnarBlockWriter::new_headless(Vec::new(), header(block_size))?;
 
-        local.push(record(b"ACGTACGTACGT"))?;
+        local.push(record!(b"ACGTACGTACGT"))?;
         assert!(
             local.inner_data().is_empty(),
             "no block should have flushed"
