@@ -191,6 +191,14 @@ pub enum WriteError {
     )]
     RecordSizeExceedsMaximumBlockSize(usize, usize),
 
+    /// A CBQ writer was used while it held a codec sample
+    #[error("Cannot {0} a CBQ writer holding a codec sample; call settle_codec_policies first")]
+    CodecSamplePending(&'static str),
+
+    /// A CBQ writer was sampled for codecs after records were pushed to it
+    #[error("Cannot sample codecs on a CBQ writer that already holds records")]
+    CodecSampleAfterRecords,
+
     /// Attempted to ingest blocks with a different size than expected
     #[error(
         "Incompatible block sizes encountered in BlockWriter Ingest. Found ({1}) Expected ({0})"
