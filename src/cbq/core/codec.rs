@@ -56,6 +56,25 @@ impl Attribute {
     pub(crate) fn from_u8(id: u8) -> Option<Self> {
         Self::ALL.get(id as usize).copied()
     }
+
+    /// Stable lowercase name, also used by [`Display`](std::fmt::Display).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::SeqLen => "seq_len",
+            Self::Seq => "seq",
+            Self::NPos => "npos",
+            Self::Flags => "flags",
+            Self::Headers => "headers",
+            Self::Quality => "quality",
+        }
+    }
+}
+
+impl std::fmt::Display for Attribute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
 }
 
 /// The attributes a reader decodes (by default all of them).
@@ -152,6 +171,23 @@ impl Codec {
             Self::Phrase => attribute == Attribute::Quality,
             Self::NameTok => attribute == Attribute::Headers,
         }
+    }
+
+    /// Stable lowercase name, also used by [`Display`](std::fmt::Display).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Stored => "stored",
+            Self::Zstd => "zstd",
+            Self::Phrase => "phrase",
+            Self::NameTok => "name_tok",
+        }
+    }
+}
+
+impl std::fmt::Display for Codec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
     }
 }
 
@@ -340,6 +376,20 @@ pub(crate) fn decode_into(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Names are a display contract for tools like `bqtools info`: don't change them.
+    #[test]
+    fn display_names() {
+        let attrs: Vec<String> = Attribute::ALL.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            attrs,
+            ["seq_len", "seq", "npos", "flags", "headers", "quality"]
+        );
+        let codecs: Vec<String> = (0..=3)
+            .map(|id| Codec::from_u8(id).unwrap().to_string())
+            .collect();
+        assert_eq!(codecs, ["stored", "zstd", "phrase", "name_tok"]);
+    }
 
     /// A tiny binned quality string: long runs so both methods shrink it.
     const INPUT: &[u8] = b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
