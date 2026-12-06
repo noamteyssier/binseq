@@ -18,8 +18,9 @@
 //!     .unwrap();
 //!
 //! // Write a record
-//! let segments = [SequencingSegment::new(b"ACGTACGT").qual(b"IIIIIIII").header(b"seq1")];
-//! writer.push(SequencingRecord::new(&segments, None)).unwrap();
+//! let record = SequencingRecord::new()
+//!     .segment(SequencingSegment::new(b"ACGTACGT").qual(b"IIIIIIII").header(b"seq1"));
+//! writer.push(record).unwrap();
 //! writer.finish().unwrap();
 //! ```
 //!
@@ -42,8 +43,8 @@
 //! let mut local = global.new_headless_buffer().unwrap();
 //!
 //! // Write to local buffer
-//! let segments = [SequencingSegment::new(b"ACGTACGT")];
-//! local.push(SequencingRecord::new(&segments, None)).unwrap();
+//! let record = SequencingRecord::new().segment(SequencingSegment::new(b"ACGTACGT"));
+//! local.push(record).unwrap();
 //!
 //! // Merge into global writer
 //! global.ingest(&mut local).unwrap();
@@ -750,8 +751,7 @@ mod tests {
             .headers(false)
             .build(Cursor::new(Vec::new()))?;
 
-        let record_segs = [SequencingSegment::new(b"ACGTACGTACGT")];
-        let record = SequencingRecord::new(&record_segs, None);
+        let record = SequencingRecord::new().segment(SequencingSegment::new(b"ACGTACGTACGT"));
 
         let written = writer.push(record)?;
         assert!(written);
@@ -768,8 +768,7 @@ mod tests {
             .headers(false)
             .build(Cursor::new(Vec::new()))?;
 
-        let record_segs = [SequencingSegment::new(b"ACGTACGTACGT")];
-        let record = SequencingRecord::new(&record_segs, None);
+        let record = SequencingRecord::new().segment(SequencingSegment::new(b"ACGTACGTACGT"));
 
         let written = writer.push(record)?;
         assert!(written);
@@ -785,8 +784,7 @@ mod tests {
             .paired(false)
             .build(Cursor::new(Vec::new()))?;
 
-        let record_segs = [SequencingSegment::new(b"ACGTACGTACGT")];
-        let record = SequencingRecord::new(&record_segs, None);
+        let record = SequencingRecord::new().segment(SequencingSegment::new(b"ACGTACGTACGT"));
 
         let written = writer.push(record)?;
         assert!(written);
@@ -862,8 +860,7 @@ mod tests {
         let mut local = global.new_headless_buffer()?;
 
         // Write to local
-        let record_segs = [SequencingSegment::new(b"ACGTACGTACGT")];
-        let record = SequencingRecord::new(&record_segs, None);
+        let record = SequencingRecord::new().segment(SequencingSegment::new(b"ACGTACGTACGT"));
         local.push(record)?;
 
         // Ingest into global
@@ -884,8 +881,7 @@ mod tests {
         let mut local = global.new_headless_buffer()?;
 
         // Write to local
-        let record_segs = [SequencingSegment::new(b"ACGTACGTACGT")];
-        let record = SequencingRecord::new(&record_segs, None);
+        let record = SequencingRecord::new().segment(SequencingSegment::new(b"ACGTACGTACGT"));
         local.push(record)?;
 
         // Ingest into global
@@ -905,8 +901,7 @@ mod tests {
         let mut local = global.new_headless_buffer()?;
 
         // Write to local
-        let record_segs = [SequencingSegment::new(b"ACGTACGTACGT")];
-        let record = SequencingRecord::new(&record_segs, None);
+        let record = SequencingRecord::new().segment(SequencingSegment::new(b"ACGTACGTACGT"));
         local.push(record)?;
 
         // Ingest into global
@@ -943,40 +938,41 @@ mod tests {
 
     /// Helper to create a minimal single-end record (sequence only)
     fn minimal_single_record() -> SequencingRecord<'static> {
-        const SEGMENTS: &[SequencingSegment<'static>] =
-            &[SequencingSegment::new(b"ACGTACGTACGTACGTACGTACGTACGTACGT")];
-        SequencingRecord::new(SEGMENTS, None)
+        SequencingRecord::new().segment(SequencingSegment::new(b"ACGTACGTACGTACGTACGTACGTACGTACGT"))
     }
 
     /// Helper to create a minimal paired record (sequences only)
     fn minimal_paired_record() -> SequencingRecord<'static> {
-        const SEGMENTS: &[SequencingSegment<'static>] = &[
-            SequencingSegment::new(b"ACGTACGTACGTACGTACGTACGTACGTACGT"),
-            SequencingSegment::new(b"TGCATGCATGCATGCATGCATGCATGCATGCA"),
-        ];
-        SequencingRecord::new(SEGMENTS, None)
+        SequencingRecord::new()
+            .segment(SequencingSegment::new(b"ACGTACGTACGTACGTACGTACGTACGTACGT"))
+            .segment(SequencingSegment::new(b"TGCATGCATGCATGCATGCATGCATGCATGCA"))
     }
 
     /// Helper to create a fully-specified single-end record
     fn full_single_record() -> SequencingRecord<'static> {
-        const SEGMENTS: &[SequencingSegment<'static>] =
-            &[SequencingSegment::new(b"ACGTACGTACGTACGTACGTACGTACGTACGT")
-                .qual(b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII")
-                .header(b"read1")];
-        SequencingRecord::new(SEGMENTS, Some(42u64))
+        SequencingRecord::new()
+            .segment(
+                SequencingSegment::new(b"ACGTACGTACGTACGTACGTACGTACGTACGT")
+                    .qual(b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII")
+                    .header(b"read1"),
+            )
+            .flag(42)
     }
 
     /// Helper to create a fully-specified paired record
     fn full_paired_record() -> SequencingRecord<'static> {
-        const SEGMENTS: &[SequencingSegment<'static>] = &[
-            SequencingSegment::new(b"ACGTACGTACGTACGTACGTACGTACGTACGT")
-                .qual(b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII")
-                .header(b"read1"),
-            SequencingSegment::new(b"TGCATGCATGCATGCATGCATGCATGCATGCA")
-                .qual(b"JJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ")
-                .header(b"read2"),
-        ];
-        SequencingRecord::new(SEGMENTS, Some(42u64))
+        SequencingRecord::new()
+            .segment(
+                SequencingSegment::new(b"ACGTACGTACGTACGTACGTACGTACGTACGT")
+                    .qual(b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII")
+                    .header(b"read1"),
+            )
+            .segment(
+                SequencingSegment::new(b"TGCATGCATGCATGCATGCATGCATGCATGCA")
+                    .qual(b"JJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ")
+                    .header(b"read2"),
+            )
+            .flag(42)
     }
 
     // ==================== Writer x Record Specification Matrix ====================

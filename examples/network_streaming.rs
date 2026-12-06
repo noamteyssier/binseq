@@ -27,8 +27,9 @@ fn server(header: FileHeader, sequence: &[u8]) -> Result<()> {
 
     // Write sequences in a loop
     for i in 0..10 {
-        let record_segs = [SequencingSegment::new(sequence)];
-        let record = SequencingRecord::new(&record_segs, Some(i));
+        let record = SequencingRecord::new()
+            .segment(SequencingSegment::new(sequence))
+            .flag(i);
         writer.push(record)?;
         println!("Server: Sent record {i}");
 

@@ -770,10 +770,11 @@ mod tests {
         writer.set_compression_level(5).unwrap();
         for i in 0..20u8 {
             let seq = [b"ACGT"[i as usize % 4]; 30];
-            let record_segs = [SequencingSegment::new(&seq)
-                .qual(&[b'I'; 30])
-                .header(b"read")];
-            let record = SequencingRecord::new(&record_segs, None);
+            let record = SequencingRecord::new().segment(
+                SequencingSegment::new(&seq)
+                    .qual(&[b'I'; 30])
+                    .header(b"read"),
+            );
             writer.push(record).unwrap();
         }
         writer.finish().unwrap();

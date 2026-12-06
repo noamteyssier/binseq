@@ -213,6 +213,10 @@ pub enum WriteError {
     #[error("Record has {found} segments, but the writer writes {expected}")]
     SegmentCount { expected: usize, found: usize },
 
+    /// A record built with `SequencingRecord::segment` has more segments than it can hold
+    #[error("Record has {found} segments; use SequencingRecord::from_segments for more than {max}")]
+    TooManySegments { found: usize, max: usize },
+
     /// A segment's quality scores are not as long as its sequence
     #[error("Segment {segment} has {qual} quality scores for {seq} bases")]
     QualityLength {

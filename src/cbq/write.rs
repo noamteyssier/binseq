@@ -327,7 +327,7 @@ mod tests {
     /// Build a sequence-only record from a sequence slice.
     macro_rules! record {
         ($seq:expr) => {
-            SequencingRecord::new(&[SequencingSegment::new($seq)], None)
+            SequencingRecord::new().segment(SequencingSegment::new($seq))
         };
     }
 
@@ -440,8 +440,7 @@ mod tests {
             .map(|i| if i % 7 == 0 { b'#' } else { b'F' })
             .collect();
         for seq in &seqs {
-            let rec_segs = [SequencingSegment::new(seq).qual(&qual)];
-            let rec = SequencingRecord::new(&rec_segs, None);
+            let rec = SequencingRecord::new().segment(SequencingSegment::new(seq).qual(&qual));
             w.push_sample(rec)?;
         }
         w.settle_codec_policies()?;

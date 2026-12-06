@@ -285,8 +285,7 @@ mod testing {
         let mut writer = WriterBuilder::default()
             .header(FileHeaderBuilder::new().slen(8).build()?)
             .build(Vec::new())?;
-        let record_segs = [SequencingSegment::new(b"ACGT")];
-        let record = SequencingRecord::new(&record_segs, None);
+        let record = SequencingRecord::new().segment(SequencingSegment::new(b"ACGT"));
         assert!(writer.push(record).is_err());
         Ok(())
     }
@@ -296,11 +295,9 @@ mod testing {
         let mut writer = WriterBuilder::default()
             .header(FileHeaderBuilder::new().slen(8).xlen(8).build()?)
             .build(Vec::new())?;
-        let record_segs = [
-            SequencingSegment::new(b"ACGTACGT"),
-            SequencingSegment::new(b"ACGT"),
-        ];
-        let record = SequencingRecord::new(&record_segs, None);
+        let record = SequencingRecord::new()
+            .segment(SequencingSegment::new(b"ACGTACGT"))
+            .segment(SequencingSegment::new(b"ACGT"));
         assert!(writer.push(record).is_err());
         Ok(())
     }
@@ -320,8 +317,7 @@ mod testing {
         let mut writer = WriterBuilder::default()
             .header(FileHeaderBuilder::new().slen(8).build()?)
             .build(Vec::new())?;
-        let record_segs = [SequencingSegment::new(b"ACGTACGT")];
-        let record = SequencingRecord::new(&record_segs, None);
+        let record = SequencingRecord::new().segment(SequencingSegment::new(b"ACGTACGT"));
         assert!(writer.push(record)?);
         Ok(())
     }
@@ -331,8 +327,7 @@ mod testing {
         let mut writer = WriterBuilder::default()
             .header(FileHeaderBuilder::new().slen(8).build()?)
             .build(Vec::new())?;
-        let record_segs = [SequencingSegment::new(b"NNNNNNNN")];
-        let record = SequencingRecord::new(&record_segs, None);
+        let record = SequencingRecord::new().segment(SequencingSegment::new(b"NNNNNNNN"));
         assert!(!writer.push(record)?);
         Ok(())
     }
@@ -342,11 +337,9 @@ mod testing {
         let mut writer = WriterBuilder::default()
             .header(FileHeaderBuilder::new().slen(8).xlen(8).build()?)
             .build(Vec::new())?;
-        let record_segs = [
-            SequencingSegment::new(b"ACGTACGT"),
-            SequencingSegment::new(b"TTGGCCAA"),
-        ];
-        let record = SequencingRecord::new(&record_segs, None);
+        let record = SequencingRecord::new()
+            .segment(SequencingSegment::new(b"ACGTACGT"))
+            .segment(SequencingSegment::new(b"TTGGCCAA"));
         assert!(writer.push(record)?);
         Ok(())
     }
@@ -356,11 +349,9 @@ mod testing {
         let mut writer = WriterBuilder::default()
             .header(FileHeaderBuilder::new().slen(8).xlen(8).build()?)
             .build(Vec::new())?;
-        let record_segs = [
-            SequencingSegment::new(b"NNNNNNNN"),
-            SequencingSegment::new(b"TTGGCCAA"),
-        ];
-        let record = SequencingRecord::new(&record_segs, None);
+        let record = SequencingRecord::new()
+            .segment(SequencingSegment::new(b"NNNNNNNN"))
+            .segment(SequencingSegment::new(b"TTGGCCAA"));
         assert!(!writer.push(record)?);
         Ok(())
     }
@@ -371,8 +362,7 @@ mod testing {
             .header(FileHeaderBuilder::new().slen(8).xlen(8).build()?)
             .build(Vec::new())?;
         // Writer expects paired records but record has no x_seq
-        let record_segs = [SequencingSegment::new(b"ACGTACGT")];
-        let record = SequencingRecord::new(&record_segs, None);
+        let record = SequencingRecord::new().segment(SequencingSegment::new(b"ACGTACGT"));
         let result = writer.push(record);
         assert!(result.is_err());
         Ok(())
@@ -383,8 +373,9 @@ mod testing {
         let mut writer = WriterBuilder::default()
             .header(FileHeaderBuilder::new().slen(8).flags(true).build()?)
             .build(Vec::new())?;
-        let record_segs = [SequencingSegment::new(b"ACGTACGT")];
-        let record = SequencingRecord::new(&record_segs, Some(99));
+        let record = SequencingRecord::new()
+            .segment(SequencingSegment::new(b"ACGTACGT"))
+            .flag(99);
         assert!(writer.push(record)?);
         Ok(())
     }
@@ -412,8 +403,7 @@ mod testing {
             .headless(true)
             .build(Vec::new())?;
 
-        let record_segs = [SequencingSegment::new(b"ACGTACGT")];
-        let record = SequencingRecord::new(&record_segs, None);
+        let record = SequencingRecord::new().segment(SequencingSegment::new(b"ACGTACGT"));
         other_writer.push(record)?;
 
         main_writer.ingest(&mut other_writer)?;
@@ -438,9 +428,9 @@ mod testing {
         let header = FileHeaderBuilder::new().slen(4).flags(true).build()?;
         let mut writer = WriterBuilder::default().header(header).build(Vec::new())?;
         let skipped = [SequencingSegment::new(b"ACGN")];
-        assert!(!writer.push(SequencingRecord::new(&skipped, Some(1)))?);
+        assert!(!writer.push(SequencingRecord::from_segments(&skipped, Some(1)))?);
         let kept = [SequencingSegment::new(b"ACGT")];
-        assert!(writer.push(SequencingRecord::new(&kept, Some(2)))?);
+        assert!(writer.push(SequencingRecord::from_segments(&kept, Some(2)))?);
         let bytes = writer.into_inner();
         // header, then one record: flag + one word
         assert_eq!(bytes.len(), crate::bq::SIZE_HEADER + 16);

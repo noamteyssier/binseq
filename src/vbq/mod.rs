@@ -79,8 +79,9 @@
 //!     .unwrap();
 //!
 //! // Write a sequence with quality scores and header
-//! let segments = [SequencingSegment::new(b"ACGTACGT").qual(b"IIIIFFFF").header(b"sequence_001")];
-//! writer.push(SequencingRecord::new(&segments, None)).unwrap();
+//! let record = SequencingRecord::new()
+//!     .segment(SequencingSegment::new(b"ACGTACGT").qual(b"IIIIFFFF").header(b"sequence_001"));
+//! writer.push(record).unwrap();
 //! writer.finish().unwrap();
 //!
 //! /*

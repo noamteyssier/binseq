@@ -1106,11 +1106,10 @@ mod tests {
         for i in 0..5 {
             let s_seq = vec![b"ACGT"[i % 4]; 64];
             let x_seq = vec![b"TGCA"[i % 4]; 32];
-            let segments = [
-                SequencingSegment::new(&s_seq),
-                SequencingSegment::new(&x_seq),
-            ];
-            let record = SequencingRecord::new(&segments[..=usize::from(paired)], None);
+            let mut record = SequencingRecord::new().segment(SequencingSegment::new(&s_seq));
+            if paired {
+                record = record.segment(SequencingSegment::new(&x_seq));
+            }
             writer.push(record).unwrap();
         }
         writer.flush().unwrap();

@@ -214,8 +214,10 @@ impl<W: Write> Writer<W> {
     ///     .build(File::create("example.vbq").unwrap())
     ///     .unwrap();
     ///
-    /// let segments = [SequencingSegment::new(b"ACGTACGT").qual(b"IIIIFFFF").header(b"seq_001")];
-    /// writer.push(SequencingRecord::new(&segments, Some(42))).unwrap();
+    /// let record = SequencingRecord::new()
+    ///     .segment(SequencingSegment::new(b"ACGTACGT").qual(b"IIIIFFFF").header(b"seq_001"))
+    ///     .flag(42);
+    /// writer.push(record).unwrap();
     /// writer.finish().unwrap();
     /// ```
     pub fn push(&mut self, record: SequencingRecord) -> Result<bool> {
@@ -707,15 +709,12 @@ mod tests {
         let valid = b"ACGT".repeat(25); // 100 bp
         let invalid = b"N".repeat(300); // always skipped by IgnoreSequence
         for _ in 0..200 {
-            let invalid_record_segs = [SequencingSegment::new(&invalid)];
-            let invalid_record = SequencingRecord::new(&invalid_record_segs, None);
+            let invalid_record = SequencingRecord::new().segment(SequencingSegment::new(&invalid));
             assert!(!skipped.push(invalid_record)?);
 
-            let valid_record_segs = [SequencingSegment::new(&valid)];
-            let valid_record = SequencingRecord::new(&valid_record_segs, None);
+            let valid_record = SequencingRecord::new().segment(SequencingSegment::new(&valid));
             assert!(plain.push(valid_record)?);
-            let valid_record_segs = [SequencingSegment::new(&valid)];
-            let valid_record = SequencingRecord::new(&valid_record_segs, None);
+            let valid_record = SequencingRecord::new().segment(SequencingSegment::new(&valid));
             assert!(skipped.push(valid_record)?);
         }
         plain.finish()?;
@@ -780,8 +779,9 @@ mod tests {
             .build(Vec::new())?;
 
         // Write a single sequence
-        let record_segs = [SequencingSegment::new(b"ACGTACGTACGT")];
-        let record = SequencingRecord::new(&record_segs, Some(1));
+        let record = SequencingRecord::new()
+            .segment(SequencingSegment::new(b"ACGTACGTACGT"))
+            .flag(1);
         source.push(record)?;
 
         // We have not crossed a boundary
@@ -828,8 +828,9 @@ mod tests {
 
         // Write multiple sequences
         for _ in 0..30 {
-            let record_segs = [SequencingSegment::new(b"ACGTACGTACGT")];
-            let record = SequencingRecord::new(&record_segs, Some(1));
+            let record = SequencingRecord::new()
+                .segment(SequencingSegment::new(b"ACGTACGTACGT"))
+                .flag(1);
             source.push(record)?;
         }
         // We have not crossed a boundary
@@ -876,8 +877,9 @@ mod tests {
 
         // Write multiple sequences (will cross boundary)
         for _ in 0..30000 {
-            let record_segs = [SequencingSegment::new(b"ACGTACGTACGT")];
-            let record = SequencingRecord::new(&record_segs, Some(1));
+            let record = SequencingRecord::new()
+                .segment(SequencingSegment::new(b"ACGTACGTACGT"))
+                .flag(1);
             source.push(record)?;
         }
 
@@ -928,8 +930,9 @@ mod tests {
         let seq = b"ACGTACGTACGT";
         let qual = vec![40u8; seq.len()];
         for i in 0..5 {
-            let record_segs = [SequencingSegment::new(seq).qual(&qual)];
-            let record = SequencingRecord::new(&record_segs, Some(i));
+            let record = SequencingRecord::new()
+                .segment(SequencingSegment::new(seq).qual(&qual))
+                .flag(i);
             source.push(record)?;
         }
 
@@ -966,8 +969,9 @@ mod tests {
 
         // Write multiple sequences (will cross boundary)
         for _ in 0..30000 {
-            let record_segs = [SequencingSegment::new(b"ACGTACGTACGT")];
-            let record = SequencingRecord::new(&record_segs, Some(1));
+            let record = SequencingRecord::new()
+                .segment(SequencingSegment::new(b"ACGTACGTACGT"))
+                .flag(1);
             source.push(record)?;
         }
 
@@ -1032,8 +1036,9 @@ mod tests {
 
         // Write some records
         for i in 0..10 {
-            let record_segs = [SequencingSegment::new(b"ACGTACGTACGT")];
-            let record = SequencingRecord::new(&record_segs, Some(i));
+            let record = SequencingRecord::new()
+                .segment(SequencingSegment::new(b"ACGTACGTACGT"))
+                .flag(i);
             writer.push(record)?;
         }
 
@@ -1077,8 +1082,9 @@ mod tests {
 
         // Write some records
         for i in 0..10 {
-            let record_segs = [SequencingSegment::new(b"ACGTACGTACGT")];
-            let record = SequencingRecord::new(&record_segs, Some(i));
+            let record = SequencingRecord::new()
+                .segment(SequencingSegment::new(b"ACGTACGTACGT"))
+                .flag(i);
             writer.push(record)?;
         }
 
@@ -1115,13 +1121,14 @@ mod tests {
             .header(header)
             .build(std::fs::File::create(&path)?)?;
         for _ in 0..3 {
-            let segments = [
-                SequencingSegment::new(b"ACGT").qual(b"IIII").header(b"r1"),
-                SequencingSegment::new(b"TTGGCC")
-                    .qual(b"FFFFFF")
-                    .header(b"r2"),
-            ];
-            writer.push(SequencingRecord::new(&segments, None))?;
+            let record = SequencingRecord::new()
+                .segment(SequencingSegment::new(b"ACGT").qual(b"IIII").header(b"r1"))
+                .segment(
+                    SequencingSegment::new(b"TTGGCC")
+                        .qual(b"FFFFFF")
+                        .header(b"r2"),
+                );
+            writer.push(record)?;
         }
         writer.finish()?;
         drop(writer);

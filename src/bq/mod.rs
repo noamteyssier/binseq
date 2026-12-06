@@ -46,8 +46,8 @@
 //!     .unwrap();
 //!
 //! let seq = [b'A'; 64];
-//! let segments = [SequencingSegment::new(&seq)];
-//! writer.push(SequencingRecord::new(&segments, None)).unwrap();
+//! let record = SequencingRecord::new().segment(SequencingSegment::new(&seq));
+//! writer.push(record).unwrap();
 //! writer.flush().unwrap();
 //! ```
 //!

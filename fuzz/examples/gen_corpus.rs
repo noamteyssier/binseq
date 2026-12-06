@@ -42,8 +42,10 @@ fn write(paired: bool, attrs: &[Attribute], policy: CodecPolicy) -> Vec<u8> {
         let segment = SequencingSegment::new(&seq)
             .qual(&qual)
             .header(name.as_bytes());
-        let segments = [segment; 2];
-        let record = SequencingRecord::new(&segments[..=usize::from(paired)], Some(i as u64));
+        let mut record = SequencingRecord::new().segment(segment).flag(i as u64);
+        if paired {
+            record = record.segment(segment);
+        }
         w.push(record).unwrap();
     }
     w.finish().unwrap();

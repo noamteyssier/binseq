@@ -1095,20 +1095,16 @@ mod tests {
             .build()
     }
 
-    macro_rules! full_record {
-        ($s_seq:expr, $x_seq:expr, $s_qual:expr, $x_qual:expr) => {
-            SequencingRecord::new(
-                &[
-                    SequencingSegment::new($s_seq)
-                        .qual($s_qual)
-                        .header(b"read1"),
-                    SequencingSegment::new($x_seq)
-                        .qual($x_qual)
-                        .header(b"read2"),
-                ],
-                Some(42),
-            )
-        };
+    fn full_record<'a>(
+        s_seq: &'a [u8],
+        x_seq: &'a [u8],
+        s_qual: &'a [u8],
+        x_qual: &'a [u8],
+    ) -> SequencingRecord<'a> {
+        SequencingRecord::new()
+            .segment(SequencingSegment::new(s_seq).qual(s_qual).header(b"read1"))
+            .segment(SequencingSegment::new(x_seq).qual(x_qual).header(b"read2"))
+            .flag(42)
     }
 
     // ==================== On-disk compatibility with the legacy u64 packing ====================
@@ -1154,7 +1150,7 @@ mod tests {
         let header = unpaired_header(1 << 16);
         let mut block = ColumnarBlock::new(header);
         block
-            .push(SequencingRecord::new(&[SequencingSegment::new(seq)], None))
+            .push(SequencingRecord::new().segment(SequencingSegment::new(seq)))
             .unwrap();
 
         let mut cctx = zstd_safe::CCtx::create();
@@ -1176,8 +1172,7 @@ mod tests {
     #[test]
     fn test_push_record_size_exceeds_block() {
         let mut block = ColumnarBlock::new(unpaired_header(4));
-        let record_segs = [SequencingSegment::new(b"ACGTACGTACGT")];
-        let record = SequencingRecord::new(&record_segs, None);
+        let record = SequencingRecord::new().segment(SequencingSegment::new(b"ACGTACGTACGT"));
         let result = block.push(record);
         assert!(matches!(
             result,
@@ -1193,10 +1188,10 @@ mod tests {
         let mut block = ColumnarBlock::new(unpaired_header(16));
         let seq = vec![b'A'; 32];
         block
-            .push(SequencingRecord::new(&[SequencingSegment::new(&seq)], None))
+            .push(SequencingRecord::new().segment(SequencingSegment::new(&seq)))
             .unwrap();
 
-        let result = block.push(SequencingRecord::new(&[SequencingSegment::new(&seq)], None));
+        let result = block.push(SequencingRecord::new().segment(SequencingSegment::new(&seq)));
         assert!(matches!(
             result,
             Err(Error::CbqError(CbqError::BlockFull { .. }))
@@ -1208,8 +1203,7 @@ mod tests {
         let mut block = ColumnarBlock::new(full_header(1 << 16));
         // Full header requires paired, flags, headers, and qualities but this
         // record is missing all of them.
-        let record_segs = [SequencingSegment::new(b"ACGT")];
-        let record = SequencingRecord::new(&record_segs, None);
+        let record = SequencingRecord::new().segment(SequencingSegment::new(b"ACGT"));
         let result = block.push(record);
         assert!(matches!(
             result,
@@ -1230,8 +1224,7 @@ mod tests {
             .block_size(1 << 16)
             .build();
         let mut block = ColumnarBlock::new(header);
-        let record_segs = [SequencingSegment::new(b"ACGT")];
-        let record = SequencingRecord::new(&record_segs, None);
+        let record = SequencingRecord::new().segment(SequencingSegment::new(b"ACGT"));
         let result = block.push(record);
         assert!(matches!(
             result,
@@ -1252,8 +1245,7 @@ mod tests {
             .block_size(1 << 16)
             .build();
         let mut block = ColumnarBlock::new(header);
-        let record_segs = [SequencingSegment::new(b"ACGT")];
-        let record = SequencingRecord::new(&record_segs, None);
+        let record = SequencingRecord::new().segment(SequencingSegment::new(b"ACGT"));
         let result = block.push(record);
         assert!(matches!(
             result,
@@ -1270,7 +1262,7 @@ mod tests {
         assert!(block.usage().abs() < f64::EPSILON);
         let seq = vec![b'A'; 32];
         block
-            .push(SequencingRecord::new(&[SequencingSegment::new(&seq)], None))
+            .push(SequencingRecord::new().segment(SequencingSegment::new(&seq)))
             .unwrap();
         assert!(block.usage() > 0.0);
     }
@@ -1310,7 +1302,7 @@ mod tests {
         for (header, segments, what) in cases {
             let mut block = ColumnarBlock::new(header);
             let err = block
-                .push(SequencingRecord::new(segments, None))
+                .push(SequencingRecord::from_segments(segments, None))
                 .unwrap_err();
             let ok = match &err {
                 Error::WriteError(WriteError::SegmentCount { .. }) => what == "segments",
@@ -1328,9 +1320,11 @@ mod tests {
         // extra segments and attributes are ignored
         let mut block = ColumnarBlock::new(header(false, false, false, false));
         block
-            .push(SequencingRecord::new(&x_no_header, Some(1)))
+            .push(SequencingRecord::from_segments(&x_no_header, Some(1)))
             .unwrap();
-        block.push(SequencingRecord::new(&one_hq, None)).unwrap();
+        block
+            .push(SequencingRecord::from_segments(&one_hq, None))
+            .unwrap();
         assert_eq!(block.num_sequences, 2);
     }
 
@@ -1339,12 +1333,12 @@ mod tests {
         let mut block = ColumnarBlock::new(unpaired_header(16));
         let seq = vec![b'A'; 32];
         block
-            .push(SequencingRecord::new(&[SequencingSegment::new(&seq)], None))
+            .push(SequencingRecord::new().segment(SequencingSegment::new(&seq)))
             .unwrap();
 
         let mut other = ColumnarBlock::new(unpaired_header(16));
         other
-            .push(SequencingRecord::new(&[SequencingSegment::new(&seq)], None))
+            .push(SequencingRecord::new().segment(SequencingSegment::new(&seq)))
             .unwrap();
 
         let result = block.take_incomplete(&other);
@@ -1366,7 +1360,7 @@ mod tests {
         let header = full_header(1 << 16);
         let mut block = ColumnarBlock::new(header);
         block
-            .push(full_record!(s_seq, x_seq, &s_qual, &x_qual))
+            .push(full_record(s_seq, x_seq, &s_qual, &x_qual))
             .unwrap();
 
         let mut cctx = zstd_safe::CCtx::create();
@@ -1407,7 +1401,7 @@ mod tests {
         let header = full_header(1 << 16);
         let mut block = ColumnarBlock::new(header);
         block
-            .push(full_record!(s_seq, x_seq, &s_qual, &x_qual))
+            .push(full_record(s_seq, x_seq, &s_qual, &x_qual))
             .unwrap();
 
         let mut cctx = zstd_safe::CCtx::create();
@@ -1445,10 +1439,7 @@ mod tests {
         let header = unpaired_header(1 << 16);
         let mut block = ColumnarBlock::new(header);
         block
-            .push(SequencingRecord::new(
-                &[SequencingSegment::new(b"ACGT")],
-                None,
-            ))
+            .push(SequencingRecord::new().segment(SequencingSegment::new(b"ACGT")))
             .unwrap();
 
         let mut cctx = zstd_safe::CCtx::create();
@@ -1476,7 +1467,7 @@ mod tests {
         let mut block = ColumnarBlock::new(header);
         let qual = vec![b'I'; 9];
         block
-            .push(full_record!(b"ACGTNACGT", b"TTGGNCCAA", &qual, &qual))
+            .push(full_record(b"ACGTNACGT", b"TTGGNCCAA", &qual, &qual))
             .unwrap();
         let mut buffer = Vec::new();
         let bh = block
@@ -1650,10 +1641,10 @@ mod tests {
         let mut block = ColumnarBlock::new(header);
         for _ in 0..3 {
             block
-                .push(SequencingRecord::new(
-                    &[SequencingSegment::new(b"ACGT").qual(b"IIII").header(b"")],
-                    None,
-                ))
+                .push(
+                    SequencingRecord::new()
+                        .segment(SequencingSegment::new(b"ACGT").qual(b"IIII").header(b"")),
+                )
                 .unwrap();
         }
         let mut buffer = Vec::new();
@@ -1697,10 +1688,7 @@ mod tests {
         for _ in 0..300 {
             let q: Vec<u8> = (0..seq.len()).map(|_| qual()).collect();
             block
-                .push(SequencingRecord::new(
-                    &[SequencingSegment::new(&seq).qual(&q)],
-                    None,
-                ))
+                .push(SequencingRecord::new().segment(SequencingSegment::new(&seq).qual(&q)))
                 .unwrap();
             quals.push(q);
         }
@@ -1864,11 +1852,11 @@ mod tests {
     fn flush_names(block: &mut ColumnarBlock, names: &[Vec<u8>]) -> (Codec, Vec<u8>) {
         let paired = block.header.is_paired();
         for pair in names.chunks(if paired { 2 } else { 1 }) {
-            let segments = [
-                SequencingSegment::new(b"ACGT").header(&pair[0]),
-                SequencingSegment::new(b"TTGG").header(pair.get(1).map_or(&[], |h| &h[..])),
-            ];
-            let record = SequencingRecord::new(&segments[..pair.len()], None);
+            let mut record =
+                SequencingRecord::new().segment(SequencingSegment::new(b"ACGT").header(&pair[0]));
+            if let Some(x) = pair.get(1) {
+                record = record.segment(SequencingSegment::new(b"TTGG").header(x));
+            }
             block.push(record).unwrap();
         }
         let mut buffer = Vec::new();
@@ -2062,8 +2050,10 @@ mod tests {
                 let segment = SequencingSegment::new(&seq)
                     .header(name.as_bytes())
                     .qual(&qual);
-                let segments = [segment; 2];
-                let record = SequencingRecord::new(&segments[..=usize::from(paired)], Some(i));
+                let mut record = SequencingRecord::new().segment(segment).flag(i);
+                if paired {
+                    record = record.segment(segment);
+                }
                 if block.record_size(&record) > block_size {
                     continue;
                 }
@@ -2192,13 +2182,14 @@ mod tests {
             let len = 20 + i % 13;
             let seq: Vec<u8> = (0..len).map(|j| b"ACGTN"[(i + j * j) % 5]).collect();
             let qual: Vec<u8> = (0..len).map(|_| binned(&mut state)).collect();
-            let rec_segs = [
-                SequencingSegment::new(&seq).qual(&qual).header(name),
-                SequencingSegment::new(&seq[1..])
-                    .qual(&qual[1..])
-                    .header(name),
-            ];
-            let rec = SequencingRecord::new(&rec_segs, Some(i as u64));
+            let rec = SequencingRecord::new()
+                .segment(SequencingSegment::new(&seq).qual(&qual).header(name))
+                .segment(
+                    SequencingSegment::new(&seq[1..])
+                        .qual(&qual[1..])
+                        .header(name),
+                )
+                .flag(i as u64);
             block.push(rec).unwrap();
         }
         let mut buffer = Vec::new();
