@@ -121,7 +121,7 @@ fn main() {
     // v1 fixture: the file header and first block only (the whole file is ~800KB)
     let v1 = fs::read("../data/subset.cbq").unwrap();
     let mut reader = Reader::new(&v1[..]).unwrap();
-    let header = reader.read_block().unwrap().unwrap();
+    let header = *reader.next_block().unwrap().unwrap().header();
     let end = FILE_HEADER_LEN + header.encoded_len() + header.block_len();
     fs::write(
         "corpus/block_header/seed-v1",

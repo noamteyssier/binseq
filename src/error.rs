@@ -339,6 +339,12 @@ pub enum CbqError {
     /// A writer string cannot be recorded in the file header
     #[error("Invalid CBQ writer string: {0}")]
     InvalidWriterString(&'static str),
+
+    /// A stream ended before its index: the writer stopped early or the data was cut off
+    #[error(
+        "CBQ stream ended without its index after byte {offset} (truncated file?); use Reader::allow_truncated to read it anyway"
+    )]
+    Truncated { offset: u64 },
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -347,6 +353,10 @@ pub enum FormatError {
     /// The BINSEQ format could not be determined from a file's magic bytes
     #[error("Unable to determine BINSEQ format from magic bytes in file: {0}")]
     UnrecognizedMagicBytes(String),
+
+    /// The format can only be read from a file, not from a stream
+    #[error("{0:?} can't be read from a stream; only CBQ can (write the stream to a file first)")]
+    StreamUnsupported(crate::write::Format),
 }
 
 /// Trait for converting arbitrary errors into `Error`

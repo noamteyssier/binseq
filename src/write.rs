@@ -481,6 +481,19 @@ impl<W: Write> BinseqWriter<W> {
         }
     }
 
+    /// Make the records pushed so far visible to a reader of the stream
+    ///
+    /// For CBQ this writes the current block early (costing some compression ratio)
+    /// and flushes the inner writer; for BQ it flushes the inner writer. A no-op for
+    /// VBQ, whose blocks are padded to a fixed size.
+    pub fn flush(&mut self) -> Result<()> {
+        match self {
+            Self::Bq(w) => w.flush(),
+            Self::Vbq(_) => Ok(()),
+            Self::Cbq(w) => w.flush(),
+        }
+    }
+
     /// Finish writing and flush any remaining data
     ///
     /// For CBQ and VBQ this writes the embedded index; for BQ it is equivalent to `flush()`.
