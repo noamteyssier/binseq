@@ -29,7 +29,9 @@ struct RawPrefix {
 struct RawColumn {
     attribute: u8,
     codec: u8,
-    reserved: [u8; 6],
+    /// Little-endian i32 (bytes keep the struct unpadded); see [`Column::codec_param`]
+    codec_param: [u8; 4],
+    reserved: [u8; 2],
     z_len: u64,
     raw_len: u64,
     /// xxh3-64 of the column's `z_len` stored bytes
@@ -63,6 +65,7 @@ const COLUMN_LEN: usize = size_of::<RawColumn>();
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Column {
     codec: u8,
+    codec_param: i32,
     /// Offset of the column's stored bytes from the end of the block header
     pub(crate) offset: usize,
     /// Stored (compressed) size in bytes
@@ -78,6 +81,13 @@ impl Column {
     pub fn codec(&self) -> std::result::Result<Codec, u8> {
         Codec::from_u8(self.codec).ok_or(self.codec)
     }
+
+    /// The codec parameter recorded by the writer: the level for [`Codec::Zstd`] columns,
+    /// 0 for other codecs and for version 1 blocks. Informational; decoding never reads it.
+    #[must_use]
+    pub fn codec_param(&self) -> i32 {
+        self.codec_param
+    }
 }
 
 /// A block header for a [`ColumnarBlock`](crate::cbq::ColumnarBlock).
@@ -87,8 +97,10 @@ impl Column {
 /// ```text
 /// magic "BLK" | version u8 | n_cols u8 | reserved [3]
 /// num_records u64 | num_sequences u64 | nuclen u64 | header_checksum u64
-/// n_cols × { attribute u8 | codec u8 | reserved [6] | z_len u64 | raw_len u64 | checksum u64 }
+/// n_cols × { attribute u8 | codec u8 | codec_param i32 | reserved [2] | z_len u64 | raw_len u64 | checksum u64 }
 /// ```
+///
+/// `codec_param` is the zstd level for zstd columns and must be 0 for other known codecs.
 ///
 /// Columns appear in ascending attribute id, at most once each, and their stored bytes
 /// follow the header in the same order. Absent columns are absent attributes.
@@ -149,10 +161,17 @@ impl BlockHeader {
         }
     }
 
-    /// Builds a column entry for [`new`](Self::new).
-    pub(crate) fn column(codec: Codec, offset: usize, stored: &[u8], raw_len: usize) -> Column {
+    /// Builds a column entry for [`new`](Self::new); `level` is recorded for zstd columns.
+    pub(crate) fn column(
+        codec: Codec,
+        level: i32,
+        offset: usize,
+        stored: &[u8],
+        raw_len: usize,
+    ) -> Column {
         Column {
             codec: codec as u8,
+            codec_param: if codec == Codec::Zstd { level } else { 0 },
             offset,
             z_len: stored.len() as u64,
             raw_len: raw_len as u64,
@@ -251,12 +270,19 @@ impl BlockHeader {
             if last.is_some_and(|l| l >= raw.attribute) {
                 return Err(CbqError::MalformedBlock("columns out of order").into());
             }
-            if raw.reserved != [0; 6] {
+            if raw.reserved != [0; 2] {
                 return Err(CbqError::MalformedBlock("nonzero reserved bytes").into());
             }
             last = Some(raw.attribute);
+            // unknown attributes and codecs may use the parameter in ways we don't know
+            let codec_param = i32::from_le_bytes(raw.codec_param);
+            let known_codec = Attribute::from_u8(raw.attribute).and(Codec::from_u8(raw.codec));
+            if known_codec.is_some_and(|c| c != Codec::Zstd) && codec_param != 0 {
+                return Err(CbqError::MalformedBlock("nonzero codec parameter").into());
+            }
             let column = Column {
                 codec: raw.codec,
+                codec_param,
                 offset,
                 z_len: raw.z_len,
                 raw_len: raw.raw_len,
@@ -315,6 +341,7 @@ impl BlockHeader {
             if lens[i] > 0 || i == 0 || i == 3 {
                 cols[i] = Some(Column {
                     codec: Codec::Zstd as u8,
+                    codec_param: 0,
                     offset,
                     z_len: lens[i],
                     raw_len: raws[i],
@@ -357,7 +384,8 @@ impl BlockHeader {
             let raw = RawColumn {
                 attribute: attribute as u8,
                 codec: c.codec,
-                reserved: [0; 6],
+                codec_param: c.codec_param.to_le_bytes(),
+                reserved: [0; 2],
                 z_len: c.z_len,
                 raw_len: c.raw_len,
                 checksum: c.checksum.unwrap_or(0),
@@ -399,9 +427,10 @@ mod tests {
 
     fn sample() -> BlockHeader {
         let mut columns = [None; Attribute::COUNT];
-        columns[Attribute::SeqLen as usize] = Some(BlockHeader::column(Codec::Zstd, 0, b"ab", 16));
+        columns[Attribute::SeqLen as usize] =
+            Some(BlockHeader::column(Codec::Zstd, -7, 0, b"ab", 16));
         columns[Attribute::Quality as usize] =
-            Some(BlockHeader::column(Codec::Stored, 2, b"IIII", 4));
+            Some(BlockHeader::column(Codec::Stored, -7, 2, b"IIII", 4));
         BlockHeader::new(2, 2, 4, &columns)
     }
 
@@ -425,7 +454,7 @@ mod tests {
         expected.extend_from_slice(&2u64.to_le_bytes());
         expected.extend_from_slice(&4u64.to_le_bytes());
         expected.extend_from_slice(&bytes[32..40]); // header checksum, checked below
-        expected.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
+        expected.extend_from_slice(&[0, 1, 0xf9, 0xff, 0xff, 0xff, 0, 0]); // zstd level -7
         expected.extend_from_slice(&2u64.to_le_bytes());
         expected.extend_from_slice(&16u64.to_le_bytes());
         expected.extend_from_slice(&ab);
@@ -441,6 +470,33 @@ mod tests {
         assert_eq!(parsed.encoded_len(), 40 + 2 * 32);
         assert_eq!(parsed.block_len(), 6);
         assert_eq!(parsed.get(Attribute::Quality).unwrap().offset, 2);
+        assert_eq!(parsed.get(Attribute::SeqLen).unwrap().codec_param(), -7);
+        assert_eq!(parsed.get(Attribute::Quality).unwrap().codec_param(), 0);
+    }
+
+    #[test]
+    fn test_codec_param_only_on_zstd() {
+        let entry = |i: usize| PREFIX_LEN + i * COLUMN_LEN;
+        // a stored column with a nonzero parameter is rejected
+        let mut bytes = sample().to_bytes();
+        bytes[entry(1) + 2] = 1;
+        reseal(&mut bytes);
+        assert!(BlockHeader::from_bytes(&bytes).is_err());
+
+        // an unknown codec or attribute may use it
+        bytes[entry(1) + 1] = 200;
+        reseal(&mut bytes);
+        assert!(BlockHeader::from_bytes(&bytes).is_ok());
+        bytes[entry(1)] = 6;
+        bytes[entry(1) + 1] = Codec::Stored as u8;
+        reseal(&mut bytes);
+        let parsed = BlockHeader::from_bytes(&bytes).unwrap();
+        assert_eq!(parsed.unknown_attributes().collect::<Vec<_>>(), [6]);
+
+        // the trailing reserved bytes stay reserved for every column
+        bytes[entry(1) + 6] = 1;
+        reseal(&mut bytes);
+        assert!(BlockHeader::from_bytes(&bytes).is_err());
     }
 
     #[test]

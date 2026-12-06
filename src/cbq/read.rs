@@ -1,10 +1,11 @@
 use std::{fs, io, path::Path, sync::Arc, thread};
 
 use memmap2::Mmap;
-use zstd::{stream::copy_decode, zstd_safe};
+use zstd::zstd_safe;
 
 use crate::{
     BinseqRecord, ParallelProcessor, ParallelReader, Result,
+    cbq::INDEX_MAGIC,
     cbq::core::{
         BlockHeader, BlockRange, ColumnarBlock, FileHeader, Index, IndexFooter, IndexHeader,
     },
@@ -36,7 +37,7 @@ impl<R: io::Read> Reader<R> {
     }
 
     pub fn read_block(&mut self) -> Result<Option<BlockHeader>> {
-        let mut iheader_buf = [0u8; size_of::<IndexHeader>()];
+        let mut iheader_buf = [0u8; IndexHeader::V1_LEN];
 
         // Attempt to read the index header
         match self.inner.read_exact(&mut iheader_buf) {
@@ -51,8 +52,12 @@ impl<R: io::Read> Reader<R> {
         }
 
         // The stream is exhausted, no more blocks to read
-        if let Ok(iheader) = IndexHeader::from_bytes(&iheader_buf) {
-            self.iheader = Some(iheader);
+        if iheader_buf.starts_with(INDEX_MAGIC) {
+            let version = self.block.header.version;
+            let mut buf = iheader_buf.to_vec();
+            buf.resize(IndexHeader::encoded_len(version), 0);
+            self.inner.read_exact(&mut buf[IndexHeader::V1_LEN..])?;
+            self.iheader = Some(IndexHeader::from_bytes(&buf, version)?);
             return Ok(None);
         }
         // read enough of the block header to learn its length, then the rest of it
@@ -76,16 +81,14 @@ impl<R: io::Read> Reader<R> {
             return Ok(None);
         };
         let mut z_index_buf = Vec::new();
-        let mut index_buf = Vec::new();
         let mut footer_buf = [0u8; size_of::<IndexFooter>()];
 
-        // Read the index data from the reader
-        z_index_buf.resize(header.z_bytes as usize, 0);
-
-        // Reads the compressed index data
-        self.inner.read_exact(&mut z_index_buf)?;
-        copy_decode(z_index_buf.as_slice(), &mut index_buf)?;
-        let index = Index::from_bytes(&index_buf)?;
+        // Read the compressed index (bounded by what the stream actually holds)
+        io::Read::read_to_end(
+            &mut io::Read::take(&mut self.inner, header.z_bytes),
+            &mut z_index_buf,
+        )?;
+        let index = header.decode(&z_index_buf, self.block.header.version, u64::MAX)?;
 
         // Read the footer data from the reader
         self.inner.read_exact(&mut footer_buf)?;
@@ -123,28 +126,8 @@ impl MmapReader {
         // Load the mmap
         let inner = unsafe { Mmap::map(&file) }?;
 
-        // Build the header
-        let header = FileHeader::from_bytes(&inner[..size_of::<FileHeader>()])?;
-
-        // build the index
-        let index = {
-            // Load the index footer
-            let footer_start = inner.len() - size_of::<IndexFooter>();
-            let mut footer_buf = [0u8; size_of::<IndexFooter>()];
-            footer_buf.copy_from_slice(&inner[footer_start..]);
-            let index_footer = IndexFooter::from_bytes(&footer_buf)?;
-
-            // Find the coordinates of the compressed index
-            let z_index_start = footer_start - index_footer.bytes as usize;
-            let z_index_slice = &inner[z_index_start..footer_start];
-
-            // Decompress the index
-            let mut index_buf = Vec::default();
-            copy_decode(z_index_slice, &mut index_buf)?;
-
-            // Load the index
-            Index::from_bytes(&index_buf)
-        }?;
+        let header = FileHeader::from_bytes(&inner)?;
+        let index = Index::load(&inner, header.version)?;
 
         Ok(Self {
             inner: Arc::new(inner),
@@ -395,9 +378,7 @@ mod tests {
 
     /// A CBQ file containing zero records (e.g. produced when an upstream
     /// filter discards every read) has an empty index. Reading the index
-    /// back must not fail: `bytemuck::try_cast_slice` rejects the empty
-    /// decompressed buffer because its dangling pointer is not aligned for
-    /// `BlockRange`, so `Index::from_bytes` needs an explicit empty guard.
+    /// back must not fail.
     #[test]
     fn test_read_index_empty_file() {
         use std::io::Cursor;
@@ -422,6 +403,93 @@ mod tests {
         let index = reader.index();
         assert_eq!(index.num_records(), 0);
         assert_eq!(index.num_blocks(), 0);
+    }
+
+    // ==================== Corrupt / Truncated File Tests ====================
+
+    /// A small v2 file with several blocks, written at zstd level 5.
+    fn make_small_cbq() -> Vec<u8> {
+        use crate::{SequencingRecordBuilder, cbq::ColumnarBlockWriter, cbq::FileHeaderBuilder};
+        let header = FileHeaderBuilder::new().block_size(256).build();
+        let mut writer = ColumnarBlockWriter::new(Vec::new(), header).unwrap();
+        writer.set_compression_level(5).unwrap();
+        for i in 0..20u8 {
+            let seq = [b"ACGT"[i as usize % 4]; 30];
+            let record = SequencingRecordBuilder::default()
+                .s_seq(&seq)
+                .s_qual(&[b'I'; 30])
+                .s_header(b"read")
+                .build()
+                .unwrap();
+            writer.push(record).unwrap();
+        }
+        writer.finish().unwrap();
+        writer.inner_data().to_vec()
+    }
+
+    /// Reads every block and the index from a stream, as a streaming consumer would.
+    fn stream_all(bytes: &[u8]) -> Result<Option<Index>> {
+        let mut reader = Reader::new(bytes)?;
+        while reader.read_block()?.is_some() {
+            reader.block.decompress_columns()?;
+        }
+        reader.read_index()
+    }
+
+    #[test]
+    fn test_small_file_roundtrip_and_levels() {
+        let bytes = make_small_cbq();
+        let header = FileHeader::from_bytes(&bytes).unwrap();
+        let index = Index::load(&bytes, header.version).unwrap();
+        assert!(index.num_blocks() > 1);
+        assert_eq!(index.num_records(), 20);
+        assert_eq!(stream_all(&bytes).unwrap().unwrap().num_records(), 20);
+
+        let mut reader = Reader::new(bytes.as_slice()).unwrap();
+        let block = reader.read_block().unwrap().unwrap();
+        for (_, column) in block.columns() {
+            let expected = if column.codec() == Ok(crate::cbq::Codec::Zstd) {
+                5
+            } else {
+                0
+            };
+            assert_eq!(column.codec_param(), expected);
+        }
+    }
+
+    #[test]
+    fn test_index_corruption_detected() {
+        let bytes = make_small_cbq();
+        let footer = IndexFooter::from_bytes(&bytes[bytes.len() - 16..]).unwrap();
+        let z_start = bytes.len() - 16 - footer.bytes as usize;
+        for i in z_start..bytes.len() - 16 {
+            let mut bad = bytes.clone();
+            bad[i] ^= 0x01;
+            assert!(Index::load(&bad, 2).is_err(), "byte {i}");
+            assert!(stream_all(&bad).is_err(), "byte {i}");
+        }
+        // an oversized footer length errors instead of underflowing
+        let mut bad = bytes.clone();
+        let n = bad.len();
+        bad[n - 16..n - 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(Index::load(&bad, 2).is_err());
+    }
+
+    #[test]
+    fn test_truncated_files_error() {
+        let bytes = make_small_cbq();
+        for len in 0..bytes.len() {
+            let cut = &bytes[..len];
+            let mmap_path = FileHeader::from_bytes(cut).and_then(|h| Index::load(cut, h.version));
+            assert!(mmap_path.is_err(), "len {len}");
+            // a stream cut at a block boundary just looks shorter, but never yields an index
+            assert!(!matches!(stream_all(cut), Ok(Some(_))), "len {len}");
+        }
+        for len in [0, 10, 63, 64, bytes.len() - 1] {
+            let mut file = NamedTempFile::new().unwrap();
+            file.write_all(&bytes[..len]).unwrap();
+            assert!(MmapReader::new(file.path()).is_err(), "len {len}");
+        }
     }
 
     // ==================== Default Quality Score Tests ====================

@@ -305,6 +305,22 @@ pub enum CbqError {
     /// A block is structurally invalid
     #[error("Malformed CBQ block: {0}")]
     MalformedBlock(&'static str),
+
+    /// The file header is structurally invalid
+    #[error("Malformed CBQ file header: {0}")]
+    MalformedFileHeader(&'static str),
+
+    /// The embedded index is structurally invalid
+    #[error("Malformed CBQ index: {0}")]
+    MalformedIndex(&'static str),
+
+    /// The index's stored checksum does not match its compressed bytes
+    #[error("CBQ index checksum mismatch (corrupt file)")]
+    IndexChecksumMismatch,
+
+    /// A writer string cannot be recorded in the file header
+    #[error("Invalid CBQ writer string: {0}")]
+    InvalidWriterString(&'static str),
 }
 
 #[derive(thiserror::Error, Debug)]

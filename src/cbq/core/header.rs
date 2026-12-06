@@ -4,7 +4,7 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::{Result, error::CbqError};
 
-use super::{DEFAULT_BLOCK_SIZE, DEFAULT_COMPRESSION_LEVEL, FILE_MAGIC, FILE_VERSION};
+use super::{DEFAULT_BLOCK_SIZE, FILE_MAGIC, FILE_VERSION};
 
 /// Records are paired
 pub const PRESENCE_PAIRED: u64 = 1 << 0;
@@ -35,27 +35,32 @@ pub struct FileHeader {
     pub presence_flags: u64,
 
     // Configuration (16 bytes)
-    /// zstd compression level (negative values select zstd's fast modes)
-    pub compression_level: i32,
-    /// Upper half of the original `u64` compression level field (always zero)
-    compression_level_pad: [u8; 4],
+    /// Version 1: the zstd compression level as a little-endian `u64` (an `i32` in its low
+    /// bytes). Version 2: reserved, all zero (levels are recorded per column).
+    legacy_compression_level: [u8; 8],
     /// block size in bytes
     pub block_size: u64,
 
-    /// Reserved for future use
-    reserved: [u8; 32],
+    /// Name and version of the library that wrote the file, ASCII padded with NUL bytes,
+    /// e.g. `binseq-0.12.0`. All NUL means unknown (every version 1 file).
+    writer: [u8; 32],
 }
+
+/// The writer string binseq records in the files it writes.
+pub(crate) const WRITER: &str = concat!("binseq-", env!("CARGO_PKG_VERSION"));
 impl Default for FileHeader {
     fn default() -> Self {
         let mut header = Self {
             magic: *FILE_MAGIC,
             version: FILE_VERSION,
             presence_flags: 0,
-            compression_level: DEFAULT_COMPRESSION_LEVEL,
-            compression_level_pad: [0; 4],
+            legacy_compression_level: [0; 8],
             block_size: DEFAULT_BLOCK_SIZE,
-            reserved: [0; 32],
+            writer: [0; 32],
         };
+        header
+            .set_writer(WRITER)
+            .expect("binseq's writer string fits");
         header.set_headers();
         header.set_qualities();
         header
@@ -103,14 +108,14 @@ impl Display for FileHeader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "CBQ {{ version: {}, paired: {}, qualities: {}, headers: {}, flags: {}, block_size: {}, compression: {} }}",
+            "CBQ {{ version: {}, paired: {}, qualities: {}, headers: {}, flags: {}, block_size: {}, writer: {} }}",
             self.version,
             self.is_paired(),
             self.has_qualities(),
             self.has_headers(),
             self.has_flags(),
             self.block_size,
-            self.compression_level,
+            self.writer().unwrap_or("unknown"),
         )
     }
 }
@@ -121,8 +126,12 @@ impl FileHeader {
         bytemuck::bytes_of(self)
     }
 
+    /// Parses a header from the start of `bytes` (which may extend past it).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let header: Self = *bytemuck::from_bytes(bytes);
+        let bytes = bytes
+            .get(..size_of::<Self>())
+            .ok_or(CbqError::MalformedFileHeader("truncated file header"))?;
+        let header: Self = bytemuck::pod_read_unaligned(bytes);
         if header.magic != *FILE_MAGIC {
             return Err(CbqError::InvalidFileHeaderMagic.into());
         }
@@ -133,15 +142,67 @@ impl FileHeader {
             }
             .into());
         }
+        if header.version >= 2 && header.legacy_compression_level != [0; 8] {
+            return Err(CbqError::MalformedFileHeader("nonzero reserved bytes").into());
+        }
         Ok(header)
+    }
+
+    /// The zstd level recorded in a version 1 file header (`None` for version 2, which
+    /// records levels per column; see [`Column::codec_param`](crate::cbq::Column::codec_param)).
+    #[must_use]
+    pub fn v1_compression_level(&self) -> Option<i32> {
+        let [a, b, c, d, ..] = self.legacy_compression_level;
+        (self.version == 1).then_some(i32::from_le_bytes([a, b, c, d]))
+    }
+
+    /// The writer string (e.g. `binseq-0.12.0`), or `None` if unknown or not UTF-8.
+    ///
+    /// Informational only: it is never validated, so any value may appear.
+    #[must_use]
+    pub fn writer(&self) -> Option<&str> {
+        let len = self.writer.iter().position(|&b| b == 0).unwrap_or(32);
+        std::str::from_utf8(&self.writer[..len])
+            .ok()
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Leniently parses the writer string as `library-major.minor.patch` (any suffix after
+    /// the patch number, such as `-rc1`, is ignored). `None` if it does not match.
+    #[must_use]
+    pub fn writer_version(&self) -> Option<(&str, u16, u16, u16)> {
+        let writer = self.writer()?;
+        writer.match_indices('-').find_map(|(i, _)| {
+            let mut parts = writer[i + 1..].splitn(3, '.');
+            let major = parts.next()?.parse().ok()?;
+            let minor = parts.next()?.parse().ok()?;
+            let patch = parts.next()?;
+            let end = patch
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(patch.len());
+            Some((&writer[..i], major, minor, patch[..end].parse().ok()?))
+        })
+    }
+
+    /// Sets the writer string. Fails if it is not printable ASCII or longer than 32 bytes.
+    pub fn set_writer(&mut self, writer: &str) -> Result<()> {
+        if writer.len() > self.writer.len() {
+            return Err(CbqError::InvalidWriterString("longer than 32 bytes").into());
+        }
+        if !writer.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
+            return Err(CbqError::InvalidWriterString("not printable ASCII").into());
+        }
+        self.writer = [0; 32];
+        self.writer[..writer.len()].copy_from_slice(writer.as_bytes());
+        Ok(())
     }
 }
 
 /// Builder for a [`FileHeader`](crate::cbq::FileHeader).
 ///
-/// Defaults: unpaired, headers and qualities on, flags off,
-/// [`DEFAULT_BLOCK_SIZE`](crate::cbq::DEFAULT_BLOCK_SIZE), and
-/// [`DEFAULT_COMPRESSION_LEVEL`](crate::cbq::DEFAULT_COMPRESSION_LEVEL).
+/// Defaults: unpaired, headers and qualities on, flags off, and
+/// [`DEFAULT_BLOCK_SIZE`](crate::cbq::DEFAULT_BLOCK_SIZE). The zstd level is a writer
+/// setting ([`ColumnarBlockWriter::set_compression_level`](crate::cbq::ColumnarBlockWriter::set_compression_level)).
 #[derive(Clone, Copy, Debug)]
 pub struct FileHeaderBuilder {
     header: FileHeader,
@@ -159,13 +220,6 @@ impl FileHeaderBuilder {
         Self {
             header: FileHeader::default(),
         }
-    }
-
-    /// zstd compression level (negative values select zstd's fast modes)
-    #[must_use]
-    pub fn compression_level(mut self, level: i32) -> Self {
-        self.header.compression_level = level;
-        self
     }
 
     /// Target uncompressed block size in bytes
@@ -227,15 +281,50 @@ mod tests {
         ));
     }
 
+    /// Pins the version 2 layout: changing it breaks every written file.
     #[test]
-    fn test_compression_level_layout_matches_u64() {
-        // The on-disk field was a little-endian u64; the i32 must occupy its low bytes.
-        assert_eq!(size_of::<FileHeader>(), 64);
-        let header = FileHeaderBuilder::new().compression_level(-5).build();
-        let bytes = header.as_bytes();
-        assert_eq!(&bytes[16..20], &(-5i32).to_le_bytes());
-        assert_eq!(&bytes[20..24], &[0; 4]);
-        assert_eq!(FileHeader::from_bytes(bytes).unwrap().compression_level, -5);
+    fn test_v2_golden_bytes() {
+        let header = FileHeaderBuilder::new()
+            .paired(true)
+            .block_size(4096)
+            .build();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"CBQFILE\x02");
+        expected.extend_from_slice(&7u64.to_le_bytes()); // paired | qualities | headers
+        expected.extend_from_slice(&[0; 8]);
+        expected.extend_from_slice(&4096u64.to_le_bytes());
+        expected.extend_from_slice(WRITER.as_bytes());
+        expected.resize(64, 0);
+        assert_eq!(header.as_bytes(), expected);
+        assert_eq!(FileHeader::from_bytes(&expected).unwrap(), header);
+
+        // the old level bytes are reserved in v2 but still read in v1
+        expected[16] = 3;
+        assert!(FileHeader::from_bytes(&expected).is_err());
+        expected[7] = 1;
+        let v1 = FileHeader::from_bytes(&expected).unwrap();
+        assert_eq!(v1.v1_compression_level(), Some(3));
+        assert_eq!(header.v1_compression_level(), None);
+        assert!(FileHeader::from_bytes(&expected[..63]).is_err());
+    }
+
+    #[test]
+    fn test_writer_string() {
+        let mut header = FileHeader::default();
+        assert_eq!(header.writer(), Some(WRITER));
+        let (lib, ..) = header.writer_version().unwrap();
+        assert_eq!(lib, "binseq");
+
+        header.set_writer("my-tool-1.20.3-rc1").unwrap();
+        assert_eq!(header.writer_version(), Some(("my-tool", 1, 20, 3)));
+        let max = "x".repeat(32);
+        header.set_writer(&max).unwrap();
+        assert_eq!(header.writer(), Some(max.as_str()));
+        assert_eq!(header.writer_version(), None);
+        assert!(header.set_writer(&"x".repeat(33)).is_err());
+        assert!(header.set_writer("nul\0").is_err());
+        header.set_writer("").unwrap();
+        assert_eq!(header.writer(), None);
     }
 
     #[test]

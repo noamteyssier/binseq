@@ -14,7 +14,7 @@ use super::codec::PhraseMethod;
 use super::codec::{self, Attribute, Codec, CodecPolicy};
 use super::header_codec;
 use super::utils::{calculate_offsets, extension_read, resize_uninit, span};
-use super::{BlockHeader, BlockRange, Column, FileHeader};
+use super::{BlockHeader, BlockRange, Column, DEFAULT_COMPRESSION_LEVEL, FileHeader};
 use crate::SequencingRecord;
 
 /// A block of records where all data is stored in separate columns.
@@ -72,6 +72,9 @@ pub struct ColumnarBlock {
     /// Phrase decoder (~84 KiB), created on first use
     phrase: PhraseDecoder,
 
+    /// Writer-only zstd level, recorded in each zstd column's `codec_param`
+    pub(crate) level: i32,
+
     /// The file header used for block configuration (not the `BlockHeader`)
     pub(crate) header: FileHeader,
 }
@@ -99,6 +102,7 @@ impl ColumnarBlock {
         Self {
             header,
             default_quality_score: DEFAULT_QUALITY_SCORE,
+            level: DEFAULT_COMPRESSION_LEVEL,
             ..Default::default()
         }
     }
@@ -423,6 +427,7 @@ impl ColumnarBlock {
         let mut columns = [None; Attribute::COUNT];
         let zbuf = &mut self.zbuf;
         let policies = self.policies;
+        let level = self.level;
         let mut put = |attribute: Attribute, parts: &[&[u8]]| -> Result<()> {
             let offset = zbuf.len();
             let codec = if policies[attribute as usize] == CodecPolicy::Fixed(Codec::Stored) {
@@ -434,8 +439,13 @@ impl ColumnarBlock {
                 codec::encode_into(zbuf, parts, cctx)?
             };
             let raw_len = parts.iter().map(|p| p.len()).sum();
-            columns[attribute as usize] =
-                Some(BlockHeader::column(codec, offset, &zbuf[offset..], raw_len));
+            columns[attribute as usize] = Some(BlockHeader::column(
+                codec,
+                level,
+                offset,
+                &zbuf[offset..],
+                raw_len,
+            ));
             Ok(())
         };
 
@@ -454,6 +464,7 @@ impl ColumnarBlock {
             let codec = self.encode_headers(cctx)?;
             columns[Attribute::Headers as usize] = Some(BlockHeader::column(
                 codec,
+                self.level,
                 offset,
                 &self.zbuf[offset..],
                 self.l_headers.len() * 8 + self.headers.len(),
@@ -464,6 +475,7 @@ impl ColumnarBlock {
             let codec = self.encode_quality(cctx)?;
             columns[Attribute::Quality as usize] = Some(BlockHeader::column(
                 codec,
+                self.level,
                 offset,
                 &self.zbuf[offset..],
                 self.qual.len(),

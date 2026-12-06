@@ -29,7 +29,10 @@
 //! [`BlockHeader`](crate::cbq::BlockHeader) with block metadata followed by a
 //! [`ColumnarBlock`](crate::cbq::ColumnarBlock) of data. The
 //! [`IndexHeader`](crate::cbq::IndexHeader) and [`IndexFooter`](crate::cbq::IndexFooter)
-//! locate the index for memory-mapped reading.
+//! locate the index for memory-mapped reading; the index header carries an xxh3-64
+//! checksum of the compressed index. The file header records the library that wrote the
+//! file ([`FileHeader::writer`](crate::cbq::FileHeader::writer)); each zstd column records
+//! its level ([`Column::codec_param`](crate::cbq::Column::codec_param)).
 //!
 //! ```text
 //! ┌───────────────────┐
@@ -43,7 +46,7 @@
 //! ├───────────────────┤
 //! │       ...         │ More blocks
 //! ├───────────────────┤
-//! │    Index Header   │ 24 bytes
+//! │    Index Header   │ 32 bytes (24 in version 1, without the checksum)
 //! ├───────────────────┤
 //! │ Compressed Index  │ Variable size
 //! ├───────────────────┤

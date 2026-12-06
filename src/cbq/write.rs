@@ -69,9 +69,7 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
     fn init_compressor(&mut self) -> Result<()> {
         // Initialize the compressor with the compression level
         self.cctx
-            .set_parameter(zstd_safe::CParameter::CompressionLevel(
-                self.block.header.compression_level,
-            ))
+            .set_parameter(zstd_safe::CParameter::CompressionLevel(self.block.level))
             .map_err(|e| io::Error::other(zstd_safe::get_error_name(e)))?;
 
         // Set long distance matching
@@ -83,6 +81,19 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
 
     pub fn header(&self) -> FileHeader {
         self.block.header
+    }
+
+    /// Sets the zstd level (negative values select zstd's fast modes) for blocks written
+    /// from now on. Each zstd column records it in its
+    /// [`codec_param`](crate::cbq::Column::codec_param).
+    pub fn set_compression_level(&mut self, level: i32) -> Result<()> {
+        self.block.level = level;
+        self.init_compressor()
+    }
+
+    /// The zstd level used for blocks written from now on.
+    pub fn compression_level(&self) -> i32 {
+        self.block.level
     }
 
     /// Sets how the codec of `attribute`'s column is chosen for blocks written from now on.
@@ -125,12 +136,13 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
     fn write_index(&mut self) -> Result<()> {
         let index = Index::from_block_headers(&self.headers);
         let z_index = index.encoded()?;
-        let header = IndexHeader::new(index.size(), z_index.len() as u64);
+        let header = IndexHeader::new(index.size(), &z_index);
         let footer = IndexFooter::new(z_index.len() as u64);
 
         // Write the index to the inner writer
         {
-            self.inner.write_all(header.as_bytes())?;
+            self.inner
+                .write_all(header.to_bytes(self.block.header.version))?;
             self.inner.write_all(&z_index)?;
             self.inner.write_all(footer.as_bytes())?;
         }
