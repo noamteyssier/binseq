@@ -132,6 +132,7 @@ impl Format {
 /// | `xlen(n)` | required if paired | ignored | ignored |
 /// | `policy(p)` | applied | applied | ignored |
 /// | `headless(true)` | applied | applied | applied |
+/// | `metadata(k, v)` | error | error | applied |
 ///
 /// Writing BQ ([`Format::Bq`]) and VBQ ([`Format::Vbq`]) is deprecated since 0.12.0; use [`Format::Cbq`].
 #[derive(Debug, Clone)]
@@ -150,6 +151,7 @@ pub struct BinseqWriterBuilder {
     pub(crate) slen: Option<u32>,
     pub(crate) xlen: Option<u32>,
     codec_policies: Vec<(cbq::Attribute, cbq::CodecPolicy)>,
+    metadata: Vec<(String, String)>,
 }
 
 impl BinseqWriterBuilder {
@@ -171,6 +173,7 @@ impl BinseqWriterBuilder {
             slen: None,
             xlen: None,
             codec_policies: Vec::new(),
+            metadata: Vec::new(),
         }
     }
 
@@ -200,8 +203,19 @@ impl BinseqWriterBuilder {
         self.segments == 2
     }
 
-    /// BQ and VBQ store at most two segments.
-    fn check_legacy_segments(&self) -> Result<()> {
+    /// Add a metadata entry, written after the file header (CBQ only; see
+    /// [`cbq::Metadata`]). An empty or repeated key fails at [`build`](Self::build).
+    #[must_use]
+    pub fn metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.metadata.push((key.into(), value.into()));
+        self
+    }
+
+    /// BQ and VBQ store at most two segments, and no metadata.
+    fn check_legacy(&self) -> Result<()> {
+        if !self.metadata.is_empty() {
+            return Err(WriteError::UnsupportedMetadata(self.format).into());
+        }
         if self.segments > 2 {
             return Err(WriteError::UnsupportedSegments {
                 format: self.format,
@@ -393,7 +407,7 @@ impl BinseqWriterBuilder {
     }
 
     fn build_bq<W: Write>(self, writer: W) -> Result<BinseqWriter<W>> {
-        self.check_legacy_segments()?;
+        self.check_legacy()?;
         let slen = self.slen.ok_or(WriteError::MissingSequenceLength {
             exp_primary: true,
             exp_extended: self.is_paired(),
@@ -431,7 +445,7 @@ impl BinseqWriterBuilder {
     }
 
     fn build_vbq<W: Write>(self, writer: W) -> Result<BinseqWriter<W>> {
-        self.check_legacy_segments()?;
+        self.check_legacy()?;
         let mut header_builder = vbq::FileHeaderBuilder::new()
             .paired(self.is_paired())
             .qual(self.quality)
@@ -472,7 +486,11 @@ impl BinseqWriterBuilder {
         let mut inner = if self.headless {
             cbq::ColumnarBlockWriter::new_headless(writer, header)?
         } else {
-            cbq::ColumnarBlockWriter::new(writer, header)?
+            let mut metadata = cbq::Metadata::new();
+            for (key, value) in self.metadata {
+                metadata.insert(key, value)?;
+            }
+            cbq::ColumnarBlockWriter::with_metadata(writer, header, &metadata)?
         };
         if let Some(level) = self.compression_level {
             inner.set_compression_level(level)?;

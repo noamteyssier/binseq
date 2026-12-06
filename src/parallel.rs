@@ -107,6 +107,16 @@ impl BinseqReader {
         }
     }
 
+    /// The file's metadata: `None` for BQ and VBQ, which cannot store it.
+    #[must_use]
+    pub fn metadata(&self) -> Option<&crate::cbq::Metadata> {
+        match self {
+            Self::Bq(_) | Self::Vbq(_) => None,
+            Self::Cbq(reader) => Some(reader.metadata()),
+            Self::CbqStream(reader) => Some(reader.metadata()),
+        }
+    }
+
     /// Returns true if records have more than one segment.
     #[deprecated(since = "0.12.0", note = "use `num_segments()`")]
     #[must_use]

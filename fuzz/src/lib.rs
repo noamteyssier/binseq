@@ -37,6 +37,6 @@ pub fn drive(bytes: &[u8]) {
 /// The `MmapReader` open path without a file: file header, then the trailing index.
 pub fn load_index(bytes: &[u8]) {
     if let Ok(header) = FileHeader::from_bytes(bytes) {
-        let _ = Index::load(bytes, header.version);
+        let _ = Index::load(bytes, &header);
     }
 }

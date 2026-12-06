@@ -6,7 +6,7 @@ use crate::{
     Result, SequencingRecord,
     cbq::core::{
         Attribute, BlockHeader, CodecPolicy, ColumnarBlock, FileHeader, Index, IndexFooter,
-        IndexHeader,
+        IndexHeader, Metadata,
     },
     error::WriteError,
 };
@@ -46,12 +46,19 @@ impl<W: io::Write + Clone> Clone for ColumnarBlockWriter<W> {
 impl<W: io::Write> ColumnarBlockWriter<W> {
     /// Creates a new writer with the header written to the inner writer
     pub fn new(inner: W, header: FileHeader) -> Result<Self> {
-        // Build the writer
+        Self::with_metadata(inner, header, &Metadata::default())
+    }
+
+    /// Creates a new writer, writing the header and then `metadata` to the inner writer.
+    ///
+    /// The header's metadata length is set from `metadata`, whatever `header` held.
+    pub fn with_metadata(inner: W, mut header: FileHeader, metadata: &Metadata) -> Result<Self> {
+        let section = metadata.encode();
+        // `Metadata::insert` keeps the section within `MAX_METADATA_LEN`
+        header.set_metadata_len(section.len() as u32);
         let mut writer = Self::new_headless(inner, header)?;
-
-        // Ensure the header is written to the file
         writer.inner.write_all(header.as_bytes())?;
-
+        writer.inner.write_all(&section)?;
         Ok(writer)
     }
 
@@ -204,7 +211,7 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
     }
 
     fn write_index(&mut self) -> Result<()> {
-        let index = Index::from_block_headers(&self.headers);
+        let index = Index::from_block_headers(&self.headers, self.block.header.data_start());
         let z_index = index.encoded()?;
         let header = IndexHeader::new(index.size(), &z_index);
         let footer = IndexFooter::new(z_index.len() as u64);

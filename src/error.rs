@@ -224,6 +224,10 @@ pub enum WriteError {
         segments: usize,
     },
 
+    /// Only CBQ stores metadata
+    #[error("{0:?} cannot store metadata; write CBQ")]
+    UnsupportedMetadata(crate::write::Format),
+
     /// A segment's quality scores are not as long as its sequence
     #[error("Segment {segment} has {qual} quality scores for {seq} bases")]
     QualityLength {
@@ -350,6 +354,18 @@ pub enum CbqError {
     /// The embedded index is structurally invalid
     #[error("Malformed CBQ index: {0}")]
     MalformedIndex(&'static str),
+
+    /// The metadata section after the file header is malformed
+    #[error("Malformed CBQ metadata: {0}")]
+    MalformedMetadata(&'static str),
+
+    /// The metadata section's stored checksum does not match its bytes
+    #[error("CBQ metadata checksum mismatch")]
+    MetadataChecksumMismatch,
+
+    /// Metadata that cannot be written (empty or duplicate key, too large)
+    #[error("Invalid CBQ metadata: {0}")]
+    InvalidMetadata(String),
 
     /// The index's stored checksum does not match its compressed bytes
     #[error("CBQ index checksum mismatch (corrupt file)")]

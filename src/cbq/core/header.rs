@@ -4,7 +4,7 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::{Result, error::CbqError};
 
-use super::{DEFAULT_BLOCK_SIZE, FILE_MAGIC, FILE_VERSION};
+use super::{DEFAULT_BLOCK_SIZE, FILE_MAGIC, FILE_VERSION, MAX_METADATA_LEN, MIN_METADATA_LEN};
 
 /// Version 1: records are paired. Version 2 stores the segment count instead and requires
 /// this bit to be clear.
@@ -40,7 +40,8 @@ pub struct FileHeader {
 
     // Configuration (16 bytes)
     /// Version 1: the zstd compression level as a little-endian `u64` (an `i32` in its low
-    /// bytes). Version 2: `num_segments u8` (at least 1), then 7 reserved zero bytes.
+    /// bytes). Version 2: `num_segments u8` (at least 1), 3 reserved zero bytes, then
+    /// `metadata_len u32`: the size of the metadata section that follows this header.
     config: [u8; 8],
     /// block size in bytes
     pub block_size: u64,
@@ -148,7 +149,8 @@ impl FileHeader {
         if header.magic != *FILE_MAGIC {
             return Err(CbqError::InvalidFileHeaderMagic.into());
         }
-        if header.version > FILE_VERSION {
+        // version 0 was never written; 1 and 2 are the only versions
+        if header.version == 0 || header.version > FILE_VERSION {
             return Err(CbqError::UnsupportedFileVersion {
                 found: header.version,
                 supported: FILE_VERSION,
@@ -159,14 +161,39 @@ impl FileHeader {
             if header.config[0] == 0 {
                 return Err(CbqError::MalformedFileHeader("zero segments").into());
             }
-            if header.config[1..] != [0; 7] {
+            if header.config[1..4] != [0; 3] {
                 return Err(CbqError::MalformedFileHeader("nonzero reserved bytes").into());
+            }
+            let len = header.metadata_len();
+            if len > MAX_METADATA_LEN || (len != 0 && len < MIN_METADATA_LEN) {
+                return Err(CbqError::MalformedFileHeader("invalid metadata length").into());
             }
             if header.presence_flags & !PRESENCE_V2 != 0 {
                 return Err(CbqError::MalformedFileHeader("unknown presence flags").into());
             }
         }
         Ok(header)
+    }
+
+    /// The size in bytes of the metadata section after this header (0: none).
+    #[must_use]
+    pub fn metadata_len(&self) -> u32 {
+        let [.., a, b, c, d] = self.config;
+        if self.version == 1 {
+            0
+        } else {
+            u32::from_le_bytes([a, b, c, d])
+        }
+    }
+
+    pub(crate) fn set_metadata_len(&mut self, len: u32) {
+        self.config[4..].copy_from_slice(&len.to_le_bytes());
+    }
+
+    /// The file offset of the first block: after the header and its metadata.
+    #[must_use]
+    pub fn data_start(&self) -> u64 {
+        (size_of::<Self>() as u64) + u64::from(self.metadata_len())
     }
 
     /// The zstd level recorded in a version 1 file header (`None` for version 2, which
@@ -336,9 +363,19 @@ mod tests {
             FileHeader::from_bytes(&bytes).is_err()
         };
         assert!(rejects(16, 0), "zero segments");
-        assert!(rejects(17, 1) && rejects(23, 1), "reserved bytes");
+        assert!(rejects(17, 1) && rejects(19, 1), "reserved bytes");
+        // metadata_len (bytes 20..24): 0, or at least a count and a checksum, at most 16 MiB
+        assert!(rejects(20, 11) && rejects(23, 2), "metadata length");
+        let mut with_metadata = expected.clone();
+        with_metadata[20] = 12;
+        let parsed = FileHeader::from_bytes(&with_metadata).unwrap();
+        assert_eq!((parsed.metadata_len(), parsed.data_start()), (12, 76));
         assert!(rejects(8, 7), "the v1 paired bit");
         assert!(rejects(8, 6 | 16), "an unknown presence bit");
+        assert!(
+            rejects(7, 0) && rejects(7, 3),
+            "versions other than 1 and 2"
+        );
 
         // v1: the paired bit gives the segments and those bytes hold the zstd level
         let mut v1 = expected.clone();

@@ -4,6 +4,7 @@ mod codec;
 mod header;
 mod header_codec;
 mod index;
+mod metadata;
 mod npos;
 pub(crate) mod utils;
 
@@ -12,6 +13,8 @@ pub use block_header::{BlockHeader, Column};
 pub use codec::{AUTO_MIN_ZSTD_SAVING, Attribute, AttributeSet, Codec, CodecPolicy, PhraseMethod};
 pub use header::{FileHeader, FileHeaderBuilder};
 pub use index::{BlockRange, Index, IndexFooter, IndexHeader};
+pub(crate) use metadata::MIN_METADATA_LEN;
+pub use metadata::{MAX_METADATA_LEN, Metadata};
 
 use super::{
     BLOCK_MAGIC, BLOCK_VERSION, DEFAULT_BLOCK_SIZE, DEFAULT_COMPRESSION_LEVEL,

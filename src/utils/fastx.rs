@@ -691,6 +691,9 @@ mod tests {
                 .quality(true)
                 .headers(true)
                 .block_size(32 * 1024)
+                .metadata("segment.0", "R1")
+                .metadata("segment.1", "R2")
+                .metadata("segment.2", "I1")
         };
         let encode_multi = |threads| {
             let mut out = Vec::new();
@@ -722,6 +725,8 @@ mod tests {
             std::fs::write(&out, bytes).unwrap();
             let reader = BinseqReader::new(&out).unwrap();
             assert_eq!(reader.num_segments(), 3);
+            let names: Vec<_> = reader.metadata().unwrap().iter().map(|(_, v)| v).collect();
+            assert_eq!(names, ["R1", "R2", "I1"]);
             let collect = SegmentCollector::default();
             reader.process_parallel(collect.clone(), 4).unwrap();
             let mut got = collect.0.lock().clone();
@@ -755,5 +760,27 @@ mod tests {
                 "{format:?}: {err}"
             );
         }
+    }
+
+    /// Only CBQ stores metadata, and a repeated key fails at build.
+    #[test]
+    fn test_metadata_builder_errors() {
+        for format in [Format::Bq, Format::Vbq] {
+            let err = BinseqWriterBuilder::new(format)
+                .slen(4)
+                .metadata("a", "b")
+                .build(Vec::new())
+                .err()
+                .unwrap();
+            assert!(
+                err.to_string().contains("cannot store metadata"),
+                "{format:?}: {err}"
+            );
+        }
+        let duplicate = BinseqWriterBuilder::new(Format::Cbq)
+            .metadata("a", "1")
+            .metadata("a", "2")
+            .build(Vec::new());
+        assert!(duplicate.is_err());
     }
 }

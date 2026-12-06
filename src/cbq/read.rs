@@ -11,7 +11,7 @@ use crate::{
     BinseqRecord, ParallelProcessor, ParallelReader, Result,
     cbq::core::{
         AttributeSet, BlockHeader, BlockRange, ColumnarBlock, FileHeader, Index, IndexFooter,
-        IndexHeader, RefRecord, RefRecordIter, utils::extension_read,
+        IndexHeader, Metadata, RefRecord, RefRecordIter, utils::extension_read,
     },
     cbq::{DEFAULT_MAX_BLOCK_SIZE, INDEX_MAGIC},
     error::CbqError,
@@ -78,6 +78,7 @@ pub struct Reader<R: io::Read> {
     allow_truncated: bool,
     /// Bytes consumed through the last complete block
     pos: u64,
+    metadata: Metadata,
 }
 impl<R: io::Read> Reader<R> {
     /// Opens a stream, rejecting files whose `block_size` exceeds
@@ -94,6 +95,10 @@ impl<R: io::Read> Reader<R> {
         inner.read_exact(&mut header_buf)?;
         let header = FileHeader::from_bytes(&header_buf)?;
         check_block_size(&header, max_block_size, "Reader::with_max_block_size")?;
+        // bounded by `MAX_METADATA_LEN`, checked when parsing the header
+        let mut metadata_buf = vec![0; header.metadata_len() as usize];
+        inner.read_exact(&mut metadata_buf)?;
+        let metadata = Metadata::decode(&metadata_buf)?;
         let mut block = ColumnarBlock::new(header);
         block.max_block_size = max_block_size;
 
@@ -107,7 +112,8 @@ impl<R: io::Read> Reader<R> {
             num_records: 0,
             index: None,
             allow_truncated: false,
-            pos: header_buf.len() as u64,
+            pos: header.data_start(),
+            metadata,
         })
     }
 
@@ -115,6 +121,12 @@ impl<R: io::Read> Reader<R> {
     #[must_use]
     pub fn header(&self) -> &FileHeader {
         &self.block.header
+    }
+
+    /// The file's metadata (empty if it has none).
+    #[must_use]
+    pub fn metadata(&self) -> &Metadata {
+        &self.metadata
     }
 
     /// Update the default quality score for this reader
@@ -181,7 +193,11 @@ impl<R: io::Read> Reader<R> {
         let Some(header) = self.read_raw_block()? else {
             return Ok(None);
         };
-        self.num_records += header.num_records;
+        // untrusted until the block decodes, which checks it against the block's size
+        self.num_records = self
+            .num_records
+            .checked_add(header.num_records)
+            .ok_or(CbqError::MalformedBlock("record count overflows"))?;
         Ok(Some((header, BlockRange::new(offset, self.num_records))))
     }
 
@@ -341,7 +357,7 @@ impl<R: io::Read> Reader<R> {
             .map_err(|_| CbqError::MalformedIndex("index size overflows usize"))?;
         extension_read(&mut self.inner, &mut buf, z_len)?;
         // block offsets (and so the index size) are bounded by the bytes before the index
-        let index = header.decode(&buf, version, self.pos)?;
+        let index = header.decode(&buf, &self.block.header, self.pos)?;
 
         let mut footer_buf = [0u8; size_of::<IndexFooter>()];
         self.inner.read_exact(&mut footer_buf)?;
@@ -414,6 +430,7 @@ impl<'a> BlockRef<'a> {
 pub struct MmapReader {
     inner: Arc<Mmap>,
     index: Arc<Index>,
+    metadata: Arc<Metadata>,
 
     /// Reusable record block
     block: ColumnarBlock,
@@ -426,6 +443,7 @@ impl Clone for MmapReader {
         Self {
             inner: self.inner.clone(),
             index: self.index.clone(),
+            metadata: self.metadata.clone(),
             block: self.block.clone(),
             dctx: zstd_safe::DCtx::create(),
         }
@@ -448,13 +466,19 @@ impl MmapReader {
 
         let header = FileHeader::from_bytes(&inner)?;
         check_block_size(&header, max_block_size, "MmapReader::with_max_block_size")?;
-        let index = Index::load(&inner, header.version)?;
+        let metadata_bytes = usize::try_from(header.data_start())
+            .ok()
+            .and_then(|end| inner.get(size_of::<FileHeader>()..end))
+            .ok_or(CbqError::MalformedMetadata("truncated section"))?;
+        let metadata = Metadata::decode(metadata_bytes)?;
+        let index = Index::load(&inner, &header)?;
         let mut block = ColumnarBlock::new(header);
         block.max_block_size = max_block_size;
 
         Ok(Self {
             inner: Arc::new(inner),
             index: Arc::new(index),
+            metadata: Arc::new(metadata),
             block,
             dctx: zstd_safe::DCtx::create(),
         })
@@ -478,6 +502,12 @@ impl MmapReader {
     #[must_use]
     pub fn num_segments(&self) -> usize {
         self.block.header.num_segments()
+    }
+
+    /// The file's metadata (empty if it has none).
+    #[must_use]
+    pub fn metadata(&self) -> &Metadata {
+        &self.metadata
     }
 
     /// Returns true if records have more than one segment.
@@ -769,11 +799,16 @@ mod tests {
 
     /// A small v2 file with several blocks, written at zstd level 5.
     fn make_small_cbq() -> Vec<u8> {
+        make_cbq(&Metadata::new())
+    }
+
+    /// 20 records in several blocks, after `metadata`.
+    fn make_cbq(metadata: &Metadata) -> Vec<u8> {
         use crate::{
             SequencingRecord, SequencingSegment, cbq::ColumnarBlockWriter, cbq::FileHeaderBuilder,
         };
         let header = FileHeaderBuilder::new().block_size(256).build();
-        let mut writer = ColumnarBlockWriter::new(Vec::new(), header).unwrap();
+        let mut writer = ColumnarBlockWriter::with_metadata(Vec::new(), header, metadata).unwrap();
         writer.set_compression_level(5).unwrap();
         for i in 0..20u8 {
             let seq = [b"ACGT"[i as usize % 4]; 30];
@@ -802,7 +837,7 @@ mod tests {
     fn test_small_file_roundtrip_and_levels() {
         let bytes = make_small_cbq();
         let header = FileHeader::from_bytes(&bytes).unwrap();
-        let index = Index::load(&bytes, header.version).unwrap();
+        let index = Index::load(&bytes, &header).unwrap();
         assert!(index.num_blocks() > 1);
         assert_eq!(index.num_records(), 20);
         assert_eq!(stream_all(&bytes).unwrap().num_records(), 20);
@@ -827,14 +862,17 @@ mod tests {
         for i in z_start..bytes.len() - 16 {
             let mut bad = bytes.clone();
             bad[i] ^= 0x01;
-            assert!(Index::load(&bad, 2).is_err(), "byte {i}");
+            assert!(
+                Index::load(&bad, &FileHeader::from_bytes(&bytes).unwrap()).is_err(),
+                "byte {i}"
+            );
             assert!(stream_all(&bad).is_err(), "byte {i}");
         }
         // an oversized footer length errors instead of underflowing
         let mut bad = bytes.clone();
         let n = bad.len();
         bad[n - 16..n - 8].copy_from_slice(&u64::MAX.to_le_bytes());
-        assert!(Index::load(&bad, 2).is_err());
+        assert!(Index::load(&bad, &FileHeader::from_bytes(&bytes).unwrap()).is_err());
     }
 
     #[test]
@@ -875,7 +913,7 @@ mod tests {
     fn test_allow_truncated_recovers_complete_blocks() {
         let bytes = make_small_cbq();
         let header = FileHeader::from_bytes(&bytes).unwrap();
-        let index = Index::load(&bytes, header.version).unwrap();
+        let index = Index::load(&bytes, &header).unwrap();
         let blocks: Vec<_> = index.iter_blocks().collect();
         let footer = IndexFooter::from_bytes(&bytes[bytes.len() - 16..]).unwrap();
         let index_start = bytes.len()
@@ -921,19 +959,87 @@ mod tests {
         assert_eq!(reader.index().unwrap().num_records(), 20);
     }
 
+    fn sample_metadata() -> Metadata {
+        let mut metadata = Metadata::new();
+        metadata.insert("segment.0", "R1").unwrap();
+        metadata.insert("sample", "pbmc_1k").unwrap();
+        metadata
+    }
+
+    /// Opens `bytes` with the mmap reader, through a temporary file.
+    fn mmap(bytes: &[u8]) -> Result<MmapReader> {
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(bytes).unwrap();
+        MmapReader::new(file.path())
+    }
+
+    /// Both readers return the metadata and skip it to find the blocks.
+    #[test]
+    fn test_metadata_roundtrip() {
+        let metadata = sample_metadata();
+        let bytes = make_cbq(&metadata);
+        let header = FileHeader::from_bytes(&bytes).unwrap();
+        assert_eq!(header.metadata_len() as usize, metadata.encode().len());
+        assert_eq!(header.data_start(), 64 + u64::from(header.metadata_len()));
+        let index = Index::load(&bytes, &header).unwrap();
+        assert_eq!(
+            index.iter_blocks().next().unwrap().offset,
+            header.data_start()
+        );
+        assert_eq!(index.num_records(), 20);
+
+        let reader = mmap(&bytes).unwrap();
+        assert_eq!(reader.metadata(), &metadata);
+        assert_eq!(reader.num_records(), 20);
+        let mut stream = Reader::new(bytes.as_slice()).unwrap();
+        assert_eq!(stream.metadata(), &metadata);
+        let mut n = 0;
+        while let Some(block) = stream.next_block().unwrap() {
+            n += block.num_records();
+        }
+        assert_eq!(n, 20);
+        let shared = crate::BinseqReader::from_reader(io::Cursor::new(bytes.clone())).unwrap();
+        assert_eq!(shared.metadata(), Some(&metadata));
+
+        // a file without metadata has an empty section and starts its blocks at 64
+        let plain = make_small_cbq();
+        let header = FileHeader::from_bytes(&plain).unwrap();
+        assert_eq!((header.metadata_len(), header.data_start()), (0, 64));
+        assert!(mmap(&plain).unwrap().metadata().is_empty());
+    }
+
+    /// Any change to the section or its length, and any cut through it, is an error.
+    #[test]
+    fn test_metadata_corruption_detected() {
+        let bytes = make_cbq(&sample_metadata());
+        let data_start = FileHeader::from_bytes(&bytes).unwrap().data_start() as usize;
+        // header bytes 17..24: reserved, then the metadata length
+        for i in (17..24).chain(64..data_start) {
+            let mut bad = bytes.clone();
+            bad[i] ^= 0x01;
+            assert!(mmap(&bad).is_err(), "byte {i}");
+            assert!(Reader::new(bad.as_slice()).is_err(), "byte {i}");
+        }
+        // a cut at the end of the section is a valid prefix; reading it reports `Truncated`
+        for len in 64..data_start {
+            assert!(mmap(&bytes[..len]).is_err(), "len {len}");
+            assert!(Reader::new(&bytes[..len]).is_err(), "len {len}");
+        }
+    }
+
     #[test]
     fn test_truncated_files_error() {
         let bytes = make_small_cbq();
         for len in 0..bytes.len() {
             let cut = &bytes[..len];
-            let mmap_path = FileHeader::from_bytes(cut).and_then(|h| Index::load(cut, h.version));
+            let mmap_path = FileHeader::from_bytes(cut).and_then(|h| Index::load(cut, &h));
             assert!(mmap_path.is_err(), "len {len}");
             // every cut is an error, including one at a block boundary
             assert!(stream_all(cut).is_err(), "len {len}");
         }
         // a cut at a block boundary is reported as truncation, not an I/O error
         let header = FileHeader::from_bytes(&bytes).unwrap();
-        let index = Index::load(&bytes, header.version).unwrap();
+        let index = Index::load(&bytes, &header).unwrap();
         let boundary = index.iter_blocks().nth(1).unwrap().offset as usize;
         let err = stream_all(&bytes[..boundary]).err().unwrap();
         assert!(

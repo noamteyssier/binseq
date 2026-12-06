@@ -19,12 +19,13 @@ Two earlier variants remain readable:
 - **BQ** (`*.bq`): fixed-length records without quality scores. Minimal and fast for uniform reads, but lossy: it cannot store qualities, headers or `N` bases. Reading BQ stays supported, but writing it is deprecated since 0.12 and will be removed.
 - **VBQ** (`*.vbq`): variable-length records with optional quality scores and headers. Superseded by CBQ, which improves on its compression and decoding speed. Reading VBQ stays supported, but writing it is deprecated since 0.12 and will be removed.
 
-All variants support both single and paired sequences.
+BQ and VBQ store single or paired sequences. CBQ stores any number of segments per record (for example R1, R2 and an index read), and a key-value metadata section such as segment names.
 
 ## Compatibility
 
 binseq 0.12 writes CBQ format version 2, which records the codec of every column and lets new codecs be added without another format change.
-It reads both version 1 and version 2 files.
+Version 2 also stores the number of segments per record and an optional metadata section.
+binseq 0.12 reads both version 1 and version 2 files.
 
 **binseq 0.11 and earlier cannot open files written by 0.12**, so upgrade readers before writers.
 0.12 does not write version 1; if a downstream tool still reads with 0.11, keep writing with binseq 0.11 until that tool upgrades.
