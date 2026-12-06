@@ -13,8 +13,8 @@ use paraseq::{
 use parking_lot::Mutex;
 
 use crate::{
-    BinseqWriter, BinseqWriterBuilder, IntoBinseqError, Result, SequencingRecordBuilder,
-    error::WriteError,
+    BinseqWriter, BinseqWriterBuilder, IntoBinseqError, Result, SequencingRecord,
+    SequencingSegment, error::WriteError,
 };
 
 type BoxedRead = Box<dyn Read + Send>;
@@ -168,14 +168,18 @@ impl<'a> FastxEncoderBuilder<'a> {
                     break;
                 }
                 let (sseq, xseq) = (rec1.seq(), rec2.as_ref().map(Record::seq));
-                let record = SequencingRecordBuilder::default()
-                    .s_header(rec1.id())
-                    .s_seq(&sseq)
-                    .opt_s_qual(rec1.qual())
-                    .opt_x_header(rec2.as_ref().map(Record::id))
-                    .opt_x_seq(xseq.as_deref())
-                    .opt_x_qual(rec2.as_ref().and_then(Record::qual))
-                    .build()?;
+                let s = SequencingSegment {
+                    seq: &sseq,
+                    qual: rec1.qual(),
+                    header: Some(rec1.id()),
+                };
+                let x = (xseq.as_deref().zip(rec2.as_ref())).map(|(seq, r)| SequencingSegment {
+                    seq,
+                    qual: r.qual(),
+                    header: Some(r.id()),
+                });
+                let segments = [s, x.unwrap_or_default()];
+                let record = SequencingRecord::new(&segments[..=usize::from(x.is_some())], None);
                 if !w.push_sample(record)? {
                     break;
                 }
@@ -260,12 +264,12 @@ impl<'a> Encoder<'a> {
 impl<Rf: Record> ParallelProcessor<Rf> for Encoder<'_> {
     fn process_record(&mut self, record: Rf) -> paraseq::Result<()> {
         let seq = record.seq();
-        let seq_record = SequencingRecordBuilder::default()
-            .s_header(record.id())
-            .s_seq(&seq)
-            .opt_s_qual(record.qual())
-            .build()
-            .map_err(IntoParaseqError::into_paraseq_error)?;
+        let segments = [SequencingSegment {
+            seq: &seq,
+            qual: record.qual(),
+            header: Some(record.id()),
+        }];
+        let seq_record = SequencingRecord::new(&segments, None);
         self.thread_writer
             .push(seq_record)
             .map_err(IntoParaseqError::into_paraseq_error)?;
@@ -293,15 +297,19 @@ impl<Rf: Record> PairedParallelProcessor<Rf> for Encoder<'_> {
     fn process_record_pair(&mut self, record1: Rf, record2: Rf) -> paraseq::Result<()> {
         let sseq = record1.seq();
         let xseq = record2.seq();
-        let seq_record = SequencingRecordBuilder::default()
-            .s_header(record1.id())
-            .s_seq(&sseq)
-            .opt_s_qual(record1.qual())
-            .x_header(record2.id())
-            .x_seq(&xseq)
-            .opt_x_qual(record2.qual())
-            .build()
-            .map_err(IntoParaseqError::into_paraseq_error)?;
+        let segments = [
+            SequencingSegment {
+                seq: &sseq,
+                qual: record1.qual(),
+                header: Some(record1.id()),
+            },
+            SequencingSegment {
+                seq: &xseq,
+                qual: record2.qual(),
+                header: Some(record2.id()),
+            },
+        ];
+        let seq_record = SequencingRecord::new(&segments, None);
 
         self.thread_writer
             .push(seq_record)
@@ -424,7 +432,7 @@ mod tests {
     }
     impl crate::ParallelProcessor for HeaderCollector {
         fn process_record<R: crate::BinseqRecord>(&mut self, record: R) -> crate::Result<()> {
-            let header = String::from_utf8_lossy(record.sheader()).into_owned();
+            let header = String::from_utf8_lossy(record.seg_header(0)).into_owned();
             self.headers.lock().push((record.index(), header));
             Ok(())
         }

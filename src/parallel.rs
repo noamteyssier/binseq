@@ -74,18 +74,6 @@ impl BinseqReader {
         }
     }
 
-    /// Set whether to decode sequences at once in each block
-    ///
-    /// Note: This setting applies to VBQ readers only.
-    pub fn set_decode_block(&mut self, decode_block: bool) {
-        match self {
-            Self::Bq(_) | Self::Cbq(_) | Self::CbqStream(_) => {
-                // no-op
-            }
-            Self::Vbq(reader) => reader.set_decode_block(decode_block),
-        }
-    }
-
     /// Decode only `attributes` (and their dependencies); see [`cbq::AttributeSet`].
     ///
     /// Note: This setting applies to CBQ readers only.
@@ -455,21 +443,6 @@ mod testing {
             let reader = BinseqReader::new(format!("./data/subset.{ext}")).unwrap();
             let processor = TestProcessor::default();
             assert!(reader.process_parallel_range(processor, 0, 100..0).is_err());
-        }
-    }
-
-    #[test]
-    fn test_set_decode_block() {
-        for ext in ["bq", "vbq", "cbq"] {
-            for opt in [true, false] {
-                eprintln!("Testing {ext} - decode {opt}");
-                let mut reader = BinseqReader::new(format!("./data/subset.{ext}")).unwrap();
-                reader.set_decode_block(opt);
-                let num_records = reader.num_records().unwrap().unwrap();
-                let processor = TestProcessor::default();
-                assert!(reader.process_parallel(processor.clone(), 0).is_ok());
-                assert_eq!(*processor.n_records.lock(), num_records);
-            }
         }
     }
 

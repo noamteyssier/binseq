@@ -3,7 +3,7 @@
 use std::fs;
 
 use binseq::{
-    SequencingRecordBuilder,
+    SequencingRecord, SequencingSegment,
     cbq::{Attribute, BlockHeader, Codec, CodecPolicy, ColumnarBlockWriter, Reader},
 };
 use binseq_fuzz::file_header;
@@ -39,15 +39,12 @@ fn write(paired: bool, attrs: &[Attribute], policy: CodecPolicy) -> Vec<u8> {
             1000 + i * 13,
             2000 + i * 7
         );
-        let mut b = SequencingRecordBuilder::default()
-            .s_seq(&seq)
-            .s_qual(&qual)
-            .s_header(name.as_bytes())
-            .flag(i as u64);
-        if paired {
-            b = b.x_seq(&seq).x_qual(&qual).x_header(name.as_bytes());
-        }
-        w.push(b.build().unwrap()).unwrap();
+        let segment = SequencingSegment::new(&seq)
+            .qual(&qual)
+            .header(name.as_bytes());
+        let segments = [segment; 2];
+        let record = SequencingRecord::new(&segments[..=usize::from(paired)], Some(i as u64));
+        w.push(record).unwrap();
     }
     w.finish().unwrap();
     w.inner_data().to_vec()

@@ -632,12 +632,12 @@ mod tests {
             cumulative += block.num_records() as u64;
             for rec in block.records() {
                 for part in [
-                    rec.sheader(),
-                    rec.sseq(),
-                    rec.squal(),
-                    rec.xheader(),
-                    rec.xseq(),
-                    rec.xqual(),
+                    rec.seg_header(0),
+                    rec.seg_seq(0),
+                    rec.seg_qual(0),
+                    rec.seg_header(1),
+                    rec.seg_seq(1),
+                    rec.seg_qual(1),
                 ] {
                     hasher.update(&(part.len() as u64).to_le_bytes());
                     hasher.update(part);
@@ -664,8 +664,8 @@ mod tests {
                 .iter_records(range)
                 .zip(seq.block.iter_records(range));
             for (f, s) in pairs {
-                assert_eq!((f.sseq(), f.xseq()), (s.sseq(), s.xseq()));
-                assert!(s.squal().is_empty() && s.sheader().is_empty());
+                assert_eq!((f.seg_seq(0), f.seg_seq(1)), (s.seg_seq(0), s.seg_seq(1)));
+                assert!(s.seg_qual(0).is_empty() && s.seg_header(0).is_empty());
             }
         }
     }
@@ -762,18 +762,18 @@ mod tests {
 
     /// A small v2 file with several blocks, written at zstd level 5.
     fn make_small_cbq() -> Vec<u8> {
-        use crate::{SequencingRecordBuilder, cbq::ColumnarBlockWriter, cbq::FileHeaderBuilder};
+        use crate::{
+            SequencingRecord, SequencingSegment, cbq::ColumnarBlockWriter, cbq::FileHeaderBuilder,
+        };
         let header = FileHeaderBuilder::new().block_size(256).build();
         let mut writer = ColumnarBlockWriter::new(Vec::new(), header).unwrap();
         writer.set_compression_level(5).unwrap();
         for i in 0..20u8 {
             let seq = [b"ACGT"[i as usize % 4]; 30];
-            let record = SequencingRecordBuilder::default()
-                .s_seq(&seq)
-                .s_qual(&[b'I'; 30])
-                .s_header(b"read")
-                .build()
-                .unwrap();
+            let record_segs = [SequencingSegment::new(&seq)
+                .qual(&[b'I'; 30])
+                .header(b"read")];
+            let record = SequencingRecord::new(&record_segs, None);
             writer.push(record).unwrap();
         }
         writer.finish().unwrap();
@@ -901,12 +901,12 @@ mod tests {
         let mut by_block = Vec::new();
         let mut reader = Reader::new(bytes.as_slice()).unwrap();
         while let Some(block) = reader.next_block().unwrap() {
-            by_block.extend(block.records().map(|r| (r.index(), r.sseq().to_vec())));
+            by_block.extend(block.records().map(|r| (r.index(), r.seg_seq(0).to_vec())));
         }
         let mut by_record = Vec::new();
         let mut reader = Reader::new(bytes.as_slice()).unwrap();
         while let Some(r) = reader.next_record().unwrap() {
-            by_record.push((r.index(), r.sseq().to_vec()));
+            by_record.push((r.index(), r.seg_seq(0).to_vec()));
         }
         assert_eq!(by_block.len(), 20);
         assert_eq!(by_block, by_record);
@@ -991,9 +991,9 @@ mod tests {
         fn process_record<R: BinseqRecord>(&mut self, r: R) -> Result<()> {
             let rec = (
                 r.index(),
-                r.sseq().to_vec(),
-                r.squal().to_vec(),
-                r.xseq().to_vec(),
+                r.seg_seq(0).to_vec(),
+                r.seg_qual(0).to_vec(),
+                r.seg_seq(1).to_vec(),
             );
             self.0.lock().unwrap().push(rec);
             Ok(())
@@ -1168,7 +1168,7 @@ mod tests {
         impl ParallelProcessor for RecordValidator {
             fn process_record<R: BinseqRecord>(&mut self, record: R) -> Result<()> {
                 // Validate record has non-zero length
-                assert!(record.slen() > 0, "Record should have non-zero length");
+                assert!(record.seg_len(0) > 0, "Record should have non-zero length");
 
                 let mut count = self.valid_count.lock().unwrap();
                 *count += 1;

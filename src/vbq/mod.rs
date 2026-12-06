@@ -54,10 +54,11 @@
 //! ## Usage Example
 //!
 //! ```
+//! # #![allow(deprecated)]
 //! use std::fs::File;
 //! use std::io::BufWriter;
 //! use binseq::vbq::{FileHeaderBuilder, WriterBuilder, MmapReader};
-//! use binseq::{BinseqRecord, SequencingRecordBuilder};
+//! use binseq::{BinseqRecord, SequencingRecord, SequencingSegment};
 //!
 //! /*
 //!    WRITING
@@ -78,13 +79,8 @@
 //!     .unwrap();
 //!
 //! // Write a sequence with quality scores and header
-//! let record = SequencingRecordBuilder::default()
-//!     .s_seq(b"ACGTACGT")
-//!     .s_qual(b"IIIIFFFF")
-//!     .s_header(b"sequence_001")
-//!     .build()
-//!     .unwrap();
-//! writer.push(record).unwrap();
+//! let segments = [SequencingSegment::new(b"ACGTACGT").qual(b"IIIIFFFF").header(b"sequence_001")];
+//! writer.push(SequencingRecord::new(&segments, None)).unwrap();
 //! writer.finish().unwrap();
 //!
 //! /*
@@ -96,15 +92,12 @@
 //! let mut block = reader.new_block();
 //!
 //! // Process blocks one at a time
-//! let mut seq_buffer = Vec::new();
 //! while reader.read_block_into(&mut block).unwrap() {
 //!     for record in block.iter() {
-//!         record.decode_s(&mut seq_buffer).unwrap();
-//!         let header = record.sheader();
-//!         println!("Header: {}", std::str::from_utf8(header).unwrap());
-//!         println!("Sequence: {}", std::str::from_utf8(&seq_buffer).unwrap());
-//!         println!("Quality: {}", std::str::from_utf8(record.squal()).unwrap());
-//!         seq_buffer.clear();
+//!         let segment = record.segment(0);
+//!         println!("Header: {}", std::str::from_utf8(segment.header()).unwrap());
+//!         println!("Sequence: {}", std::str::from_utf8(segment.seq()).unwrap());
+//!         println!("Quality: {}", std::str::from_utf8(segment.qual()).unwrap());
 //!     }
 //! }
 //! # std::fs::remove_file("example.vbq").unwrap_or(());

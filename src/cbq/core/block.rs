@@ -7,7 +7,8 @@ use xxhash_rust::xxh3::xxh3_64;
 use zstd::zstd_safe;
 
 use crate::error::{CbqError, WriteError};
-use crate::{BinseqRecord, BitSize, DEFAULT_QUALITY_SCORE, IntoBinseqError, Result};
+use crate::record::segment_out_of_range;
+use crate::{BinseqRecord, DEFAULT_QUALITY_SCORE, IntoBinseqError, Result};
 
 use super::codec::{self, Attribute, AttributeSet, Codec, CodecPolicy};
 use super::header_codec;
@@ -198,100 +199,29 @@ impl ColumnarBlock {
         }
     }
 
-    fn add_sequence(&mut self, record: &SequencingRecord) -> Result<()> {
-        self.l_seq.push(record.s_seq.len() as u64);
-        self.seq.extend_from_slice(record.s_seq);
-        self.num_sequences += 1;
-
-        if self.header.is_paired() {
-            let Some(x_seq) = record.x_seq else {
-                return Err(WriteError::ConfigurationMismatch {
-                    attribute: "x_seq",
-                    expected: true,
-                    actual: false,
-                }
-                .into());
-            };
-            self.l_seq.push(x_seq.len() as u64);
-            self.seq.extend_from_slice(x_seq);
+    /// Appends a validated record's segments, flag, headers and qualities.
+    fn add_record(&mut self, record: &SequencingRecord) {
+        let has_headers = self.header.has_headers();
+        let has_qualities = self.header.has_qualities();
+        for segment in record.written(self.header.num_segments()) {
+            self.l_seq.push(segment.seq.len() as u64);
+            self.seq.extend_from_slice(segment.seq);
             self.num_sequences += 1;
+            if has_headers {
+                let header = segment.header.unwrap_or_default();
+                self.l_headers.push(header.len() as u64);
+                self.headers.extend_from_slice(header);
+            }
+            if has_qualities {
+                self.qual
+                    .extend_from_slice(segment.qual.unwrap_or_default());
+            }
         }
-
+        if self.header.has_flags() {
+            self.flags.push(record.flag.unwrap_or_default());
+        }
         // keep the sequence size up to date
         self.nuclen = self.seq.len();
-        Ok(())
-    }
-
-    fn add_flag(&mut self, record: &SequencingRecord) -> Result<()> {
-        if self.header.has_flags() {
-            let Some(flag) = record.flag else {
-                return Err(WriteError::ConfigurationMismatch {
-                    attribute: "flag",
-                    expected: true,
-                    actual: false,
-                }
-                .into());
-            };
-            self.flags.push(flag);
-        }
-        Ok(())
-    }
-
-    fn add_headers(&mut self, record: &SequencingRecord) -> Result<()> {
-        if self.header.has_headers() {
-            let Some(sheader) = record.s_header else {
-                return Err(WriteError::ConfigurationMismatch {
-                    attribute: "s_header",
-                    expected: true,
-                    actual: false,
-                }
-                .into());
-            };
-            self.l_headers.push(sheader.len() as u64);
-            self.headers.extend_from_slice(sheader);
-
-            if self.header.is_paired() {
-                let Some(xheader) = record.x_header else {
-                    return Err(WriteError::ConfigurationMismatch {
-                        attribute: "x_header",
-                        expected: true,
-                        actual: false,
-                    }
-                    .into());
-                };
-                self.l_headers.push(xheader.len() as u64);
-                self.headers.extend_from_slice(xheader);
-            }
-        }
-        Ok(())
-    }
-
-    /// Note: this does not check if quality scores are different lengths from sequence
-    fn add_quality(&mut self, record: &SequencingRecord) -> Result<()> {
-        if self.header.has_qualities() {
-            let Some(squal) = record.s_qual else {
-                return Err(WriteError::ConfigurationMismatch {
-                    attribute: "s_qual",
-                    expected: true,
-                    actual: false,
-                }
-                .into());
-            };
-            self.qual.extend_from_slice(squal);
-
-            if self.header.is_paired() {
-                let Some(xqual) = record.x_qual else {
-                    return Err(WriteError::ConfigurationMismatch {
-                        attribute: "x_qual",
-                        expected: true,
-                        actual: false,
-                    }
-                    .into());
-                };
-                self.qual.extend_from_slice(xqual);
-            }
-        }
-        Ok(())
     }
 
     /// Calculate the usage of the block as a percentage
@@ -305,7 +235,7 @@ impl ColumnarBlock {
     /// [`decompress_from_bytes`](Self::decompress_from_bytes) relies on this accounting.
     fn record_size(&self, record: &SequencingRecord<'_>) -> usize {
         record.configured_size_cbq(
-            self.header.is_paired(),
+            self.header.num_segments(),
             self.header.has_flags(),
             self.header.has_headers(),
             self.header.has_qualities(),
@@ -340,45 +270,12 @@ impl ColumnarBlock {
             .into());
         }
 
-        // Check paired status - writer can require paired (record must have R2),
-        // but if writer is single-end, we simply ignore any R2 data in the record.
-        if self.header.is_paired() && !record.is_paired() {
-            return Err(WriteError::ConfigurationMismatch {
-                attribute: "paired",
-                expected: self.header.is_paired(),
-                actual: record.is_paired(),
-            }
-            .into());
-        }
-
-        // For flags, headers, and qualities: the writer can require them (record must have them),
-        // but if the writer doesn't need them, we simply ignore any extra data in the record.
-        if self.header.has_flags() && !record.has_flags() {
-            return Err(WriteError::ConfigurationMismatch {
-                attribute: "flags",
-                expected: self.header.has_flags(),
-                actual: record.has_flags(),
-            }
-            .into());
-        }
-
-        if self.header.has_headers() && !record.has_headers() {
-            return Err(WriteError::ConfigurationMismatch {
-                attribute: "headers",
-                expected: self.header.has_headers(),
-                actual: record.has_headers(),
-            }
-            .into());
-        }
-
-        if self.header.has_qualities() && !record.has_qualities() {
-            return Err(WriteError::ConfigurationMismatch {
-                attribute: "qualities",
-                expected: self.header.has_qualities(),
-                actual: record.has_qualities(),
-            }
-            .into());
-        }
+        record.validate(
+            self.header.num_segments(),
+            self.header.has_flags(),
+            self.header.has_headers(),
+            self.header.has_qualities(),
+        )?;
         Ok(())
     }
 
@@ -386,10 +283,7 @@ impl ColumnarBlock {
         self.validate_record(&record)?;
         let configured_size = self.record_size(&record);
 
-        self.add_sequence(&record)?;
-        self.add_flag(&record)?;
-        self.add_headers(&record)?;
-        self.add_quality(&record)?;
+        self.add_record(&record);
         self.current_size += configured_size;
         self.num_records += 1;
 
@@ -988,7 +882,7 @@ impl ColumnarBlock {
             range,
             qbuf: &self.qbuf,
             index: 0,
-            is_paired: self.header.is_paired(),
+            num_segments: self.header.num_segments(),
             has_headers: self.header.has_headers(),
             headers_decoded: self.decode.contains(Attribute::Headers),
         }
@@ -1006,13 +900,13 @@ pub struct RefRecordIter<'a> {
     /// Record index within the block
     index: usize,
 
-    /// Convenience attribute if block is paired
-    is_paired: bool,
+    /// Segments per record
+    num_segments: usize,
 
     /// Convenience attribute if block has headers
     has_headers: bool,
 
-    /// Whether the headers were decoded (else their spans are empty)
+    /// Whether the headers were decoded (else they read as empty)
     headers_decoded: bool,
 
     /// Preallocated buffer for quality scores
@@ -1023,65 +917,32 @@ impl<'a> Iterator for RefRecordIter<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.index >= self.block.num_records {
-            None
-        } else {
-            // Calculate the actual array index
-            let seq_idx = if self.is_paired {
-                self.index * 2
-            } else {
-                self.index
-            };
-
-            let sseq_span = span(self.block.l_seq_offsets[seq_idx], self.block.l_seq[seq_idx]);
-            let header_span = |i: usize| {
-                self.has_headers.then(|| {
-                    if self.headers_decoded {
-                        span(self.block.l_header_offsets[i], self.block.l_headers[i])
-                    } else {
-                        0..0
-                    }
-                })
-            };
-            let sheader_span = header_span(seq_idx);
-            let xseq_span = if self.is_paired {
-                Some(span(
-                    self.block.l_seq_offsets[seq_idx + 1],
-                    self.block.l_seq[seq_idx + 1],
-                ))
-            } else {
-                None
-            };
-            let xheader_span = if self.is_paired {
-                header_span(seq_idx + 1)
-            } else {
-                None
-            };
-
-            let global_index =
-                self.range.cumulative_records as usize - self.block.num_records + self.index;
-
-            // the index stands in for missing headers only, so skip formatting it otherwise
-            let rr_index = if self.has_headers {
-                RefRecordIndex::default()
-            } else {
-                RefRecordIndex::new(global_index)
-            };
-
-            let record = RefRecord {
-                block: self.block,
-                index: self.index,
-                qbuf: self.qbuf,
-                global_index,
-                sseq_span,
-                sheader_span,
-                xseq_span,
-                xheader_span,
-                rr_index,
-            };
-
-            self.index += 1;
-            Some(record)
+            return None;
         }
+        let global_index =
+            self.range.cumulative_records as usize - self.block.num_records + self.index;
+
+        // the index stands in for missing headers only, so skip formatting it otherwise
+        let rr_index = if self.has_headers {
+            RefRecordIndex::default()
+        } else {
+            RefRecordIndex::new(global_index)
+        };
+
+        let record = RefRecord {
+            block: self.block,
+            index: self.index,
+            qbuf: self.qbuf,
+            global_index,
+            first_seq: self.index * self.num_segments,
+            num_segments: self.num_segments,
+            has_headers: self.has_headers,
+            headers_decoded: self.headers_decoded,
+            rr_index,
+        };
+
+        self.index += 1;
+        Some(record)
     }
     fn nth(&mut self, n: usize) -> Option<Self::Item> {
         self.index = self.index.saturating_add(n);
@@ -1128,26 +989,38 @@ pub struct RefRecord<'a> {
     /// Global index of this record in the file
     global_index: usize,
 
-    /// Span of the primary sequence within the block
-    sseq_span: std::ops::Range<usize>,
+    /// Index of the record's first segment in the block's per-sequence columns
+    first_seq: usize,
 
-    /// Span of the extended sequence within the block
-    xseq_span: Option<std::ops::Range<usize>>,
+    /// Segments per record
+    num_segments: usize,
 
-    /// Span of the primary header within the block
-    sheader_span: Option<std::ops::Range<usize>>,
+    /// Whether the file stores headers
+    has_headers: bool,
 
-    /// Span of the extended header within the block
-    xheader_span: Option<std::ops::Range<usize>>,
+    /// Whether the headers were decoded (else they read as empty)
+    headers_decoded: bool,
 
     /// A buffer to the name of this record when not storing headers
     rr_index: RefRecordIndex,
 }
-impl BinseqRecord for RefRecord<'_> {
-    fn bitsize(&self) -> BitSize {
-        BitSize::Two
+impl RefRecord<'_> {
+    /// Position of segment `i` in the block's per-sequence columns.
+    #[inline]
+    fn seq_idx(&self, i: usize) -> usize {
+        if i >= self.num_segments {
+            segment_out_of_range(i, self.num_segments);
+        }
+        self.first_seq + i
     }
 
+    #[inline]
+    fn seq_span(&self, i: usize) -> std::ops::Range<usize> {
+        let j = self.seq_idx(i);
+        span(self.block.l_seq_offsets[j], self.block.l_seq[j])
+    }
+}
+impl BinseqRecord for RefRecord<'_> {
     fn index(&self) -> u64 {
         self.global_index as u64
     }
@@ -1156,89 +1029,40 @@ impl BinseqRecord for RefRecord<'_> {
         self.block.flags.get(self.index).copied()
     }
 
-    fn is_paired(&self) -> bool {
-        self.xseq_span.is_some()
+    fn num_segments(&self) -> usize {
+        self.num_segments
     }
 
-    fn sheader(&self) -> &[u8] {
-        if let Some(span) = &self.sheader_span {
-            &self.block.headers[span.clone()]
+    fn seg_seq(&self, i: usize) -> &[u8] {
+        self.block.seq.get(self.seq_span(i)).unwrap_or_default()
+    }
+
+    fn seg_len(&self, i: usize) -> usize {
+        self.block.l_seq[self.seq_idx(i)] as usize
+    }
+
+    fn seg_qual(&self, i: usize) -> &[u8] {
+        if self.block.header.has_qualities() {
+            self.block.qual.get(self.seq_span(i)).unwrap_or_default()
         } else {
-            self.rr_index.as_bytes()
+            &self.qbuf[..self.seg_len(i)]
         }
     }
 
-    fn xheader(&self) -> &[u8] {
-        if let Some(span) = &self.xheader_span {
-            &self.block.headers[span.clone()]
-        } else {
-            self.rr_index.as_bytes()
+    fn seg_header(&self, i: usize) -> &[u8] {
+        let j = self.seq_idx(i);
+        match (self.has_headers, self.headers_decoded) {
+            (true, true) => {
+                let span = span(self.block.l_header_offsets[j], self.block.l_headers[j]);
+                &self.block.headers[span]
+            }
+            (true, false) => &[],
+            (false, _) => self.rr_index.as_bytes(),
         }
-    }
-
-    fn sbuf(&self) -> &[u64] {
-        unimplemented!("sbuf is not implemented for cbq")
-    }
-
-    fn xbuf(&self) -> &[u64] {
-        unimplemented!("xbuf is not implemented for cbq")
-    }
-
-    fn slen(&self) -> u64 {
-        self.sseq_span.len() as u64
-    }
-
-    fn xlen(&self) -> u64 {
-        self.xseq_span.as_ref().map_or(0, |span| span.len() as u64)
-    }
-
-    fn decode_s(&self, buf: &mut Vec<u8>) -> crate::Result<()> {
-        buf.extend_from_slice(self.sseq());
-        Ok(())
-    }
-
-    fn decode_x(&self, buf: &mut Vec<u8>) -> crate::Result<()> {
-        buf.extend_from_slice(self.xseq());
-        Ok(())
-    }
-
-    fn sseq(&self) -> &[u8] {
-        self.block
-            .seq
-            .get(self.sseq_span.clone())
-            .unwrap_or_default()
-    }
-
-    fn xseq(&self) -> &[u8] {
-        self.xseq_span
-            .as_ref()
-            .and_then(|span| self.block.seq.get(span.clone()))
-            .unwrap_or_default()
     }
 
     fn has_quality(&self) -> bool {
         self.block.header.has_qualities()
-    }
-
-    fn squal(&self) -> &[u8] {
-        if self.has_quality() {
-            self.block
-                .qual
-                .get(self.sseq_span.clone())
-                .unwrap_or_default()
-        } else {
-            &self.qbuf[..self.slen() as usize]
-        }
-    }
-
-    fn xqual(&self) -> &[u8] {
-        if self.has_quality()
-            && let Some(span) = &self.xseq_span
-        {
-            self.block.qual.get(span.clone()).unwrap_or_default()
-        } else {
-            &self.qbuf[..self.xlen() as usize]
-        }
     }
 }
 
@@ -1246,9 +1070,9 @@ impl BinseqRecord for RefRecord<'_> {
 mod tests {
     use super::*;
     use crate::Error;
-    use crate::SequencingRecordBuilder;
     use crate::cbq::core::FileHeaderBuilder;
     use crate::cbq::core::codec::{Codec, PhraseMethod};
+    use crate::{SequencingRecord, SequencingSegment};
     use zstd::zstd_safe;
 
     fn full_header(block_size: usize) -> FileHeader {
@@ -1271,22 +1095,20 @@ mod tests {
             .build()
     }
 
-    fn full_record<'a>(
-        s_seq: &'a [u8],
-        x_seq: &'a [u8],
-        s_qual: &'a [u8],
-        x_qual: &'a [u8],
-    ) -> SequencingRecord<'a> {
-        SequencingRecordBuilder::default()
-            .s_seq(s_seq)
-            .x_seq(x_seq)
-            .s_header(b"read1")
-            .x_header(b"read2")
-            .s_qual(s_qual)
-            .x_qual(x_qual)
-            .flag(42)
-            .build()
-            .unwrap()
+    macro_rules! full_record {
+        ($s_seq:expr, $x_seq:expr, $s_qual:expr, $x_qual:expr) => {
+            SequencingRecord::new(
+                &[
+                    SequencingSegment::new($s_seq)
+                        .qual($s_qual)
+                        .header(b"read1"),
+                    SequencingSegment::new($x_seq)
+                        .qual($x_qual)
+                        .header(b"read2"),
+                ],
+                Some(42),
+            )
+        };
     }
 
     // ==================== On-disk compatibility with the legacy u64 packing ====================
@@ -1332,12 +1154,7 @@ mod tests {
         let header = unpaired_header(1 << 16);
         let mut block = ColumnarBlock::new(header);
         block
-            .push(
-                SequencingRecordBuilder::default()
-                    .s_seq(seq)
-                    .build()
-                    .unwrap(),
-            )
+            .push(SequencingRecord::new(&[SequencingSegment::new(seq)], None))
             .unwrap();
 
         let mut cctx = zstd_safe::CCtx::create();
@@ -1351,7 +1168,7 @@ mod tests {
 
         let range = BlockRange::new(0, block_header.num_records);
         let rec = reader_block.iter_records(range).next().unwrap();
-        assert_eq!(rec.sseq(), seq);
+        assert_eq!(rec.seg_seq(0), seq);
     }
 
     // ==================== push()/validate_record() error paths ====================
@@ -1359,10 +1176,8 @@ mod tests {
     #[test]
     fn test_push_record_size_exceeds_block() {
         let mut block = ColumnarBlock::new(unpaired_header(4));
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"ACGTACGTACGT")
-            .build()
-            .unwrap();
+        let record_segs = [SequencingSegment::new(b"ACGTACGTACGT")];
+        let record = SequencingRecord::new(&record_segs, None);
         let result = block.push(record);
         assert!(matches!(
             result,
@@ -1378,20 +1193,10 @@ mod tests {
         let mut block = ColumnarBlock::new(unpaired_header(16));
         let seq = vec![b'A'; 32];
         block
-            .push(
-                SequencingRecordBuilder::default()
-                    .s_seq(&seq)
-                    .build()
-                    .unwrap(),
-            )
+            .push(SequencingRecord::new(&[SequencingSegment::new(&seq)], None))
             .unwrap();
 
-        let result = block.push(
-            SequencingRecordBuilder::default()
-                .s_seq(&seq)
-                .build()
-                .unwrap(),
-        );
+        let result = block.push(SequencingRecord::new(&[SequencingSegment::new(&seq)], None));
         assert!(matches!(
             result,
             Err(Error::CbqError(CbqError::BlockFull { .. }))
@@ -1403,16 +1208,14 @@ mod tests {
         let mut block = ColumnarBlock::new(full_header(1 << 16));
         // Full header requires paired, flags, headers, and qualities but this
         // record is missing all of them.
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"ACGT")
-            .build()
-            .unwrap();
+        let record_segs = [SequencingSegment::new(b"ACGT")];
+        let record = SequencingRecord::new(&record_segs, None);
         let result = block.push(record);
         assert!(matches!(
             result,
-            Err(Error::WriteError(WriteError::ConfigurationMismatch {
-                attribute: "paired",
-                ..
+            Err(Error::WriteError(WriteError::SegmentCount {
+                expected: 2,
+                found: 1
             }))
         ));
     }
@@ -1427,15 +1230,13 @@ mod tests {
             .block_size(1 << 16)
             .build();
         let mut block = ColumnarBlock::new(header);
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"ACGT")
-            .build()
-            .unwrap();
+        let record_segs = [SequencingSegment::new(b"ACGT")];
+        let record = SequencingRecord::new(&record_segs, None);
         let result = block.push(record);
         assert!(matches!(
             result,
             Err(Error::WriteError(WriteError::ConfigurationMismatch {
-                attribute: "headers",
+                attribute: "header",
                 ..
             }))
         ));
@@ -1451,10 +1252,8 @@ mod tests {
             .block_size(1 << 16)
             .build();
         let mut block = ColumnarBlock::new(header);
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"ACGT")
-            .build()
-            .unwrap();
+        let record_segs = [SequencingSegment::new(b"ACGT")];
+        let record = SequencingRecord::new(&record_segs, None);
         let result = block.push(record);
         assert!(matches!(
             result,
@@ -1471,12 +1270,7 @@ mod tests {
         assert!(block.usage().abs() < f64::EPSILON);
         let seq = vec![b'A'; 32];
         block
-            .push(
-                SequencingRecordBuilder::default()
-                    .s_seq(&seq)
-                    .build()
-                    .unwrap(),
-            )
+            .push(SequencingRecord::new(&[SequencingSegment::new(&seq)], None))
             .unwrap();
         assert!(block.usage() > 0.0);
     }
@@ -1484,142 +1278,60 @@ mod tests {
     // ==================== Internal error paths (direct private-method calls) ====================
 
     #[test]
-    fn test_add_sequence_missing_xseq() {
-        let mut block = ColumnarBlock::new(full_header(1 << 16));
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"ACGT")
-            .build()
+    fn test_push_rejects_mismatched_record_untouched() {
+        let header = |paired, flags, headers, qualities| {
+            FileHeaderBuilder::new()
+                .paired(paired)
+                .flags(flags)
+                .headers(headers)
+                .qualities(qualities)
+                .block_size(1 << 16)
+                .build()
+        };
+        let one = [SequencingSegment::new(b"ACGT")];
+        let one_hq = [SequencingSegment::new(b"ACGT").header(b"r").qual(b"IIII")];
+        let short_qual = [SequencingSegment::new(b"ACGT").qual(b"III")];
+        let x_no_header = [
+            SequencingSegment::new(b"ACGT").header(b"r"),
+            SequencingSegment::new(b"TT"),
+        ];
+        let cases: [(FileHeader, &[SequencingSegment], &str); 6] = [
+            (header(true, false, false, false), &one, "segments"),
+            (header(false, true, false, false), &one, "flag"),
+            (header(false, false, true, false), &one, "header"),
+            (header(true, false, true, false), &x_no_header, "header"),
+            (header(false, false, false, true), &one, "qualities"),
+            (
+                header(false, false, false, true),
+                &short_qual,
+                "quality length",
+            ),
+        ];
+        for (header, segments, what) in cases {
+            let mut block = ColumnarBlock::new(header);
+            let err = block
+                .push(SequencingRecord::new(segments, None))
+                .unwrap_err();
+            let ok = match &err {
+                Error::WriteError(WriteError::SegmentCount { .. }) => what == "segments",
+                Error::WriteError(WriteError::QualityLength { .. }) => what == "quality length",
+                Error::WriteError(WriteError::ConfigurationMismatch { attribute, .. }) => {
+                    *attribute == what
+                }
+                _ => false,
+            };
+            assert!(ok, "{what}: {err:?}");
+            // nothing was appended
+            assert_eq!(block.num_records, 0);
+            assert!(block.l_seq.is_empty() && block.seq.is_empty() && block.l_headers.is_empty());
+        }
+        // extra segments and attributes are ignored
+        let mut block = ColumnarBlock::new(header(false, false, false, false));
+        block
+            .push(SequencingRecord::new(&x_no_header, Some(1)))
             .unwrap();
-        let result = block.add_sequence(&record);
-        assert!(matches!(
-            result,
-            Err(Error::WriteError(WriteError::ConfigurationMismatch {
-                attribute: "x_seq",
-                ..
-            }))
-        ));
-    }
-
-    #[test]
-    fn test_add_flag_missing() {
-        let header = FileHeaderBuilder::new()
-            .paired(false)
-            .headers(false)
-            .qualities(false)
-            .flags(true)
-            .block_size(1 << 16)
-            .build();
-        let mut block = ColumnarBlock::new(header);
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"ACGT")
-            .build()
-            .unwrap();
-        let result = block.add_flag(&record);
-        assert!(matches!(
-            result,
-            Err(Error::WriteError(WriteError::ConfigurationMismatch {
-                attribute: "flag",
-                ..
-            }))
-        ));
-    }
-
-    #[test]
-    fn test_add_headers_missing_sheader() {
-        let header = FileHeaderBuilder::new()
-            .paired(false)
-            .headers(true)
-            .qualities(false)
-            .flags(false)
-            .block_size(1 << 16)
-            .build();
-        let mut block = ColumnarBlock::new(header);
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"ACGT")
-            .build()
-            .unwrap();
-        let result = block.add_headers(&record);
-        assert!(matches!(
-            result,
-            Err(Error::WriteError(WriteError::ConfigurationMismatch {
-                attribute: "s_header",
-                ..
-            }))
-        ));
-    }
-
-    #[test]
-    fn test_add_headers_missing_xheader() {
-        let header = FileHeaderBuilder::new()
-            .paired(true)
-            .headers(true)
-            .qualities(false)
-            .flags(false)
-            .block_size(1 << 16)
-            .build();
-        let mut block = ColumnarBlock::new(header);
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"ACGT")
-            .s_header(b"read1")
-            .build()
-            .unwrap();
-        let result = block.add_headers(&record);
-        assert!(matches!(
-            result,
-            Err(Error::WriteError(WriteError::ConfigurationMismatch {
-                attribute: "x_header",
-                ..
-            }))
-        ));
-    }
-
-    #[test]
-    fn test_add_quality_missing_squal() {
-        let header = FileHeaderBuilder::new()
-            .paired(false)
-            .headers(false)
-            .qualities(true)
-            .flags(false)
-            .block_size(1 << 16)
-            .build();
-        let mut block = ColumnarBlock::new(header);
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"ACGT")
-            .build()
-            .unwrap();
-        let result = block.add_quality(&record);
-        assert!(matches!(
-            result,
-            Err(Error::WriteError(WriteError::ConfigurationMismatch {
-                attribute: "s_qual",
-                ..
-            }))
-        ));
-    }
-
-    #[test]
-    fn test_add_quality_missing_xqual() {
-        let header = FileHeaderBuilder::new()
-            .paired(true)
-            .headers(false)
-            .qualities(true)
-            .flags(false)
-            .block_size(1 << 16)
-            .build();
-        let mut block = ColumnarBlock::new(header);
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"ACGT")
-            .s_qual(b"IIII")
-            .build()
-            .unwrap();
-        let result = block.add_quality(&record);
-        assert!(matches!(
-            result,
-            Err(Error::WriteError(WriteError::ConfigurationMismatch {
-                attribute: "x_qual",
-                ..
-            }))
-        ));
+        block.push(SequencingRecord::new(&one_hq, None)).unwrap();
+        assert_eq!(block.num_sequences, 2);
     }
 
     #[test]
@@ -1627,22 +1339,12 @@ mod tests {
         let mut block = ColumnarBlock::new(unpaired_header(16));
         let seq = vec![b'A'; 32];
         block
-            .push(
-                SequencingRecordBuilder::default()
-                    .s_seq(&seq)
-                    .build()
-                    .unwrap(),
-            )
+            .push(SequencingRecord::new(&[SequencingSegment::new(&seq)], None))
             .unwrap();
 
         let mut other = ColumnarBlock::new(unpaired_header(16));
         other
-            .push(
-                SequencingRecordBuilder::default()
-                    .s_seq(&seq)
-                    .build()
-                    .unwrap(),
-            )
+            .push(SequencingRecord::new(&[SequencingSegment::new(&seq)], None))
             .unwrap();
 
         let result = block.take_incomplete(&other);
@@ -1664,7 +1366,7 @@ mod tests {
         let header = full_header(1 << 16);
         let mut block = ColumnarBlock::new(header);
         block
-            .push(full_record(s_seq, x_seq, &s_qual, &x_qual))
+            .push(full_record!(s_seq, x_seq, &s_qual, &x_qual))
             .unwrap();
 
         let mut cctx = zstd_safe::CCtx::create();
@@ -1682,20 +1384,15 @@ mod tests {
         let rec = reader_block.iter_records(range).next().unwrap();
 
         assert_eq!(rec.flag(), Some(42));
-        assert_eq!(rec.sheader(), b"read1");
-        assert_eq!(rec.xheader(), b"read2");
-        assert!(rec.is_paired());
+        assert_eq!(rec.seg_header(0), b"read1");
+        assert_eq!(rec.seg_header(1), b"read2");
+        assert_eq!(rec.num_segments(), 2);
         assert!(rec.has_quality());
-        assert_eq!(rec.squal(), s_qual.as_slice());
-        assert_eq!(rec.xqual(), x_qual.as_slice());
+        assert_eq!(rec.seg_qual(0), s_qual.as_slice());
+        assert_eq!(rec.seg_qual(1), x_qual.as_slice());
 
-        let mut sbuf = Vec::new();
-        rec.decode_s(&mut sbuf).unwrap();
-        assert_eq!(sbuf, s_seq);
-
-        let mut xbuf = Vec::new();
-        rec.decode_x(&mut xbuf).unwrap();
-        assert_eq!(xbuf, x_seq);
+        assert_eq!(rec.seg_seq(0), s_seq);
+        assert_eq!(rec.seg_seq(1), x_seq);
     }
 
     // ==================== Full round-trip through decompress_from_bytes (mmap path) ====================
@@ -1710,7 +1407,7 @@ mod tests {
         let header = full_header(1 << 16);
         let mut block = ColumnarBlock::new(header);
         block
-            .push(full_record(s_seq, x_seq, &s_qual, &x_qual))
+            .push(full_record!(s_seq, x_seq, &s_qual, &x_qual))
             .unwrap();
 
         let mut cctx = zstd_safe::CCtx::create();
@@ -1731,14 +1428,14 @@ mod tests {
         let rec = reader_block.iter_records(range).next().unwrap();
 
         assert_eq!(rec.flag(), Some(42));
-        assert_eq!(rec.sheader(), b"read1");
-        assert_eq!(rec.xheader(), b"read2");
-        assert!(rec.is_paired());
+        assert_eq!(rec.seg_header(0), b"read1");
+        assert_eq!(rec.seg_header(1), b"read2");
+        assert_eq!(rec.num_segments(), 2);
         assert!(rec.has_quality());
-        assert_eq!(rec.squal(), s_qual.as_slice());
-        assert_eq!(rec.xqual(), x_qual.as_slice());
-        assert_eq!(rec.sseq(), s_seq);
-        assert_eq!(rec.xseq(), x_seq);
+        assert_eq!(rec.seg_qual(0), s_qual.as_slice());
+        assert_eq!(rec.seg_qual(1), x_qual.as_slice());
+        assert_eq!(rec.seg_seq(0), s_seq);
+        assert_eq!(rec.seg_seq(1), x_seq);
     }
 
     // ==================== Default header fallback (no headers stored) ====================
@@ -1748,12 +1445,10 @@ mod tests {
         let header = unpaired_header(1 << 16);
         let mut block = ColumnarBlock::new(header);
         block
-            .push(
-                SequencingRecordBuilder::default()
-                    .s_seq(b"ACGT")
-                    .build()
-                    .unwrap(),
-            )
+            .push(SequencingRecord::new(
+                &[SequencingSegment::new(b"ACGT")],
+                None,
+            ))
             .unwrap();
 
         let mut cctx = zstd_safe::CCtx::create();
@@ -1767,39 +1462,10 @@ mod tests {
 
         let range = BlockRange::new(0, block_header.num_records);
         let rec = reader_block.iter_records(range).next().unwrap();
-        assert_eq!(rec.sheader(), b"0");
-        assert_eq!(rec.xheader(), b"0");
-        assert!(!rec.is_paired());
+        assert_eq!(rec.seg_header(0), b"0");
+        assert_eq!(rec.num_segments(), 1);
         assert!(!rec.has_quality());
         assert_eq!(rec.flag(), None);
-    }
-
-    #[test]
-    #[should_panic(expected = "sbuf is not implemented for cbq")]
-    fn test_sbuf_unimplemented() {
-        let header = unpaired_header(1 << 16);
-        let mut block = ColumnarBlock::new(header);
-        block
-            .push(
-                SequencingRecordBuilder::default()
-                    .s_seq(b"ACGT")
-                    .build()
-                    .unwrap(),
-            )
-            .unwrap();
-
-        let mut cctx = zstd_safe::CCtx::create();
-        let mut buffer = Vec::new();
-        let block_header = block.flush_to(&mut buffer, &mut cctx).unwrap().unwrap();
-
-        let mut cursor = std::io::Cursor::new(buffer[block_header.encoded_len()..].to_vec());
-        let mut reader_block = ColumnarBlock::new(header);
-        reader_block.read_from(&mut cursor, block_header).unwrap();
-        reader_block.decompress_columns().unwrap();
-
-        let range = BlockRange::new(0, block_header.num_records);
-        let rec = reader_block.iter_records(range).next().unwrap();
-        let _ = rec.sbuf();
     }
 
     // ==================== Column directory, codecs and checksums ====================
@@ -1810,7 +1476,7 @@ mod tests {
         let mut block = ColumnarBlock::new(header);
         let qual = vec![b'I'; 9];
         block
-            .push(full_record(b"ACGTNACGT", b"TTGGNCCAA", &qual, &qual))
+            .push(full_record!(b"ACGTNACGT", b"TTGGNCCAA", &qual, &qual))
             .unwrap();
         let mut buffer = Vec::new();
         let bh = block
@@ -1896,8 +1562,17 @@ mod tests {
             block
                 .iter_records(BlockRange::new(0, n))
                 .map(|r| {
-                    let fields = [r.sseq(), r.xseq(), r.sheader(), r.xheader(), r.squal()];
-                    let fields = fields.into_iter().chain([r.xqual()]).map(<[u8]>::to_vec);
+                    let fields = [
+                        r.seg_seq(0),
+                        r.seg_seq(1),
+                        r.seg_header(0),
+                        r.seg_header(1),
+                        r.seg_qual(0),
+                    ];
+                    let fields = fields
+                        .into_iter()
+                        .chain([r.seg_qual(1)])
+                        .map(<[u8]>::to_vec);
                     (r.flag(), fields.collect())
                 })
                 .collect()
@@ -1975,14 +1650,10 @@ mod tests {
         let mut block = ColumnarBlock::new(header);
         for _ in 0..3 {
             block
-                .push(
-                    SequencingRecordBuilder::default()
-                        .s_seq(b"ACGT")
-                        .s_header(b"")
-                        .s_qual(b"IIII")
-                        .build()
-                        .unwrap(),
-                )
+                .push(SequencingRecord::new(
+                    &[SequencingSegment::new(b"ACGT").qual(b"IIII").header(b"")],
+                    None,
+                ))
                 .unwrap();
         }
         let mut buffer = Vec::new();
@@ -1992,7 +1663,7 @@ mod tests {
         let decoded = decode(header, &buffer).unwrap();
         let recs: Vec<_> = decoded.iter_records(BlockRange::new(0, 3)).collect();
         assert_eq!(recs.len(), 3);
-        assert!(recs.iter().all(|r| r.sheader().is_empty()));
+        assert!(recs.iter().all(|r| r.seg_header(0).is_empty()));
     }
 
     // ==================== Quality codec policy and phrase codec ====================
@@ -2026,13 +1697,10 @@ mod tests {
         for _ in 0..300 {
             let q: Vec<u8> = (0..seq.len()).map(|_| qual()).collect();
             block
-                .push(
-                    SequencingRecordBuilder::default()
-                        .s_seq(&seq)
-                        .s_qual(&q)
-                        .build()
-                        .unwrap(),
-                )
+                .push(SequencingRecord::new(
+                    &[SequencingSegment::new(&seq).qual(&q)],
+                    None,
+                ))
                 .unwrap();
             quals.push(q);
         }
@@ -2052,7 +1720,7 @@ mod tests {
         for decoded in [&stream, &mmap] {
             let recs = decoded.iter_records(BlockRange::new(0, bh.num_records));
             for (rec, q) in recs.zip(&quals) {
-                assert_eq!(rec.squal(), q.as_slice());
+                assert_eq!(rec.seg_qual(0), q.as_slice());
             }
         }
         let codec = bh.get(Attribute::Quality).unwrap().codec().unwrap();
@@ -2196,13 +1864,12 @@ mod tests {
     fn flush_names(block: &mut ColumnarBlock, names: &[Vec<u8>]) -> (Codec, Vec<u8>) {
         let paired = block.header.is_paired();
         for pair in names.chunks(if paired { 2 } else { 1 }) {
-            let mut rec = SequencingRecordBuilder::default()
-                .s_seq(b"ACGT")
-                .s_header(&pair[0]);
-            if paired {
-                rec = rec.x_seq(b"TTGG").x_header(&pair[1]);
-            }
-            block.push(rec.build().unwrap()).unwrap();
+            let segments = [
+                SequencingSegment::new(b"ACGT").header(&pair[0]),
+                SequencingSegment::new(b"TTGG").header(pair.get(1).map_or(&[], |h| &h[..])),
+            ];
+            let record = SequencingRecord::new(&segments[..pair.len()], None);
+            block.push(record).unwrap();
         }
         let mut buffer = Vec::new();
         let bh = block
@@ -2221,9 +1888,9 @@ mod tests {
             let got: Vec<Vec<u8>> = decoded
                 .iter_records(BlockRange::new(0, bh.num_records))
                 .flat_map(|r| {
-                    let mut v = vec![r.sheader().to_vec()];
+                    let mut v = vec![r.seg_header(0).to_vec()];
                     if paired {
-                        v.push(r.xheader().to_vec());
+                        v.push(r.seg_header(1).to_vec());
                     }
                     v
                 })
@@ -2375,7 +2042,7 @@ mod tests {
                 let range = BlockRange::new(0, pushed.len() as u64);
                 let seqs: Vec<_> = decoded
                     .iter_records(range)
-                    .map(|r| r.sseq().to_vec())
+                    .map(|r| r.seg_seq(0).to_vec())
                     .collect();
                 assert_eq!(&seqs, pushed, "config {config}");
                 pushed.clear();
@@ -2392,15 +2059,11 @@ mod tests {
                     .collect();
                 let qual = vec![b'I'; len];
                 let name = format!("r{i}");
-                let mut b = SequencingRecordBuilder::default()
-                    .s_seq(&seq)
-                    .s_header(name.as_bytes())
-                    .s_qual(&qual)
-                    .flag(i);
-                if paired {
-                    b = b.x_seq(&seq).x_header(name.as_bytes()).x_qual(&qual);
-                }
-                let record = b.build().unwrap();
+                let segment = SequencingSegment::new(&seq)
+                    .header(name.as_bytes())
+                    .qual(&qual);
+                let segments = [segment; 2];
+                let record = SequencingRecord::new(&segments[..=usize::from(paired)], Some(i));
                 if block.record_size(&record) > block_size {
                     continue;
                 }
@@ -2475,7 +2138,10 @@ mod tests {
         assert!(n * 8 > 64);
         let range = BlockRange::new(0, n);
         assert_eq!(
-            block.iter_records(range).filter(|r| r.slen() == 0).count(),
+            block
+                .iter_records(range)
+                .filter(|r| r.seg_len(0) == 0)
+                .count(),
             n as usize
         );
 
@@ -2497,14 +2163,18 @@ mod tests {
             .iter_records(BlockRange::new(0, block.num_records as u64))
             .map(|r| {
                 let f = [
-                    r.sseq(),
-                    r.xseq(),
-                    r.sheader(),
-                    r.xheader(),
-                    r.squal(),
-                    r.xqual(),
+                    r.seg_seq(0),
+                    r.seg_seq(1),
+                    r.seg_header(0),
+                    r.seg_header(1),
+                    r.seg_qual(0),
+                    r.seg_qual(1),
                 ];
-                (r.slen() + r.xlen(), r.flag(), f.map(<[u8]>::to_vec))
+                (
+                    (r.seg_len(0) + r.seg_len(1)) as u64,
+                    r.flag(),
+                    f.map(<[u8]>::to_vec),
+                )
             })
             .collect()
     }
@@ -2522,16 +2192,13 @@ mod tests {
             let len = 20 + i % 13;
             let seq: Vec<u8> = (0..len).map(|j| b"ACGTN"[(i + j * j) % 5]).collect();
             let qual: Vec<u8> = (0..len).map(|_| binned(&mut state)).collect();
-            let rec = SequencingRecordBuilder::default()
-                .s_seq(&seq)
-                .x_seq(&seq[1..])
-                .s_header(name)
-                .x_header(name)
-                .s_qual(&qual)
-                .x_qual(&qual[1..])
-                .flag(i as u64)
-                .build()
-                .unwrap();
+            let rec_segs = [
+                SequencingSegment::new(&seq).qual(&qual).header(name),
+                SequencingSegment::new(&seq[1..])
+                    .qual(&qual[1..])
+                    .header(name),
+            ];
+            let rec = SequencingRecord::new(&rec_segs, Some(i as u64));
             block.push(rec).unwrap();
         }
         let mut buffer = Vec::new();

@@ -88,7 +88,7 @@ pub mod utils;
 pub use error::{Error, IntoBinseqError, Result};
 pub use parallel::{BinseqReader, ParallelProcessor, ParallelReader};
 pub use policy::Policy;
-pub use record::{BinseqRecord, SequencingRecord, SequencingRecordBuilder};
+pub use record::{BinseqRecord, Segment, SequencingRecord, SequencingSegment};
 pub use write::{BinseqWriter, BinseqWriterBuilder};
 
 /// Re-export `bitnuc::BitSize`

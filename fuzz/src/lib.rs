@@ -24,18 +24,12 @@ pub fn drive(bytes: &[u8]) {
     let Ok(mut reader) = Reader::with_max_block_size(bytes, MAX_BLOCK_SIZE) else {
         return;
     };
-    let mut buf = Vec::new();
     while let Ok(Some(block)) = reader.next_block() {
         for rec in block.records() {
-            let _ = (
-                rec.sheader(),
-                rec.xheader(),
-                rec.squal(),
-                rec.xqual(),
-                rec.flag(),
-            );
-            let _ = rec.decode_s(&mut buf);
-            let _ = rec.decode_x(&mut buf);
+            let _ = rec.flag();
+            for segment in rec.segments() {
+                let _ = (segment.seq(), segment.qual(), segment.header());
+            }
         }
     }
 }

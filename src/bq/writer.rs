@@ -136,33 +136,24 @@ impl<W: Write> Writer<W> {
     ///
     /// BQ does not store quality scores or headers; those fields are ignored.
     pub fn push(&mut self, record: SequencingRecord) -> Result<bool> {
-        let has_flag = self.header.flags;
-        if has_flag {
-            self.inner
-                .write_all(&record.flag.unwrap_or(0).to_le_bytes())?;
-        }
-
-        // Check paired status - writer can require paired (record must have R2),
-        // but if writer is single-end, we simply ignore any R2 data in the record.
-        if self.header.is_paired() && !record.is_paired() {
-            return Err(WriteError::ConfigurationMismatch {
-                attribute: "paired",
-                expected: self.header.is_paired(),
-                actual: record.is_paired(),
-            }
-            .into());
-        }
+        // a single-end writer ignores any second segment
+        record.validate(
+            1 + usize::from(self.header.is_paired()),
+            false,
+            false,
+            false,
+        )?;
 
         // BQ records are fixed-length: validate against the header
-        if record.s_seq.len() != self.header.slen as usize {
+        if record.s_seq().len() != self.header.slen as usize {
             return Err(WriteError::UnexpectedSequenceLength {
                 expected: self.header.slen,
-                got: record.s_seq.len(),
+                got: record.s_seq().len(),
             }
             .into());
         }
         if self.header.is_paired() {
-            let xlen = record.x_seq.unwrap_or_default().len();
+            let xlen = record.x_seq().unwrap_or_default().len();
             if xlen != self.header.xlen as usize {
                 return Err(WriteError::UnexpectedSequenceLength {
                     expected: self.header.xlen,
@@ -172,23 +163,28 @@ impl<W: Write> Writer<W> {
             }
         }
 
-        if self.header.is_paired() {
-            if let Some((sbuffer, xbuffer)) = self
-                .encoder
-                .encode_paired(record.s_seq, record.x_seq.unwrap_or_default())?
-            {
-                write_buffer(&mut self.inner, sbuffer)?;
-                write_buffer(&mut self.inner, xbuffer)?;
-                Ok(true)
-            } else {
-                Ok(false)
-            }
-        } else if let Some(buffer) = self.encoder.encode_single(record.s_seq)? {
-            write_buffer(&mut self.inner, buffer)?;
-            Ok(true)
+        // encode first: a record skipped by the policy must not leave its flag behind
+        let encoded = if self.header.is_paired() {
+            self.encoder
+                .encode_paired(record.s_seq(), record.x_seq().unwrap_or_default())?
+                .map(|(sbuffer, xbuffer)| (sbuffer, Some(xbuffer)))
         } else {
-            Ok(false)
+            self.encoder
+                .encode_single(record.s_seq())?
+                .map(|sbuffer| (sbuffer, None))
+        };
+        let Some((sbuffer, xbuffer)) = encoded else {
+            return Ok(false);
+        };
+        if self.header.flags {
+            self.inner
+                .write_all(&record.flag.unwrap_or(0).to_le_bytes())?;
         }
+        write_buffer(&mut self.inner, sbuffer)?;
+        if let Some(xbuffer) = xbuffer {
+            write_buffer(&mut self.inner, xbuffer)?;
+        }
+        Ok(true)
     }
 
     /// Consumes the writer and returns the underlying writer
@@ -228,8 +224,8 @@ mod testing {
     use std::{fs::File, io::BufWriter};
 
     use super::*;
-    use crate::SequencingRecordBuilder;
     use crate::bq::{FileHeaderBuilder, SIZE_HEADER};
+    use crate::{SequencingRecord, SequencingSegment};
 
     #[test]
     fn test_headless() -> Result<()> {
@@ -289,7 +285,8 @@ mod testing {
         let mut writer = WriterBuilder::default()
             .header(FileHeaderBuilder::new().slen(8).build()?)
             .build(Vec::new())?;
-        let record = SequencingRecordBuilder::default().s_seq(b"ACGT").build()?;
+        let record_segs = [SequencingSegment::new(b"ACGT")];
+        let record = SequencingRecord::new(&record_segs, None);
         assert!(writer.push(record).is_err());
         Ok(())
     }
@@ -299,10 +296,11 @@ mod testing {
         let mut writer = WriterBuilder::default()
             .header(FileHeaderBuilder::new().slen(8).xlen(8).build()?)
             .build(Vec::new())?;
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"ACGTACGT")
-            .x_seq(b"ACGT")
-            .build()?;
+        let record_segs = [
+            SequencingSegment::new(b"ACGTACGT"),
+            SequencingSegment::new(b"ACGT"),
+        ];
+        let record = SequencingRecord::new(&record_segs, None);
         assert!(writer.push(record).is_err());
         Ok(())
     }
@@ -322,9 +320,8 @@ mod testing {
         let mut writer = WriterBuilder::default()
             .header(FileHeaderBuilder::new().slen(8).build()?)
             .build(Vec::new())?;
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"ACGTACGT")
-            .build()?;
+        let record_segs = [SequencingSegment::new(b"ACGTACGT")];
+        let record = SequencingRecord::new(&record_segs, None);
         assert!(writer.push(record)?);
         Ok(())
     }
@@ -334,9 +331,8 @@ mod testing {
         let mut writer = WriterBuilder::default()
             .header(FileHeaderBuilder::new().slen(8).build()?)
             .build(Vec::new())?;
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"NNNNNNNN")
-            .build()?;
+        let record_segs = [SequencingSegment::new(b"NNNNNNNN")];
+        let record = SequencingRecord::new(&record_segs, None);
         assert!(!writer.push(record)?);
         Ok(())
     }
@@ -346,10 +342,11 @@ mod testing {
         let mut writer = WriterBuilder::default()
             .header(FileHeaderBuilder::new().slen(8).xlen(8).build()?)
             .build(Vec::new())?;
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"ACGTACGT")
-            .x_seq(b"TTGGCCAA")
-            .build()?;
+        let record_segs = [
+            SequencingSegment::new(b"ACGTACGT"),
+            SequencingSegment::new(b"TTGGCCAA"),
+        ];
+        let record = SequencingRecord::new(&record_segs, None);
         assert!(writer.push(record)?);
         Ok(())
     }
@@ -359,10 +356,11 @@ mod testing {
         let mut writer = WriterBuilder::default()
             .header(FileHeaderBuilder::new().slen(8).xlen(8).build()?)
             .build(Vec::new())?;
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"NNNNNNNN")
-            .x_seq(b"TTGGCCAA")
-            .build()?;
+        let record_segs = [
+            SequencingSegment::new(b"NNNNNNNN"),
+            SequencingSegment::new(b"TTGGCCAA"),
+        ];
+        let record = SequencingRecord::new(&record_segs, None);
         assert!(!writer.push(record)?);
         Ok(())
     }
@@ -373,9 +371,8 @@ mod testing {
             .header(FileHeaderBuilder::new().slen(8).xlen(8).build()?)
             .build(Vec::new())?;
         // Writer expects paired records but record has no x_seq
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"ACGTACGT")
-            .build()?;
+        let record_segs = [SequencingSegment::new(b"ACGTACGT")];
+        let record = SequencingRecord::new(&record_segs, None);
         let result = writer.push(record);
         assert!(result.is_err());
         Ok(())
@@ -386,10 +383,8 @@ mod testing {
         let mut writer = WriterBuilder::default()
             .header(FileHeaderBuilder::new().slen(8).flags(true).build()?)
             .build(Vec::new())?;
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"ACGTACGT")
-            .flag(99)
-            .build()?;
+        let record_segs = [SequencingSegment::new(b"ACGTACGT")];
+        let record = SequencingRecord::new(&record_segs, Some(99));
         assert!(writer.push(record)?);
         Ok(())
     }
@@ -417,9 +412,8 @@ mod testing {
             .headless(true)
             .build(Vec::new())?;
 
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"ACGTACGT")
-            .build()?;
+        let record_segs = [SequencingSegment::new(b"ACGTACGT")];
+        let record = SequencingRecord::new(&record_segs, None);
         other_writer.push(record)?;
 
         main_writer.ingest(&mut other_writer)?;
@@ -435,6 +429,22 @@ mod testing {
             .policy(Policy::SetToA)
             .build(Vec::new())?;
         assert!(matches!(writer.policy(), Policy::SetToA));
+        Ok(())
+    }
+
+    #[test]
+    fn test_skipped_record_writes_no_flag() -> Result<()> {
+        // the default policy skips sequences with `N`
+        let header = FileHeaderBuilder::new().slen(4).flags(true).build()?;
+        let mut writer = WriterBuilder::default().header(header).build(Vec::new())?;
+        let skipped = [SequencingSegment::new(b"ACGN")];
+        assert!(!writer.push(SequencingRecord::new(&skipped, Some(1)))?);
+        let kept = [SequencingSegment::new(b"ACGT")];
+        assert!(writer.push(SequencingRecord::new(&kept, Some(2)))?);
+        let bytes = writer.into_inner();
+        // header, then one record: flag + one word
+        assert_eq!(bytes.len(), crate::bq::SIZE_HEADER + 16);
+        assert_eq!(&bytes[crate::bq::SIZE_HEADER..][..8], &2u64.to_le_bytes());
         Ok(())
     }
 }

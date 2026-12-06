@@ -87,6 +87,12 @@ impl FileHeader {
     pub fn is_paired(&self) -> bool {
         self.presence_flags & PRESENCE_PAIRED != 0
     }
+    /// Segments per record: 2 if paired, else 1.
+    #[inline]
+    #[must_use]
+    pub fn num_segments(&self) -> usize {
+        1 + usize::from(self.is_paired())
+    }
     #[inline]
     #[must_use]
     pub fn has_qualities(&self) -> bool {

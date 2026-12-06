@@ -1,52 +1,150 @@
 use crate::{BitSize, Result, error::WriteError};
 
-/// A zero-copy (borrowed) record used to write sequences to any BINSEQ format.
+/// One segment of a [`SequencingRecord`]: a sequence with optional quality scores and
+/// header.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SequencingSegment<'a> {
+    pub seq: &'a [u8],
+    pub qual: Option<&'a [u8]>,
+    pub header: Option<&'a [u8]>,
+}
+
+impl<'a> SequencingSegment<'a> {
+    /// A segment with a sequence and no qualities or header.
+    #[inline]
+    #[must_use]
+    pub const fn new(seq: &'a [u8]) -> Self {
+        Self {
+            seq,
+            qual: None,
+            header: None,
+        }
+    }
+
+    /// Sets the quality scores.
+    #[inline]
+    #[must_use]
+    pub const fn qual(mut self, qual: &'a [u8]) -> Self {
+        self.qual = Some(qual);
+        self
+    }
+
+    /// Sets the header.
+    #[inline]
+    #[must_use]
+    pub const fn header(mut self, header: &'a [u8]) -> Self {
+        self.header = Some(header);
+        self
+    }
+}
+
+/// A zero-copy (borrowed) record used to write sequences to any BINSEQ format: a flag and
+/// one or more segments.
+///
+/// The writer checks the record against its configuration when it is pushed: the record
+/// needs at least as many segments as the writer writes (extra ones are ignored), a header
+/// and qualities on each of them if the writer stores those, qualities as long as their
+/// sequence, and a flag if the writer stores flags.
 ///
 /// # Example
 ///
 /// ```
-/// use binseq::SequencingRecordBuilder;
+/// use binseq::{SequencingRecord, SequencingSegment};
 ///
-/// let record = SequencingRecordBuilder::default()
-///     .s_seq(b"ACGTACGT")
-///     .s_qual(b"IIIIFFFF")
-///     .s_header(b"seq_001")
-///     .flag(42)
-///     .build()
-///     .unwrap();
+/// let segments = [
+///     SequencingSegment::new(b"ACGTACGT").qual(b"IIIIFFFF").header(b"seq_001"),
+///     SequencingSegment::new(b"TGCATGCA").qual(b"FFFFHHHH").header(b"seq_001"),
+/// ];
+/// let record = SequencingRecord::new(&segments, Some(42));
+/// assert_eq!(record.num_segments(), 2);
 /// ```
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct SequencingRecord<'a> {
-    pub s_seq: &'a [u8],
-    pub s_qual: Option<&'a [u8]>,
-    pub s_header: Option<&'a [u8]>,
-    pub x_seq: Option<&'a [u8]>,
-    pub x_qual: Option<&'a [u8]>,
-    pub x_header: Option<&'a [u8]>,
+    pub segments: &'a [SequencingSegment<'a>],
     pub flag: Option<u64>,
 }
 
 impl<'a> SequencingRecord<'a> {
     #[inline]
     #[must_use]
-    pub fn new(
-        s_seq: &'a [u8],
-        s_qual: Option<&'a [u8]>,
-        s_header: Option<&'a [u8]>,
-        x_seq: Option<&'a [u8]>,
-        x_qual: Option<&'a [u8]>,
-        x_header: Option<&'a [u8]>,
-        flag: Option<u64>,
-    ) -> Self {
-        Self {
-            s_seq,
-            s_qual,
-            s_header,
-            x_seq,
-            x_qual,
-            x_header,
-            flag,
+    pub const fn new(segments: &'a [SequencingSegment<'a>], flag: Option<u64>) -> Self {
+        Self { segments, flag }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn num_segments(&self) -> usize {
+        self.segments.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn has_flags(&self) -> bool {
+        self.flag.is_some()
+    }
+
+    /// True if any segment has a header.
+    #[inline]
+    #[must_use]
+    pub fn has_headers(&self) -> bool {
+        self.segments.iter().any(|s| s.header.is_some())
+    }
+
+    /// True if any segment has quality scores.
+    #[inline]
+    #[must_use]
+    pub fn has_qualities(&self) -> bool {
+        self.segments.iter().any(|s| s.qual.is_some())
+    }
+
+    /// Checks the record against a writer that writes `num_segments` segments and the given
+    /// optional attributes. Extra segments and attributes are allowed (and ignored).
+    pub(crate) fn validate(
+        &self,
+        num_segments: usize,
+        flags: bool,
+        headers: bool,
+        qualities: bool,
+    ) -> Result<()> {
+        if self.segments.len() < num_segments {
+            return Err(WriteError::SegmentCount {
+                expected: num_segments,
+                found: self.segments.len(),
+            }
+            .into());
         }
+        let mismatch = |attribute| WriteError::ConfigurationMismatch {
+            attribute,
+            expected: true,
+            actual: false,
+        };
+        if flags && self.flag.is_none() {
+            return Err(mismatch("flag").into());
+        }
+        for (i, segment) in self.segments[..num_segments].iter().enumerate() {
+            if headers && segment.header.is_none() {
+                return Err(mismatch("header").into());
+            }
+            if qualities {
+                let Some(qual) = segment.qual else {
+                    return Err(mismatch("qualities").into());
+                };
+                if qual.len() != segment.seq.len() {
+                    return Err(WriteError::QualityLength {
+                        segment: i,
+                        seq: segment.seq.len(),
+                        qual: qual.len(),
+                    }
+                    .into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The first `num_segments` segments (callers validate first).
+    pub(crate) fn written(&self, num_segments: usize) -> &'a [SequencingSegment<'a>] {
+        &self.segments[..num_segments]
     }
 
     /// Returns the encoded size of this record for CBQ, given the writer configuration.
@@ -56,47 +154,24 @@ impl<'a> SequencingRecord<'a> {
     #[must_use]
     pub fn configured_size_cbq(
         &self,
-        is_paired: bool,
+        num_segments: usize,
         has_flags: bool,
         has_headers: bool,
         has_qualities: bool,
     ) -> usize {
-        // CBQ uses 2-bit encoding: 4 nucleotides per byte, 32 per u64 word
+        // CBQ uses 2-bit encoding: 32 nucleotides per u64 word
         const NUCS_PER_WORD: usize = 32;
 
-        let mut size = 0;
-
-        // Sequence size (encoded into u64 words)
-        let s_chunks = self.s_seq.len().div_ceil(NUCS_PER_WORD);
-        size += s_chunks * 8;
-
-        // Extended sequence (only if writer is configured for paired)
-        if is_paired {
-            let x_chunks = self.x_seq.map_or(0, |x| x.len().div_ceil(NUCS_PER_WORD));
-            size += x_chunks * 8;
-        }
-
-        // Flag size (only if writer is configured for flags)
-        if has_flags {
-            size += 8; // u64
-        }
-
-        // Header size (only if writer is configured for headers)
-        if has_headers {
-            size += self.s_header.map_or(0, <[u8]>::len);
-            if is_paired {
-                size += self.x_header.map_or(0, <[u8]>::len);
+        let mut size = if has_flags { 8 } else { 0 };
+        for segment in self.segments.iter().take(num_segments) {
+            size += segment.seq.len().div_ceil(NUCS_PER_WORD) * 8;
+            if has_headers {
+                size += segment.header.map_or(0, <[u8]>::len);
+            }
+            if has_qualities {
+                size += segment.qual.map_or(0, <[u8]>::len);
             }
         }
-
-        // Quality size (only if writer is configured for qualities)
-        if has_qualities {
-            size += self.s_qual.map_or(0, <[u8]>::len);
-            if is_paired {
-                size += self.x_qual.map_or(0, <[u8]>::len);
-            }
-        }
-
         size
     }
 
@@ -115,292 +190,104 @@ impl<'a> SequencingRecord<'a> {
         has_qualities: bool,
         bitsize: BitSize,
     ) -> usize {
-        // Calculate how many nucleotides fit per byte for the given bitsize
-        let nucs_per_byte = if matches!(bitsize, BitSize::Two) {
-            4
+        // VBQ packs sequences into u64 words of 32 (2-bit) or 16 (4-bit) nucleotides
+        let nucs_per_word = if matches!(bitsize, BitSize::Two) {
+            32
         } else {
-            2
+            16
         };
-        // VBQ packs sequences into u64 words
-        let nucs_per_word = nucs_per_byte * 8;
 
-        let mut size = 0;
-
-        // Length prefixes: s_len and x_len (always present)
-        size += 16; // 2 * u64
-
-        // Flag (8 bytes, if has_flags)
-        if has_flags {
-            size += 8;
-        }
-
-        // Primary sequence (encoded into u64 words)
-        let s_chunks = self.s_seq.len().div_ceil(nucs_per_word);
-        size += s_chunks * 8;
-
-        // Extended sequence (only if writer is configured for paired)
-        if is_paired {
-            let x_chunks = self.x_seq.map_or(0, |x| x.len().div_ceil(nucs_per_word));
-            size += x_chunks * 8;
-        }
-
-        // Quality scores (raw bytes, only if writer configured for qualities)
-        if has_qualities {
-            size += self.s_qual.map_or(0, <[u8]>::len);
-            if is_paired {
-                size += self.x_qual.map_or(0, <[u8]>::len);
+        // Length prefixes: s_len and x_len (always present), and the flag
+        let mut size = 16 + if has_flags { 8 } else { 0 };
+        for segment in self.segments.iter().take(1 + usize::from(is_paired)) {
+            size += segment.seq.len().div_ceil(nucs_per_word) * 8;
+            if has_qualities {
+                size += segment.qual.map_or(0, <[u8]>::len);
             }
-        }
-
-        // Headers (length prefix + raw bytes, only if writer configured for headers)
-        if has_headers {
-            if let Some(h) = self.s_header {
-                size += 8 + h.len(); // length prefix + header bytes
-            }
-            if is_paired && let Some(h) = self.x_header {
+            if has_headers && let Some(h) = segment.header {
                 size += 8 + h.len(); // length prefix + header bytes
             }
         }
-
         size
     }
 
-    #[inline]
-    #[must_use]
-    pub fn is_paired(&self) -> bool {
-        self.x_seq.is_some()
+    // Two-segment accessors for the deprecated BQ and VBQ writers.
+    pub(crate) fn s_seq(&self) -> &'a [u8] {
+        self.segments.first().map_or(&[], |s| s.seq)
     }
-
-    #[inline]
-    #[must_use]
-    pub fn has_flags(&self) -> bool {
-        self.flag.is_some()
+    pub(crate) fn x_seq(&self) -> Option<&'a [u8]> {
+        self.segments.get(1).map(|s| s.seq)
     }
-
-    #[inline]
-    #[must_use]
-    pub fn has_headers(&self) -> bool {
-        self.s_header.is_some() || self.x_header.is_some()
+    pub(crate) fn s_qual(&self) -> Option<&'a [u8]> {
+        self.segments.first().and_then(|s| s.qual)
     }
-
-    #[inline]
-    #[must_use]
-    pub fn has_qualities(&self) -> bool {
-        self.s_qual.is_some() || self.x_qual.is_some()
+    pub(crate) fn x_qual(&self) -> Option<&'a [u8]> {
+        self.segments.get(1).and_then(|s| s.qual)
     }
-}
-
-/// Builder for a [`SequencingRecord`]
-///
-/// # Example
-///
-/// ```
-/// use binseq::SequencingRecordBuilder;
-///
-/// // Build a simple unpaired record
-/// let record = SequencingRecordBuilder::default()
-///     .s_seq(b"ACGTACGT")
-///     .build()
-///     .unwrap();
-///
-/// // Build a paired record with quality scores
-/// let paired = SequencingRecordBuilder::default()
-///     .s_seq(b"ACGTACGT")
-///     .s_qual(b"IIIIFFFF")
-///     .x_seq(b"TGCATGCA")
-///     .x_qual(b"FFFFHHHH")
-///     .flag(1)
-///     .build()
-///     .unwrap();
-/// ```
-#[derive(Default)]
-pub struct SequencingRecordBuilder<'a> {
-    s_seq: Option<&'a [u8]>,
-    s_qual: Option<&'a [u8]>,
-    s_header: Option<&'a [u8]>,
-    x_seq: Option<&'a [u8]>,
-    x_qual: Option<&'a [u8]>,
-    x_header: Option<&'a [u8]>,
-    flag: Option<u64>,
-}
-
-impl<'a> SequencingRecordBuilder<'a> {
-    /// Sets the primary sequence (required)
-    #[must_use]
-    pub fn s_seq(mut self, s_seq: &'a [u8]) -> Self {
-        self.s_seq = Some(s_seq);
-        self
+    pub(crate) fn s_header(&self) -> Option<&'a [u8]> {
+        self.segments.first().and_then(|s| s.header)
     }
-
-    /// Sets the primary quality scores
-    #[must_use]
-    pub fn s_qual(mut self, s_qual: &'a [u8]) -> Self {
-        self.s_qual = Some(s_qual);
-        self
-    }
-
-    /// Sets the primary quality scores from an Option
-    #[must_use]
-    pub fn opt_s_qual(mut self, s_qual: Option<&'a [u8]>) -> Self {
-        self.s_qual = s_qual;
-        self
-    }
-
-    /// Sets the primary header
-    #[must_use]
-    pub fn s_header(mut self, s_header: &'a [u8]) -> Self {
-        self.s_header = Some(s_header);
-        self
-    }
-
-    /// Sets the primary header from an Option
-    #[must_use]
-    pub fn opt_s_header(mut self, s_header: Option<&'a [u8]>) -> Self {
-        self.s_header = s_header;
-        self
-    }
-
-    /// Sets the extended/paired sequence
-    #[must_use]
-    pub fn x_seq(mut self, x_seq: &'a [u8]) -> Self {
-        self.x_seq = Some(x_seq);
-        self
-    }
-
-    /// Sets the extended/paired sequence from an Option
-    #[must_use]
-    pub fn opt_x_seq(mut self, x_seq: Option<&'a [u8]>) -> Self {
-        self.x_seq = x_seq;
-        self
-    }
-
-    /// Sets the extended quality scores
-    #[must_use]
-    pub fn x_qual(mut self, x_qual: &'a [u8]) -> Self {
-        self.x_qual = Some(x_qual);
-        self
-    }
-
-    /// Sets the extended quality scores from an Option
-    #[must_use]
-    pub fn opt_x_qual(mut self, x_qual: Option<&'a [u8]>) -> Self {
-        self.x_qual = x_qual;
-        self
-    }
-
-    /// Sets the extended header
-    #[must_use]
-    pub fn x_header(mut self, x_header: &'a [u8]) -> Self {
-        self.x_header = Some(x_header);
-        self
-    }
-
-    /// Sets the extended header from an Option
-    #[must_use]
-    pub fn opt_x_header(mut self, x_header: Option<&'a [u8]>) -> Self {
-        self.x_header = x_header;
-        self
-    }
-
-    /// Sets the flag value
-    #[must_use]
-    pub fn flag(mut self, flag: u64) -> Self {
-        self.flag = Some(flag);
-        self
-    }
-
-    /// Sets the flag value from an Option
-    #[must_use]
-    pub fn opt_flag(mut self, flag: Option<u64>) -> Self {
-        self.flag = flag;
-        self
-    }
-
-    /// Builds the `SequencingRecord`; errors if `s_seq` is not set
-    pub fn build(self) -> Result<SequencingRecord<'a>> {
-        let Some(s_seq) = self.s_seq else {
-            return Err(WriteError::MissingSequence.into());
-        };
-        Ok(SequencingRecord {
-            s_seq,
-            s_qual: self.s_qual,
-            s_header: self.s_header,
-            x_seq: self.x_seq,
-            x_qual: self.x_qual,
-            x_header: self.x_header,
-            flag: self.flag,
-        })
+    pub(crate) fn x_header(&self) -> Option<&'a [u8]> {
+        self.segments.get(1).and_then(|s| s.header)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Error;
 
-    // ==================== SequencingRecord::new() and accessors ====================
+    fn seg<'a>(seq: &'a [u8], qual: Option<&'a [u8]>) -> SequencingSegment<'a> {
+        SequencingSegment {
+            seq,
+            qual,
+            header: Some(b"h"),
+        }
+    }
 
     #[test]
-    fn test_new_constructor() {
-        let record = SequencingRecord::new(
-            b"ACGT",
-            Some(b"IIII"),
-            Some(b"s_hdr"),
-            Some(b"TGCA"),
-            Some(b"FFFF"),
-            Some(b"x_hdr"),
-            Some(7),
+    fn test_validate() {
+        let segs = [seg(b"ACGT", Some(b"IIII")), seg(b"TT", Some(b"FF"))];
+        let record = SequencingRecord::new(&segs, None);
+        assert!(record.validate(2, false, true, true).is_ok());
+        // extra segments are ignored
+        assert!(record.validate(1, false, true, true).is_ok());
+        assert!(matches!(
+            record.validate(3, false, false, false),
+            Err(Error::WriteError(WriteError::SegmentCount {
+                expected: 3,
+                found: 2
+            }))
+        ));
+        assert!(record.validate(1, true, false, false).is_err());
+
+        let segs = [seg(b"ACGT", Some(b"III"))];
+        let record = SequencingRecord::new(&segs, None);
+        assert!(matches!(
+            record.validate(1, false, false, true),
+            Err(Error::WriteError(WriteError::QualityLength {
+                segment: 0,
+                seq: 4,
+                qual: 3
+            }))
+        ));
+        // qualities the writer does not store are not checked
+        assert!(record.validate(1, false, false, false).is_ok());
+
+        let segs = [seg(b"ACGT", None)];
+        let record = SequencingRecord::new(&segs, None);
+        assert!(record.validate(1, false, false, true).is_err());
+        assert!(!record.has_qualities() && record.has_headers());
+    }
+
+    #[test]
+    fn test_configured_size_cbq() {
+        let segs = [seg(b"ACGT", Some(b"IIII")), seg(&[b'A'; 33], None)];
+        let record = SequencingRecord::new(&segs, Some(1));
+        assert_eq!(record.configured_size_cbq(1, false, false, false), 8);
+        assert_eq!(
+            record.configured_size_cbq(2, true, true, true),
+            8 + 8 + 16 + 2 + 4
         );
-        assert_eq!(record.s_seq, b"ACGT");
-        assert_eq!(record.s_qual, Some(b"IIII".as_slice()));
-        assert_eq!(record.s_header, Some(b"s_hdr".as_slice()));
-        assert_eq!(record.x_seq, Some(b"TGCA".as_slice()));
-        assert_eq!(record.x_qual, Some(b"FFFF".as_slice()));
-        assert_eq!(record.x_header, Some(b"x_hdr".as_slice()));
-        assert_eq!(record.flag, Some(7));
-    }
-
-    #[test]
-    fn test_new_constructor_minimal() {
-        let record = SequencingRecord::new(b"ACGT", None, None, None, None, None, None);
-        assert_eq!(record.s_seq, b"ACGT");
-        assert_eq!(record.s_qual, None);
-        assert_eq!(record.s_header, None);
-        assert_eq!(record.x_seq, None);
-        assert_eq!(record.x_qual, None);
-        assert_eq!(record.x_header, None);
-        assert_eq!(record.flag, None);
-        assert!(!record.is_paired());
-        assert!(!record.has_flags());
-        assert!(!record.has_headers());
-        assert!(!record.has_qualities());
-    }
-
-    // ==================== SequencingRecordBuilder opt_* setters ====================
-
-    #[test]
-    fn test_builder_opt_setters() {
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"ACGT")
-            .opt_s_qual(Some(b"FFFF"))
-            .opt_s_header(Some(b"s_hdr"))
-            .opt_x_seq(Some(b"TGCA"))
-            .opt_x_qual(None)
-            .opt_x_header(None)
-            .opt_flag(Some(42))
-            .build()
-            .unwrap();
-        // field access and getters are equivalent
-        assert_eq!(record.s_qual, Some(b"FFFF".as_slice()));
-        assert_eq!(record.s_header, Some(b"s_hdr".as_slice()));
-        assert_eq!(record.x_seq, Some(b"TGCA".as_slice()));
-        assert_eq!(record.x_qual, None);
-        assert_eq!(record.x_header, None);
-        assert_eq!(record.flag, Some(42));
-    }
-
-    #[test]
-    fn test_builder_missing_sequence() {
-        let result = SequencingRecordBuilder::default().build();
-        assert!(result.is_err());
     }
 }

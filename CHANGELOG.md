@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Records are made of segments** (a read, its mate, an index read) instead of a fixed primary/extended pair. File formats are unchanged: files written before and after are byte-identical.
+  - `BinseqRecord` now requires `num_segments`, `seg_seq(i)`, `seg_qual(i)` and `seg_header(i)` (plus `index` and `flag`); `seg_len(i)`, `segment(i)`, `segments()` and `has_quality` are provided. Sequences are always ASCII. `bitsize`, `sbuf` and `xbuf` leave the trait (CBQ could not implement them): packed access remains as methods on `bq::RefRecord` and `vbq::RefRecord`. `bq::RefRecord` (from `bq::MmapReader::get` and `bq::StreamReader`) no longer implements `BinseqRecord`.
+  - `SequencingRecord` is now `{ segments: &[SequencingSegment], flag }`, built with `SequencingRecord::new(&segments, flag)` and `SequencingSegment::new(seq).qual(q).header(h)`. `SequencingRecordBuilder` is removed.
+  - Writers check a record completely before writing any of it. A record needs at least as many segments as the writer writes (extra segments are ignored, as before) and each needs a header and qualities if the writer stores them. Errors: the new `WriteError::SegmentCount` replaces `ConfigurationMismatch { attribute: "paired" }`, the `ConfigurationMismatch` attributes are now `"flag"`, `"header"` and `"qualities"`, and `WriteError::MissingSequence` is removed.
+  - VBQ blocks are always decoded when read (`vbq::MmapReader::set_decode_block` and `BinseqReader::set_decode_block` are removed), so every VBQ record has its sequence.
 - **CBQ format version 2** (`cbq::FILE_VERSION` and `cbq::BLOCK_VERSION` are now 2); version 1 files remain readable, new files are always version 2
   - the fixed seven-column block header is replaced by a column directory: each column records its `cbq::Attribute`, its `cbq::Codec`, stored and decoded sizes, and an xxh3-64 checksum of its stored bytes;
   - the codec is chosen per column per block, so new codecs can be added without another format change;
@@ -34,6 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Segment`, a view of one segment of a record (`seq`, `qual`, `header`, `len`, `index`), from `BinseqRecord::segment(i)` and `segments()`.
+- `WriteError::QualityLength`: a segment's qualities must be as long as its sequence. Writers used not to check this.
+- `cbq::FileHeader::num_segments()`.
 - **Phrase codec for CBQ quality scores** (`cbq::Codec::Phrase`, via the [`phrase-codec`](https://crates.io/crates/phrase-codec) crate, always compiled in). Valid for `Attribute::Quality` only (`Codec::is_valid_for`).
 - **`cbq::CodecPolicy { Fixed(Codec), Phrase(PhraseMethod), Auto }`**: per-attribute writer setting via `ColumnarBlockWriter::set_codec_policy` or `BinseqWriterBuilder::codec_policy`; never stored on disk; `Phrase(PhraseMethod::Trie)` / `Phrase(PhraseMethod::Phrase)` force a phrase-codec method. The default is `Auto`: for qualities each writer trials zstd and phrase (phrase and trie methods) on its first block and keeps the smallest; other attributes use zstd. Files with binned qualities are smaller and encode and decode faster by default; files written by 0.12 need a 0.12 reader.
 - **Name tokenizer for CBQ headers** (`cbq::Codec::NameTok`). Valid for `Attribute::Headers` only. Names are split into typed columns (constant, numeric, string, bit-packed `ACGT`/hex) coded separately; mates of a pair share one set of columns. Header lengths are implied by the tokens. Opt-in with `CodecPolicy::Fixed(Codec::NameTok)` (falls back to zstd in blocks whose names do not tokenize); the default stays zstd because header decode is 1.3-1.6x slower than zstd. Illumina-style headers shrink about 4x (whole files 3-30% smaller).
@@ -52,11 +60,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Deprecated
 
+- The primary/extended record methods `sseq`, `xseq`, `squal`, `xqual`, `sheader`, `xheader`, `slen`, `xlen`, `decode_s`, `decode_x`, `decode_s_alloc`, `decode_x_alloc` and `is_paired` on `BinseqRecord`: use the `seg_*` methods or `segment(i)`. The `x*` methods return empty values for single-segment records, as before.
 - **Writing BQ**: `bq::Writer`, `bq::WriterBuilder` and `BinseqWriterBuilder::from_bq_header` are deprecated (as is `BinseqWriterBuilder::new(Format::Bq)` in the docs) and will be removed in a future release. BQ cannot store qualities, headers or `N` bases, so it is not lossless; write CBQ instead. Reading BQ files (`bq::MmapReader`, `bq::StreamReader`, `BinseqReader`) stays supported.
 - **Writing VBQ**: `vbq::Writer`, `vbq::WriterBuilder` and `BinseqWriterBuilder::from_vbq_header` are deprecated (as is `BinseqWriterBuilder::new(Format::Vbq)` in the docs) and will be removed in a future release. Write CBQ instead; it supersedes VBQ in both size and speed. Reading VBQ files (`vbq::MmapReader`, `BinseqReader`) stays supported.
 
 ### Fixed
 
+- A BQ writer with flags wrote the flag of a record its policy then skipped (by default, any record with an `N`), shifting every later record in the file.
+- A single-end VBQ writer given a paired record wrote the mate's length, qualities and header (but not its sequence), so the file could not be read back.
 - Ordered parallel ingest (CBQ and VBQ) wrote a thread's completed blocks ahead of the global writer's pending partial block, reordering records whenever a batch spanned blocks.
 - Crafted or corrupt CBQ files could panic or allocate without bound: NPos positions are now parsed and validated by binseq instead of `sucds` deserialization (same on-disk layout), and loading the index of a truncated file returns an error instead of underflowing.
 - A CBQ file with headers enabled in which every header in a block was empty could not be read back (panic).

@@ -6,7 +6,7 @@
 //! # Example
 //!
 //! ```rust
-//! use binseq::{write::{BinseqWriter, BinseqWriterBuilder, Format}, SequencingRecordBuilder};
+//! use binseq::{write::{BinseqWriter, BinseqWriterBuilder, Format}, SequencingRecord, SequencingSegment};
 //! use std::io::Cursor;
 //!
 //! // Create a CBQ writer with quality scores and headers
@@ -18,14 +18,8 @@
 //!     .unwrap();
 //!
 //! // Write a record
-//! let record = SequencingRecordBuilder::default()
-//!     .s_seq(b"ACGTACGT")
-//!     .s_qual(b"IIIIIIII")
-//!     .s_header(b"seq1")
-//!     .build()
-//!     .unwrap();
-//!
-//! writer.push(record).unwrap();
+//! let segments = [SequencingSegment::new(b"ACGTACGT").qual(b"IIIIIIII").header(b"seq1")];
+//! writer.push(SequencingRecord::new(&segments, None)).unwrap();
 //! writer.finish().unwrap();
 //! ```
 //!
@@ -35,7 +29,7 @@
 //! and `ingest()` to merge them into a global writer:
 //!
 //! ```rust,no_run
-//! use binseq::{write::{BinseqWriter, BinseqWriterBuilder, Format}, SequencingRecordBuilder};
+//! use binseq::{write::{BinseqWriter, BinseqWriterBuilder, Format}, SequencingRecord, SequencingSegment};
 //! use std::fs::File;
 //!
 //! // Global writer (writes header)
@@ -48,11 +42,8 @@
 //! let mut local = global.new_headless_buffer().unwrap();
 //!
 //! // Write to local buffer
-//! let record = SequencingRecordBuilder::default()
-//!     .s_seq(b"ACGTACGT")
-//!     .build()
-//!     .unwrap();
-//! local.push(record).unwrap();
+//! let segments = [SequencingSegment::new(b"ACGTACGT")];
+//! local.push(SequencingRecord::new(&segments, None)).unwrap();
 //!
 //! // Merge into global writer
 //! global.ingest(&mut local).unwrap();
@@ -636,7 +627,7 @@ impl<W: Write> BinseqWriter<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SequencingRecordBuilder;
+    use crate::{SequencingRecord, SequencingSegment};
     use std::io::Cursor;
 
     #[test]
@@ -759,9 +750,8 @@ mod tests {
             .headers(false)
             .build(Cursor::new(Vec::new()))?;
 
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"ACGTACGTACGT")
-            .build()?;
+        let record_segs = [SequencingSegment::new(b"ACGTACGTACGT")];
+        let record = SequencingRecord::new(&record_segs, None);
 
         let written = writer.push(record)?;
         assert!(written);
@@ -778,9 +768,8 @@ mod tests {
             .headers(false)
             .build(Cursor::new(Vec::new()))?;
 
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"ACGTACGTACGT")
-            .build()?;
+        let record_segs = [SequencingSegment::new(b"ACGTACGTACGT")];
+        let record = SequencingRecord::new(&record_segs, None);
 
         let written = writer.push(record)?;
         assert!(written);
@@ -796,9 +785,8 @@ mod tests {
             .paired(false)
             .build(Cursor::new(Vec::new()))?;
 
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"ACGTACGTACGT")
-            .build()?;
+        let record_segs = [SequencingSegment::new(b"ACGTACGTACGT")];
+        let record = SequencingRecord::new(&record_segs, None);
 
         let written = writer.push(record)?;
         assert!(written);
@@ -874,9 +862,8 @@ mod tests {
         let mut local = global.new_headless_buffer()?;
 
         // Write to local
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"ACGTACGTACGT")
-            .build()?;
+        let record_segs = [SequencingSegment::new(b"ACGTACGTACGT")];
+        let record = SequencingRecord::new(&record_segs, None);
         local.push(record)?;
 
         // Ingest into global
@@ -897,9 +884,8 @@ mod tests {
         let mut local = global.new_headless_buffer()?;
 
         // Write to local
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"ACGTACGTACGT")
-            .build()?;
+        let record_segs = [SequencingSegment::new(b"ACGTACGTACGT")];
+        let record = SequencingRecord::new(&record_segs, None);
         local.push(record)?;
 
         // Ingest into global
@@ -919,9 +905,8 @@ mod tests {
         let mut local = global.new_headless_buffer()?;
 
         // Write to local
-        let record = SequencingRecordBuilder::default()
-            .s_seq(b"ACGTACGTACGT")
-            .build()?;
+        let record_segs = [SequencingSegment::new(b"ACGTACGTACGT")];
+        let record = SequencingRecord::new(&record_segs, None);
         local.push(record)?;
 
         // Ingest into global
@@ -958,44 +943,40 @@ mod tests {
 
     /// Helper to create a minimal single-end record (sequence only)
     fn minimal_single_record() -> SequencingRecord<'static> {
-        SequencingRecordBuilder::default()
-            .s_seq(b"ACGTACGTACGTACGTACGTACGTACGTACGT")
-            .build()
-            .unwrap()
+        const SEGMENTS: &[SequencingSegment<'static>] =
+            &[SequencingSegment::new(b"ACGTACGTACGTACGTACGTACGTACGTACGT")];
+        SequencingRecord::new(SEGMENTS, None)
     }
 
     /// Helper to create a minimal paired record (sequences only)
     fn minimal_paired_record() -> SequencingRecord<'static> {
-        SequencingRecordBuilder::default()
-            .s_seq(b"ACGTACGTACGTACGTACGTACGTACGTACGT")
-            .x_seq(b"TGCATGCATGCATGCATGCATGCATGCATGCA")
-            .build()
-            .unwrap()
+        const SEGMENTS: &[SequencingSegment<'static>] = &[
+            SequencingSegment::new(b"ACGTACGTACGTACGTACGTACGTACGTACGT"),
+            SequencingSegment::new(b"TGCATGCATGCATGCATGCATGCATGCATGCA"),
+        ];
+        SequencingRecord::new(SEGMENTS, None)
     }
 
     /// Helper to create a fully-specified single-end record
     fn full_single_record() -> SequencingRecord<'static> {
-        SequencingRecordBuilder::default()
-            .s_seq(b"ACGTACGTACGTACGTACGTACGTACGTACGT")
-            .s_qual(b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII")
-            .s_header(b"read1")
-            .flag(42u64)
-            .build()
-            .unwrap()
+        const SEGMENTS: &[SequencingSegment<'static>] =
+            &[SequencingSegment::new(b"ACGTACGTACGTACGTACGTACGTACGTACGT")
+                .qual(b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII")
+                .header(b"read1")];
+        SequencingRecord::new(SEGMENTS, Some(42u64))
     }
 
     /// Helper to create a fully-specified paired record
     fn full_paired_record() -> SequencingRecord<'static> {
-        SequencingRecordBuilder::default()
-            .s_seq(b"ACGTACGTACGTACGTACGTACGTACGTACGT")
-            .s_qual(b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII")
-            .s_header(b"read1")
-            .x_seq(b"TGCATGCATGCATGCATGCATGCATGCATGCA")
-            .x_qual(b"JJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ")
-            .x_header(b"read2")
-            .flag(42u64)
-            .build()
-            .unwrap()
+        const SEGMENTS: &[SequencingSegment<'static>] = &[
+            SequencingSegment::new(b"ACGTACGTACGTACGTACGTACGTACGTACGT")
+                .qual(b"IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII")
+                .header(b"read1"),
+            SequencingSegment::new(b"TGCATGCATGCATGCATGCATGCATGCATGCA")
+                .qual(b"JJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ")
+                .header(b"read2"),
+        ];
+        SequencingRecord::new(SEGMENTS, Some(42u64))
     }
 
     // ==================== Writer x Record Specification Matrix ====================
@@ -1084,7 +1065,7 @@ mod tests {
     fn test_configured_size_cbq_single_minimal() {
         let record = minimal_single_record();
         // 32 nucleotides = 1 u64 word = 8 bytes
-        let size = record.configured_size_cbq(false, false, false, false);
+        let size = record.configured_size_cbq(1, false, false, false);
         assert_eq!(size, 8);
     }
 
@@ -1092,7 +1073,7 @@ mod tests {
     fn test_configured_size_cbq_single_with_flags() {
         let record = full_single_record();
         // 32 nucleotides = 8 bytes + 8 bytes flag
-        let size = record.configured_size_cbq(false, true, false, false);
+        let size = record.configured_size_cbq(1, true, false, false);
         assert_eq!(size, 16);
     }
 
@@ -1103,7 +1084,7 @@ mod tests {
         // + 8 bytes flag
         // + 5 bytes header ("read1")
         // + 32 bytes quality
-        let size = record.configured_size_cbq(false, true, true, true);
+        let size = record.configured_size_cbq(1, true, true, true);
         assert_eq!(size, 8 + 8 + 5 + 32);
     }
 
@@ -1112,7 +1093,7 @@ mod tests {
         let record = full_paired_record();
         // s_seq: 32 nucleotides = 8 bytes
         // x_seq: 32 nucleotides = 8 bytes
-        let size = record.configured_size_cbq(true, false, false, false);
+        let size = record.configured_size_cbq(2, false, false, false);
         assert_eq!(size, 16);
     }
 
@@ -1126,7 +1107,7 @@ mod tests {
         // x_header: 5 bytes ("read2")
         // s_qual: 32 bytes
         // x_qual: 32 bytes
-        let size = record.configured_size_cbq(true, true, true, true);
+        let size = record.configured_size_cbq(2, true, true, true);
         assert_eq!(size, 8 + 8 + 8 + 5 + 5 + 32 + 32);
     }
 
@@ -1135,7 +1116,7 @@ mod tests {
         // A paired record being written to a single-end writer
         // should only count R1 data
         let record = full_paired_record();
-        let size = record.configured_size_cbq(false, true, true, true);
+        let size = record.configured_size_cbq(1, true, true, true);
         // Only s_seq (8) + flag (8) + s_header (5) + s_qual (32)
         assert_eq!(size, 8 + 8 + 5 + 32);
     }

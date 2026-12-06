@@ -46,18 +46,18 @@ impl ParallelProcessor for Decoder {
         // write primary fastq to local buffer
         write_fastq_parts(
             &mut self.local_writer,
-            record.sheader(),
-            record.sseq(),
-            record.squal(),
+            record.seg_header(0),
+            record.seg_seq(0),
+            record.seg_qual(0),
         )?;
 
         // write extended fastq to local buffer
-        if record.is_paired() {
+        if record.num_segments() > 1 {
             write_fastq_parts(
                 &mut self.local_writer,
-                record.xheader(),
-                record.xseq(),
-                record.xqual(),
+                record.seg_header(1),
+                record.seg_seq(1),
+                record.seg_qual(1),
             )?;
         }
 

@@ -44,7 +44,7 @@ impl ParallelProcessor for RangeProcessor {
                 self.range_start,
                 self.range_end,
                 record.index(),
-                record.sseq().len(),
+                record.seg_seq(0).len(),
             );
         }
 

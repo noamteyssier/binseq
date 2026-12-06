@@ -209,9 +209,17 @@ pub enum WriteError {
     #[error("Incompatible headers found in vbq::Writer::ingest. Found ({1:?}) Expected ({0:?})")]
     IncompatibleHeaders(crate::vbq::FileHeader, crate::vbq::FileHeader),
 
-    /// A `SequencingRecord` was built without a primary sequence
-    #[error("SequencingRecordBuilder requires a primary sequence (s_seq)")]
-    MissingSequence,
+    /// A record has fewer segments than the writer writes
+    #[error("Record has {found} segments, but the writer writes {expected}")]
+    SegmentCount { expected: usize, found: usize },
+
+    /// A segment's quality scores are not as long as its sequence
+    #[error("Segment {segment} has {qual} quality scores for {seq} bases")]
+    QualityLength {
+        segment: usize,
+        seq: usize,
+        qual: usize,
+    },
 
     /// FASTX encoding was attempted on an empty input file
     #[cfg(feature = "paraseq")]
