@@ -991,7 +991,6 @@ impl ColumnarBlock {
             is_paired: self.header.is_paired(),
             has_headers: self.header.has_headers(),
             headers_decoded: self.decode.contains(Attribute::Headers),
-            header_buffer: itoa::Buffer::new(),
         }
     }
 }
@@ -1018,9 +1017,6 @@ pub struct RefRecordIter<'a> {
 
     /// Preallocated buffer for quality scores
     qbuf: &'a [u8],
-
-    /// Preallocated itoa buffer for converting global record index to string
-    header_buffer: itoa::Buffer,
 }
 impl<'a> Iterator for RefRecordIter<'a> {
     type Item = RefRecord<'a>;
@@ -1064,7 +1060,12 @@ impl<'a> Iterator for RefRecordIter<'a> {
             let global_index =
                 self.range.cumulative_records as usize - self.block.num_records + self.index;
 
-            let rr_index = RefRecordIndex::new(global_index, &mut self.header_buffer);
+            // the index stands in for missing headers only, so skip formatting it otherwise
+            let rr_index = if self.has_headers {
+                RefRecordIndex::default()
+            } else {
+                RefRecordIndex::new(global_index)
+            };
 
             let record = RefRecord {
                 block: self.block,
@@ -1085,15 +1086,16 @@ impl<'a> Iterator for RefRecordIter<'a> {
 }
 
 /// A convenience struct for creating global indices as `&[u8]` buffers
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct RefRecordIndex {
     index_buf: [u8; 20],
     index_len: usize,
 }
 impl RefRecordIndex {
-    fn new(index: usize, itoa_buf: &mut itoa::Buffer) -> Self {
+    fn new(index: usize) -> Self {
         let mut index_buf = [0u8; 20];
-        let header_str = itoa_buf.format(index);
+        let mut num_buf = core::fmt::NumBuffer::new();
+        let header_str = index.format_into(&mut num_buf);
         let index_len = header_str.len();
         index_buf[..index_len].copy_from_slice(header_str.as_bytes());
         Self {

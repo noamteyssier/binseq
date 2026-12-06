@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `from_bytes` accepts a slice that may extend past the header;
   - columns are inspected with `get(Attribute)` / `columns()` (new `cbq::Column`).
 - `ColumnarBlock::decompress_columns` and `ColumnarBlock::decompress_from_bytes` share one decoder; `read_from` now only reads the block's bytes.
+- **MSRV is now Rust 1.98** (for `core::fmt::NumBuffer`). The `itoa` dependency is removed: record indices are formatted with `u64::format_into`/`usize::format_into`.
+- CBQ records in files that store headers no longer format their record index on every record (it only stands in for missing headers): decode about 3% faster single-threaded.
 - `cbq::MmapReader` parallel processing hands blocks out to threads one at a time instead of as fixed contiguous ranges, so slower threads (e.g. SMT siblings) no longer finish last (decode 4-8% faster at 4-16 threads).
 
 ### Added

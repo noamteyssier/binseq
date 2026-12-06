@@ -388,7 +388,6 @@ impl RecordBlock {
 pub struct RecordBlockIter<'a> {
     block: &'a RecordBlock,
     pos: usize,
-    header_buffer: itoa::Buffer,
     qbuf: &'a [u8],
 }
 impl<'a> RecordBlockIter<'a> {
@@ -397,7 +396,6 @@ impl<'a> RecordBlockIter<'a> {
         Self {
             block,
             pos: 0,
-            header_buffer: itoa::Buffer::new(),
             qbuf: &block.qbuf,
         }
     }
@@ -417,7 +415,8 @@ impl<'a> Iterator for RecordBlockIter<'a> {
         let mut header_buf = [0; 20];
         let mut header_len = 0;
         if meta.s_header_span.len == 0 && meta.x_header_span.len == 0 {
-            let header_str = self.header_buffer.format(index);
+            let mut num_buf = core::fmt::NumBuffer::new();
+            let header_str = index.format_into(&mut num_buf);
             header_len = header_str.len();
             header_buf[..header_len].copy_from_slice(header_str.as_bytes());
         }
