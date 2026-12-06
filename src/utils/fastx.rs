@@ -8,7 +8,10 @@ use std::{
 
 use paraseq::{
     ReaderBuilder, Record, fastx,
-    prelude::{IntoParaseqError, PairedParallelProcessor, ParallelProcessor, ParallelReader},
+    prelude::{
+        IntoParaseqError, MultiParallelProcessor, PairedParallelProcessor, ParallelProcessor,
+        ParallelReader,
+    },
 };
 use parking_lot::Mutex;
 
@@ -27,8 +30,8 @@ enum FastxInput {
     Stdin,
     /// Read from a single file
     Single(PathBuf),
-    /// Read from paired files (R1, R2)
-    Paired(PathBuf, PathBuf),
+    /// Read one file per segment (R1, R2, ...)
+    Multi(Vec<PathBuf>),
 }
 
 /// Builder for encoding FASTX files to BINSEQ format
@@ -90,15 +93,28 @@ impl<'a> FastxEncoderBuilder<'a> {
         self
     }
 
-    /// Read from paired FASTX files (R1, R2); sets the writer to paired mode
+    /// Read from paired FASTX files (R1, R2); sets the writer to two segments
     #[must_use]
-    pub fn input_paired<P: AsRef<Path>>(mut self, r1: P, r2: P) -> Self {
-        self.input = Some(FastxInput::Paired(
-            r1.as_ref().to_path_buf(),
-            r2.as_ref().to_path_buf(),
-        ));
-        // Automatically set paired mode
-        self.builder = self.builder.paired(true);
+    pub fn input_paired<P: AsRef<Path>>(self, r1: P, r2: P) -> Self {
+        self.inputs([r1, r2])
+    }
+
+    /// Read one FASTX file per segment, in segment order (for example R1, R2 and an
+    /// index read); sets the writer's segment count to the number of files. Files are
+    /// read in lockstep, so they must hold the same number of records.
+    ///
+    /// For one interleaved file, use [`input`](Self::input) with
+    /// [`BinseqWriterBuilder::segments`] instead.
+    #[must_use]
+    pub fn inputs<P: AsRef<Path>>(mut self, paths: impl IntoIterator<Item = P>) -> Self {
+        let paths: Vec<_> = paths
+            .into_iter()
+            .map(|p| p.as_ref().to_path_buf())
+            .collect();
+        self.builder = self
+            .builder
+            .segments(u8::try_from(paths.len()).unwrap_or(u8::MAX));
+        self.input = Some(FastxInput::Multi(paths));
         self
     }
 
@@ -127,76 +143,68 @@ impl<'a> FastxEncoderBuilder<'a> {
     pub fn run(mut self) -> Result<()> {
         let build =
             |builder: ReaderBuilder| builder.build().map_err(IntoBinseqError::into_binseq_error);
-        let (mut r1, mut r2) = match self.input {
-            Some(FastxInput::Single(path)) => (build(ReaderBuilder::path(path))?, None),
-            Some(FastxInput::Stdin) => (build(ReaderBuilder::stdin())?, None),
-            Some(FastxInput::Paired(path1, path2)) => (
-                build(ReaderBuilder::path(path1))?,
-                Some(build(ReaderBuilder::path(path2))?),
-            ),
-            None => return Err(WriteError::MissingInput.into()),
+        let mut readers = match self.input {
+            Some(FastxInput::Single(path)) => vec![build(ReaderBuilder::path(path))?],
+            Some(FastxInput::Stdin) => vec![build(ReaderBuilder::stdin())?],
+            Some(FastxInput::Multi(paths)) if !paths.is_empty() => paths
+                .into_iter()
+                .map(|path| build(ReaderBuilder::path(path)))
+                .collect::<Result<_>>()?,
+            _ => return Err(WriteError::MissingInput.into()),
         };
+        // a single input with more than one segment configured is interleaved
+        let n = usize::from(self.builder.segments);
+        let interleaved = readers.len() == 1 && n > 1;
+        if interleaved && n > 2 {
+            // paraseq splits interleaved batches into whole records
+            let batch = paraseq::DEFAULT_MAX_RECORDS / n * n;
+            readers[0]
+                .set_batch_size(batch)
+                .map_err(IntoBinseqError::into_binseq_error)?;
+        }
 
         // Read ahead the first batch of records, for lengths and codec decisions.
-        let mut s1 = peek(&mut r1)?;
-        let mut s2 = r2.as_mut().map(peek).transpose()?;
-        let (slen, xlen) = match &s2 {
-            Some(s2) => (seq_len(&s1, 0)?, seq_len(s2, 0)?),
-            // Only probe for an extended length when the writer is configured
-            // as paired (i.e. the single input is interleaved); otherwise a
-            // second read's length would mark fixed-length formats as paired.
-            None if self.builder.paired => (seq_len(&s1, 0)?, seq_len(&s1, 1)?),
-            None => (seq_len(&s1, 0)?, 0),
+        let mut sets: Vec<_> = readers.iter_mut().map(peek).collect::<Result<_>>()?;
+        let slen = seq_len(&sets[0], 0)?;
+        let xlen = match n {
+            1 => 0,
+            _ if interleaved => seq_len(&sets[0], 1)?,
+            _ => seq_len(&sets[1], 0)?,
         };
         self.builder = self.builder.slen(slen as u32).xlen(xlen as u32);
 
         let mut writer = self.builder.build(self.output)?;
-        let paired = writer.is_paired();
         if let BinseqWriter::Cbq(w) = &mut writer {
-            let mut it1 = s1.iter();
-            let mut it2 = s2.as_ref().map(|s2| s2.iter());
-            while let Some(rec1) = it1.next() {
-                let rec1 = rec1.map_err(IntoBinseqError::into_binseq_error)?;
-                let rec2 = match &mut it2 {
-                    Some(it2) => it2.next(),
-                    None if paired => it1.next(),
-                    None => None,
+            let mut iters: Vec<_> = sets.iter().map(fastx::RecordSet::iter).collect();
+            'sample: loop {
+                let mut records = Vec::with_capacity(n);
+                for i in 0..n {
+                    match iters[if interleaved { 0 } else { i }].next() {
+                        Some(rec) => records.push(rec.map_err(IntoBinseqError::into_binseq_error)?),
+                        None => break 'sample,
+                    }
                 }
-                .transpose()
-                .map_err(IntoBinseqError::into_binseq_error)?;
-                if paired && rec2.is_none() {
-                    break;
-                }
-                let (sseq, xseq) = (rec1.seq(), rec2.as_ref().map(Record::seq));
-                let mut record = SequencingRecord::new().segment(
-                    SequencingSegment::new(&sseq)
-                        .opt_qual(rec1.qual())
-                        .header(rec1.id()),
-                );
-                if let (Some(seq), Some(rec2)) = (xseq.as_deref(), &rec2) {
-                    record = record.segment(
-                        SequencingSegment::new(seq)
-                            .opt_qual(rec2.qual())
-                            .header(rec2.id()),
-                    );
-                }
-                if !w.push_sample(record)? {
+                if !with_record(&records, |record| w.push_sample(record))? {
                     break;
                 }
             }
             w.settle_codec_policies()?;
         }
-        r1.reload(&mut s1)
-            .map_err(IntoBinseqError::into_binseq_error)?;
-        if let (Some(r2), Some(s2)) = (r2.as_mut(), s2.as_mut()) {
-            r2.reload(s2).map_err(IntoBinseqError::into_binseq_error)?;
+        for (reader, set) in readers.iter_mut().zip(&mut sets) {
+            reader
+                .reload(set)
+                .map_err(IntoBinseqError::into_binseq_error)?;
         }
 
         let mut encoder = Encoder::new(writer, self.ordered)?;
-        match (paired, r2) {
-            (true, Some(r2)) => r1.process_parallel_paired(r2, &mut encoder, self.threads),
-            (true, None) => r1.process_parallel_interleaved(&mut encoder, self.threads),
-            (false, _) => r1.process_parallel(&mut encoder, self.threads),
+        let r1 = readers.remove(0);
+        let threads = self.threads;
+        match (n, interleaved) {
+            (1, _) => r1.process_parallel(&mut encoder, threads),
+            (2, true) => r1.process_parallel_interleaved(&mut encoder, threads),
+            (2, false) => r1.process_parallel_paired(readers.remove(0), &mut encoder, threads),
+            (_, true) => r1.process_parallel_multi_interleaved(n, &mut encoder, threads),
+            (_, false) => r1.process_parallel_multi(readers, &mut encoder, threads),
         }
         .map_err(IntoBinseqError::into_binseq_error)?;
         encoder.finish()?;
@@ -211,6 +219,25 @@ fn peek(reader: &mut fastx::Reader<BoxedRead>) -> Result<fastx::RecordSet> {
     rset.fill(reader)
         .map_err(IntoBinseqError::into_binseq_error)?;
     Ok(rset)
+}
+
+/// Calls `f` with a record holding one segment per FASTX record.
+fn with_record<Rf: Record, T>(
+    records: &[Rf],
+    f: impl FnOnce(SequencingRecord) -> Result<T>,
+) -> Result<T> {
+    // ponytail: two Vecs per record; only the sample and >2-segment paths come here
+    let seqs: Vec<_> = records.iter().map(Record::seq).collect();
+    let segments: Vec<_> = records
+        .iter()
+        .zip(&seqs)
+        .map(|(rec, seq)| {
+            SequencingSegment::new(seq)
+                .opt_qual(rec.qual())
+                .header(rec.id())
+        })
+        .collect();
+    f(SequencingRecord::from_segments(&segments, None))
 }
 
 /// The sequence length of the `n`th record in `rset`.
@@ -331,6 +358,29 @@ impl<Rf: Record> PairedParallelProcessor<Rf> for Encoder<'_> {
     }
 }
 
+impl<Rf: Record> MultiParallelProcessor<Rf> for Encoder<'_> {
+    fn process_multi_record(&mut self, records: &[Rf]) -> paraseq::Result<()> {
+        with_record(records, |record| self.thread_writer.push(record).map(drop))
+            .map_err(IntoParaseqError::into_paraseq_error)
+    }
+
+    fn on_batch_complete(&mut self) -> paraseq::Result<()> {
+        self.flush_batch()
+    }
+
+    fn on_thread_complete(&mut self) -> paraseq::Result<()> {
+        self.writer
+            .lock()
+            .ingest(&mut self.thread_writer)
+            .map_err(IntoParaseqError::into_paraseq_error)?;
+        Ok(())
+    }
+
+    fn requires_ordering(&self) -> bool {
+        self.ordered
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -400,12 +450,8 @@ mod tests {
         let encoder_builder =
             FastxEncoderBuilder::new(builder, handle).input_paired(FASTQ_R1_PATH, FASTQ_R2_PATH);
 
-        assert!(matches!(
-            encoder_builder.input,
-            Some(FastxInput::Paired(_, _))
-        ));
-        // Should automatically set paired mode
-        assert!(encoder_builder.builder.paired);
+        assert!(matches!(&encoder_builder.input, Some(FastxInput::Multi(p)) if p.len() == 2));
+        assert_eq!(encoder_builder.builder.segments, 2);
 
         // Run the encoder builder and assert that it is successful
         assert!(encoder_builder.run().is_ok());
@@ -431,6 +477,21 @@ mod tests {
         fn process_record<R: crate::BinseqRecord>(&mut self, record: R) -> crate::Result<()> {
             let header = String::from_utf8_lossy(record.seg_header(0)).into_owned();
             self.headers.lock().push((record.index(), header));
+            Ok(())
+        }
+    }
+
+    type Segments = Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>;
+    /// Collects each record's index and every segment's header, sequence and quality.
+    #[derive(Clone, Default)]
+    struct SegmentCollector(Arc<parking_lot::Mutex<Vec<(u64, Segments)>>>);
+    impl crate::ParallelProcessor for SegmentCollector {
+        fn process_record<R: crate::BinseqRecord>(&mut self, r: R) -> crate::Result<()> {
+            let segments = r
+                .segments()
+                .map(|s| (s.header().to_vec(), s.seq().to_vec(), s.qual().to_vec()))
+                .collect();
+            self.0.lock().push((r.index(), segments));
             Ok(())
         }
     }
@@ -591,6 +652,108 @@ mod tests {
                 assert_eq!(*idx, i as u64);
                 assert_eq!(header, &format!("read_{i:06}:1"));
             }
+        }
+    }
+
+    /// Three FASTQ files and one file with the three interleaved encode the same records
+    /// (block boundaries follow paraseq's batches, so the bytes differ), and every segment
+    /// reads back in order. BQ and VBQ refuse three segments.
+    #[test]
+    fn test_three_inputs_match_interleaved() {
+        use crate::{BinseqReader, ParallelReader as DecodeReader};
+
+        const N_RECORDS: usize = 3_000;
+        let dir = tempfile::tempdir().unwrap();
+        let fastqs: Vec<String> = (1..=3)
+            .map(|seed| alternating_fastq(N_RECORDS, seed))
+            .collect();
+        let paths: Vec<_> = (0..3)
+            .map(|i| dir.path().join(format!("r{i}.fq")))
+            .collect();
+        for (path, fastq) in paths.iter().zip(&fastqs) {
+            std::fs::write(path, fastq).unwrap();
+        }
+        let mut interleaved = String::new();
+        let lines: Vec<Vec<&str>> = fastqs.iter().map(|f| f.lines().collect()).collect();
+        for i in 0..N_RECORDS {
+            for file in &lines {
+                for line in &file[i * 4..i * 4 + 4] {
+                    interleaved.push_str(line);
+                    interleaved.push('\n');
+                }
+            }
+        }
+        let interleaved_path = dir.path().join("interleaved.fq");
+        std::fs::write(&interleaved_path, interleaved).unwrap();
+
+        let builder = || {
+            BinseqWriterBuilder::new(Format::Cbq)
+                .quality(true)
+                .headers(true)
+                .block_size(32 * 1024)
+        };
+        let encode_multi = |threads| {
+            let mut out = Vec::new();
+            builder()
+                .encode_fastx(&mut out)
+                .inputs(&paths)
+                .threads(threads)
+                .ordered(true)
+                .run()
+                .unwrap();
+            out
+        };
+        let multi = encode_multi(4);
+        assert!(
+            multi == encode_multi(1),
+            "ordered output depends on threads"
+        );
+        let mut single = Vec::new();
+        builder()
+            .segments(3)
+            .encode_fastx(&mut single)
+            .input(&interleaved_path)
+            .threads(4)
+            .ordered(true)
+            .run()
+            .unwrap();
+        let decode = |bytes: &[u8]| {
+            let out = dir.path().join("out.cbq");
+            std::fs::write(&out, bytes).unwrap();
+            let reader = BinseqReader::new(&out).unwrap();
+            assert_eq!(reader.num_segments(), 3);
+            let collect = SegmentCollector::default();
+            reader.process_parallel(collect.clone(), 4).unwrap();
+            let mut got = collect.0.lock().clone();
+            got.sort();
+            got
+        };
+        let got = decode(&multi);
+        assert!(
+            got == decode(&single),
+            "multi-file and interleaved records differ"
+        );
+        assert_eq!(got.len(), N_RECORDS);
+        for (i, (idx, segments)) in got.iter().enumerate() {
+            assert_eq!(*idx, i as u64);
+            for (seed, (header, seq, qual)) in (1..=3).zip(segments) {
+                let rec = &lines[seed - 1][i * 4..i * 4 + 4];
+                assert_eq!(header, format!("read_{i:06}:{seed}").as_bytes());
+                assert_eq!(seq, rec[1].as_bytes());
+                assert_eq!(qual, rec[3].as_bytes());
+            }
+        }
+
+        for format in [Format::Bq, Format::Vbq] {
+            let err = BinseqWriterBuilder::new(format)
+                .encode_fastx(Vec::new())
+                .inputs(&paths)
+                .run()
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("at most 2 segments"),
+                "{format:?}: {err}"
+            );
         }
     }
 }

@@ -80,6 +80,12 @@
 //! 5. `Headers` - header lengths followed by the headers (optional)
 //! 6. `Quality` - quality scores (optional)
 //!
+//! Each record has the same number of segments (a read, its mate, index reads), set in the
+//! file header ([`FileHeader::num_segments`](crate::cbq::FileHeader::num_segments)). The
+//! per-sequence columns (`SeqLen`, `Seq`, `NPos`, `Headers`, `Quality`) hold every segment
+//! of a record in order, so record `r`'s segment `i` is entry `r * num_segments + i`;
+//! `Flags` has one entry per record.
+//!
 //! Version 1 files (seven fixed zstd columns, no checksums) remain readable.
 
 mod core;

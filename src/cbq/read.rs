@@ -476,8 +476,15 @@ impl MmapReader {
     }
 
     #[must_use]
+    pub fn num_segments(&self) -> usize {
+        self.block.header.num_segments()
+    }
+
+    /// Returns true if records have more than one segment.
+    #[deprecated(since = "0.12.0", note = "use `num_segments()`")]
+    #[must_use]
     pub fn is_paired(&self) -> bool {
-        self.block.header.is_paired()
+        self.num_segments() > 1
     }
 
     #[must_use]
@@ -686,10 +693,10 @@ mod tests {
     }
 
     #[test]
-    fn test_mmap_reader_is_paired() {
+    fn test_mmap_reader_num_segments() {
         let reader = MmapReader::new(TEST_CBQ_FILE).unwrap();
         // The fixture file contains paired records
-        assert!(reader.is_paired());
+        assert_eq!(reader.num_segments(), 2);
     }
 
     #[test]

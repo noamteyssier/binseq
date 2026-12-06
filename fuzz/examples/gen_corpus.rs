@@ -12,7 +12,7 @@ const FILE_HEADER_LEN: usize = 64;
 
 /// A small file of 2 blocks with every attribute, `policy` applied to `attrs`.
 fn write(paired: bool, attrs: &[Attribute], policy: CodecPolicy) -> Vec<u8> {
-    let mut header = file_header(paired);
+    let mut header = file_header(1 + u8::from(paired));
     header.block_size = 4096;
     let mut w = ColumnarBlockWriter::new(Vec::new(), header).unwrap();
     for &a in attrs {

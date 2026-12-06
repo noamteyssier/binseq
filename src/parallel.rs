@@ -96,14 +96,22 @@ impl BinseqReader {
         }
     }
 
+    /// Segments per record (1 for single reads, 2 for pairs).
+    #[must_use]
+    pub fn num_segments(&self) -> usize {
+        match self {
+            Self::Bq(reader) => 1 + usize::from(reader.is_paired()),
+            Self::Vbq(reader) => 1 + usize::from(reader.is_paired()),
+            Self::Cbq(reader) => reader.num_segments(),
+            Self::CbqStream(reader) => reader.header().num_segments(),
+        }
+    }
+
+    /// Returns true if records have more than one segment.
+    #[deprecated(since = "0.12.0", note = "use `num_segments()`")]
     #[must_use]
     pub fn is_paired(&self) -> bool {
-        match self {
-            Self::Bq(reader) => reader.is_paired(),
-            Self::Vbq(reader) => reader.is_paired(),
-            Self::Cbq(reader) => reader.is_paired(),
-            Self::CbqStream(reader) => reader.header().is_paired(),
-        }
+        self.num_segments() > 1
     }
 
     /// The number of records, or `None` for a stream, whose count is unknown until it
@@ -314,7 +322,7 @@ mod testing {
         let stream = open();
         assert!(matches!(stream, BinseqReader::CbqStream(_)));
         assert_eq!(stream.num_records().unwrap(), None);
-        assert_eq!(stream.is_paired(), file.is_paired());
+        assert_eq!(stream.num_segments(), file.num_segments());
         assert_eq!(count(stream, None), n);
         assert_eq!(count(open(), Some(10..n / 2)), n / 2 - 10);
 

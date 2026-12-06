@@ -121,6 +121,7 @@ impl Format {
 ///
 /// | Setting | BQ | VBQ | CBQ |
 /// |---------|:--:|:---:|:---:|
+/// | `segments(n)` / `paired(true)` | up to 2 | up to 2 | applied |
 /// | `quality(true)` | ignored | applied | applied |
 /// | `headers(true)` | ignored | applied | applied |
 /// | `compression(true)` | ignored | applied | applied |
@@ -136,7 +137,7 @@ impl Format {
 #[derive(Debug, Clone)]
 pub struct BinseqWriterBuilder {
     pub(crate) format: Format,
-    pub(crate) paired: bool,
+    pub(crate) segments: u8,
     quality: bool,
     headers: bool,
     flags: bool,
@@ -157,7 +158,7 @@ impl BinseqWriterBuilder {
     pub fn new(format: Format) -> Self {
         Self {
             format,
-            paired: false,
+            segments: 1,
             quality: false,
             headers: false,
             flags: false,
@@ -181,11 +182,34 @@ impl BinseqWriterBuilder {
         self
     }
 
-    /// Set whether records are paired-end
+    /// Set the number of segments per record (default 1). BQ and VBQ support 1 or 2.
     #[must_use]
-    pub fn paired(mut self, paired: bool) -> Self {
-        self.paired = paired;
+    pub fn segments(mut self, segments: u8) -> Self {
+        self.segments = segments.max(1);
         self
+    }
+
+    /// Shorthand for `segments(2)` (paired-end) or `segments(1)`.
+    #[must_use]
+    pub fn paired(self, paired: bool) -> Self {
+        self.segments(1 + u8::from(paired))
+    }
+
+    /// True if configured for exactly two segments.
+    pub(crate) fn is_paired(&self) -> bool {
+        self.segments == 2
+    }
+
+    /// BQ and VBQ store at most two segments.
+    fn check_legacy_segments(&self) -> Result<()> {
+        if self.segments > 2 {
+            return Err(WriteError::UnsupportedSegments {
+                format: self.format,
+                segments: self.segments.into(),
+            }
+            .into());
+        }
+        Ok(())
     }
 
     /// Set whether to store quality scores (ignored for BQ)
@@ -277,7 +301,7 @@ impl BinseqWriterBuilder {
             slen: Some(header.slen),
             xlen: (header.xlen > 0).then_some(header.xlen),
             bitsize: Some(header.bits),
-            paired: header.is_paired(),
+            segments: 1 + u8::from(header.is_paired()),
             flags: header.flags,
             ..Self::new(Format::Bq)
         }
@@ -294,7 +318,7 @@ impl BinseqWriterBuilder {
             format: Format::Vbq,
             flags: header.flags,
             quality: header.qual,
-            paired: header.paired,
+            segments: 1 + u8::from(header.paired),
             bitsize: Some(header.bits),
             headers: header.headers,
             compression: header.compressed,
@@ -311,7 +335,8 @@ impl BinseqWriterBuilder {
             flags: header.has_flags(),
             quality: header.has_qualities(),
             headers: header.has_headers(),
-            paired: header.is_paired(),
+            // a file header's segment count is at most u8::MAX
+            segments: u8::try_from(header.num_segments()).unwrap_or(u8::MAX),
             block_size: Some(header.block_size as usize),
             compression_level: header.v1_compression_level(),
             ..Self::new(Format::Cbq)
@@ -368,13 +393,14 @@ impl BinseqWriterBuilder {
     }
 
     fn build_bq<W: Write>(self, writer: W) -> Result<BinseqWriter<W>> {
+        self.check_legacy_segments()?;
         let slen = self.slen.ok_or(WriteError::MissingSequenceLength {
             exp_primary: true,
-            exp_extended: self.paired,
+            exp_extended: self.is_paired(),
             obs_primary: self.slen.is_some(),
             obs_extended: self.xlen.is_some(),
         })?;
-        let xlen = if self.paired || self.xlen.is_some_and(|x| x > 0) {
+        let xlen = if self.is_paired() || self.xlen.is_some_and(|x| x > 0) {
             self.xlen.ok_or(WriteError::MissingSequenceLength {
                 exp_primary: true,
                 exp_extended: true,
@@ -405,8 +431,9 @@ impl BinseqWriterBuilder {
     }
 
     fn build_vbq<W: Write>(self, writer: W) -> Result<BinseqWriter<W>> {
+        self.check_legacy_segments()?;
         let mut header_builder = vbq::FileHeaderBuilder::new()
-            .paired(self.paired)
+            .paired(self.is_paired())
             .qual(self.quality)
             .headers(self.headers)
             .flags(self.flags)
@@ -433,7 +460,7 @@ impl BinseqWriterBuilder {
 
     fn build_cbq<W: Write>(self, writer: W) -> Result<BinseqWriter<W>> {
         let mut header_builder = cbq::FileHeaderBuilder::new()
-            .paired(self.paired)
+            .segments(self.segments)
             .qualities(self.quality)
             .headers(self.headers)
             .flags(self.flags);
@@ -519,14 +546,21 @@ impl<W: Write> BinseqWriter<W> {
         }
     }
 
-    /// Returns whether this writer is configured for paired-end records
+    /// Returns the number of segments this writer writes per record
+    #[must_use]
+    pub fn num_segments(&self) -> usize {
+        match self {
+            Self::Bq(w) => 1 + usize::from(w.is_paired()),
+            Self::Vbq(w) => 1 + usize::from(w.is_paired()),
+            Self::Cbq(w) => w.header().num_segments(),
+        }
+    }
+
+    /// Returns true if records have more than one segment.
+    #[deprecated(since = "0.12.0", note = "use `num_segments()`")]
     #[must_use]
     pub fn is_paired(&self) -> bool {
-        match self {
-            Self::Bq(w) => w.is_paired(),
-            Self::Vbq(w) => w.is_paired(),
-            Self::Cbq(w) => w.header().is_paired(),
-        }
+        self.num_segments() > 1
     }
 
     /// Returns whether this writer stores quality scores

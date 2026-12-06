@@ -9,9 +9,9 @@ use binseq::{
 pub const MAX_BLOCK_SIZE: u64 = 1 << 24;
 
 /// The file header `block_decode` puts in front of its input (seeds use the same one).
-pub fn file_header(paired: bool) -> FileHeader {
+pub fn file_header(segments: u8) -> FileHeader {
     FileHeaderBuilder::new()
-        .paired(paired)
+        .segments(segments)
         .qualities(true)
         .headers(true)
         .flags(true)

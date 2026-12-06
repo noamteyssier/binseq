@@ -418,8 +418,10 @@ impl ColumnarBlock {
             // an all-empty-name block has nothing to tokenize
             CodecPolicy::Fixed(Codec::NameTok) if !names.is_empty() => {
                 let start = zbuf.len();
-                let stride = if self.header.is_paired() { 2 } else { 1 };
-                if header_codec::encode(names, &self.l_headers, stride, cctx, zbuf)?
+                // ponytail: the tokenizer's lanes cover 1 or 2 segments; more falls back to zstd
+                let stride = self.header.num_segments();
+                if stride <= 2
+                    && header_codec::encode(names, &self.l_headers, stride, cctx, zbuf)?
                     && zbuf.len() - start < parts[0].len() + names.len()
                 {
                     return Ok(Codec::NameTok);
@@ -631,7 +633,7 @@ impl ColumnarBlock {
         // clears the internal state
         self.clear();
 
-        let per_record = if self.header.is_paired() { 2 } else { 1 };
+        let per_record = self.header.num_segments() as u64;
         if header.num_records.checked_mul(per_record) != Some(header.num_sequences)
             || header.num_sequences > (usize::MAX / 8) as u64
         {
@@ -1847,17 +1849,17 @@ mod tests {
             .collect()
     }
 
-    /// Flushes `names` (mate pairs when `paired`) through `block`, checks they decode back
-    /// on both read paths, and returns the headers codec used.
+    /// Flushes `names` (one per segment, records in order) through `block`, checks they
+    /// decode back on both read paths, and returns the headers codec used.
     fn flush_names(block: &mut ColumnarBlock, names: &[Vec<u8>]) -> (Codec, Vec<u8>) {
-        let paired = block.header.is_paired();
-        for pair in names.chunks(if paired { 2 } else { 1 }) {
-            let mut record =
-                SequencingRecord::new().segment(SequencingSegment::new(b"ACGT").header(&pair[0]));
-            if let Some(x) = pair.get(1) {
-                record = record.segment(SequencingSegment::new(b"TTGG").header(x));
-            }
-            block.push(record).unwrap();
+        for group in names.chunks(block.header.num_segments()) {
+            let segments: Vec<_> = group
+                .iter()
+                .map(|name| SequencingSegment::new(b"ACGT").header(name))
+                .collect();
+            block
+                .push(SequencingRecord::from_segments(&segments, None))
+                .unwrap();
         }
         let mut buffer = Vec::new();
         let bh = block
@@ -1876,11 +1878,9 @@ mod tests {
             let got: Vec<Vec<u8>> = decoded
                 .iter_records(BlockRange::new(0, bh.num_records))
                 .flat_map(|r| {
-                    let mut v = vec![r.seg_header(0).to_vec()];
-                    if paired {
-                        v.push(r.seg_header(1).to_vec());
-                    }
-                    v
+                    r.segments()
+                        .map(|s| s.header().to_vec())
+                        .collect::<Vec<_>>()
                 })
                 .collect();
             assert_eq!(got, names);
@@ -1891,9 +1891,9 @@ mod tests {
         (col.codec().unwrap(), buffer)
     }
 
-    fn name_block(paired: bool, policy: CodecPolicy) -> ColumnarBlock {
+    fn name_block(segments: u8, policy: CodecPolicy) -> ColumnarBlock {
         let header = FileHeaderBuilder::new()
-            .paired(paired)
+            .segments(segments)
             .headers(true)
             .qualities(false)
             .build();
@@ -1905,9 +1905,9 @@ mod tests {
     #[test]
     fn test_name_tok_is_opt_in() {
         let names = illumina_names(500);
-        let mut block = name_block(false, CodecPolicy::Auto);
+        let mut block = name_block(1, CodecPolicy::Auto);
         assert_eq!(flush_names(&mut block, &names).0, Codec::Zstd);
-        let mut block = name_block(false, CodecPolicy::Fixed(Codec::NameTok));
+        let mut block = name_block(1, CodecPolicy::Fixed(Codec::NameTok));
         assert_eq!(flush_names(&mut block, &names).0, Codec::NameTok);
         assert_eq!(flush_names(&mut block, &names).0, Codec::NameTok);
     }
@@ -1924,8 +1924,74 @@ mod tests {
                 [s, x]
             })
             .collect();
-        let mut block = name_block(true, CodecPolicy::Fixed(Codec::NameTok));
+        let mut block = name_block(2, CodecPolicy::Fixed(Codec::NameTok));
         assert_eq!(flush_names(&mut block, &names).0, Codec::NameTok);
+    }
+
+    /// The tokenizer's lanes cover two segments; three fall back to zstd and still decode.
+    #[test]
+    fn test_name_tok_three_segments_falls_back() {
+        let names: Vec<Vec<u8>> = illumina_names(300);
+        let mut block = name_block(3, CodecPolicy::Fixed(Codec::NameTok));
+        assert_eq!(flush_names(&mut block, &names).0, Codec::Zstd);
+    }
+
+    /// Three segments of different lengths, with N, qualities, headers and a flag,
+    /// survive both read paths.
+    #[test]
+    fn test_three_segment_roundtrip() {
+        let header = FileHeaderBuilder::new()
+            .segments(3)
+            .flags(true)
+            .block_size(1 << 16)
+            .build();
+        let seqs: [&[u8]; 3] = [b"ACGTNACGT", b"TTGGCC", b"NNAC"];
+        let quals: Vec<Vec<u8>> = seqs.iter().map(|s| vec![b'F'; s.len()]).collect();
+        let names = [b"r1".as_slice(), b"r2", b"i1"];
+        let mut block = ColumnarBlock::new(header);
+        for i in 0..10u64 {
+            let segments: Vec<_> = (0..3)
+                .map(|s| {
+                    SequencingSegment::new(seqs[s])
+                        .qual(&quals[s])
+                        .header(names[s])
+                })
+                .collect();
+            block
+                .push(SequencingRecord::from_segments(&segments, Some(i)))
+                .unwrap();
+        }
+        // a pair is the wrong shape for this file and is rejected
+        let pair = full_record(b"ACGT", b"ACGT", b"FFFF", b"FFFF");
+        assert!(block.push(pair).is_err());
+
+        let mut buffer = Vec::new();
+        let bh = block
+            .flush_to(&mut buffer, &mut zstd_safe::CCtx::create())
+            .unwrap()
+            .unwrap();
+        let mut stream = ColumnarBlock::new(header);
+        stream
+            .read_from(&mut &buffer[bh.encoded_len()..], bh)
+            .unwrap();
+        stream.decompress_columns().unwrap();
+        let mmap = decode(header, &buffer).unwrap();
+        for decoded in [&stream, &mmap] {
+            let records: Vec<_> = decoded
+                .iter_records(BlockRange::new(0, bh.num_records))
+                .collect();
+            assert_eq!(records.len(), 10);
+            for (i, rec) in records.iter().enumerate() {
+                assert_eq!(rec.flag(), Some(i as u64));
+                assert_eq!(rec.num_segments(), 3);
+                for seg in rec.segments() {
+                    let s = seg.index();
+                    assert_eq!(seg.seq(), seqs[s]);
+                    assert_eq!(seg.qual(), quals[s].as_slice());
+                    assert_eq!(seg.header(), names[s]);
+                }
+            }
+        }
     }
 
     #[test]
@@ -1934,7 +2000,7 @@ mod tests {
             .map(|i| "x1:".repeat(1 + i % 7).into_bytes())
             .collect();
         for policy in [CodecPolicy::Auto, CodecPolicy::Fixed(Codec::NameTok)] {
-            let mut block = name_block(false, policy);
+            let mut block = name_block(1, policy);
             assert_eq!(
                 flush_names(&mut block, &ragged).0,
                 Codec::Zstd,
@@ -1947,7 +2013,7 @@ mod tests {
     fn test_fixed_header_codecs() {
         let names = illumina_names(300);
         for codec in [Codec::NameTok, Codec::Zstd, Codec::Stored] {
-            let mut block = name_block(false, CodecPolicy::Fixed(codec));
+            let mut block = name_block(1, CodecPolicy::Fixed(codec));
             assert_eq!(flush_names(&mut block, &names).0, codec);
         }
     }
@@ -1955,7 +2021,7 @@ mod tests {
     #[test]
     fn test_empty_names_never_tokenized() {
         for policy in [CodecPolicy::Auto, CodecPolicy::Fixed(Codec::NameTok)] {
-            let mut block = name_block(false, policy);
+            let mut block = name_block(1, policy);
             assert_ne!(
                 flush_names(&mut block, &vec![Vec::new(); 50]).0,
                 Codec::NameTok
@@ -1965,7 +2031,7 @@ mod tests {
 
     #[test]
     fn test_name_tok_only_valid_for_headers() {
-        let mut block = name_block(false, CodecPolicy::Auto);
+        let mut block = name_block(1, CodecPolicy::Auto);
         assert!(
             block
                 .set_codec_policy(Attribute::Quality, CodecPolicy::Fixed(Codec::NameTok))
@@ -1988,7 +2054,7 @@ mod tests {
 
     #[test]
     fn test_name_tok_raw_len_checked() {
-        let mut block = name_block(false, CodecPolicy::Fixed(Codec::NameTok));
+        let mut block = name_block(1, CodecPolicy::Fixed(Codec::NameTok));
         let (_, mut buffer) = flush_names(&mut block, &illumina_names(100));
         let bh = BlockHeader::from_bytes(&buffer).unwrap();
         let col = *bh.get(Attribute::Headers).unwrap();

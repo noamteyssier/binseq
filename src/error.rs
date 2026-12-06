@@ -217,6 +217,13 @@ pub enum WriteError {
     #[error("Record has {found} segments; use SequencingRecord::from_segments for more than {max}")]
     TooManySegments { found: usize, max: usize },
 
+    /// BQ and VBQ store at most two segments per record
+    #[error("{format:?} stores at most 2 segments per record, not {segments}")]
+    UnsupportedSegments {
+        format: crate::write::Format,
+        segments: usize,
+    },
+
     /// A segment's quality scores are not as long as its sequence
     #[error("Segment {segment} has {qual} quality scores for {seq} bases")]
     QualityLength {
