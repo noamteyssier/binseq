@@ -157,7 +157,7 @@ impl ColumnarBlock {
         self.qbuf.clear();
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.current_size == 0
     }
 
@@ -586,7 +586,6 @@ impl ColumnarBlock {
     /// Trials the quality codec on the records pushed so far, as a first block would, fixes
     /// the outcome as the quality policy (an undecided `Auto` becomes zstd), and discards
     /// the records. Writers given the settled policy code quality alike.
-    #[cfg(feature = "paraseq")] // only the parallel FASTX encoder settles codecs up front
     pub(crate) fn settle_quality_policy(&mut self, cctx: &mut zstd_safe::CCtx) -> Result<()> {
         use super::codec::PhraseMethod;
         let q = Attribute::Quality as usize;

@@ -8,6 +8,7 @@ use crate::{
         Attribute, BlockHeader, CodecPolicy, ColumnarBlock, FileHeader, Index, IndexFooter,
         IndexHeader,
     },
+    error::WriteError,
 };
 
 /// Writer for CBQ files operating on generic writers (streaming).
@@ -23,6 +24,9 @@ pub struct ColumnarBlockWriter<W: io::Write> {
 
     /// Compression context for the thread
     cctx: zstd_safe::CCtx<'static>,
+
+    /// Whether the block holds a codec sample (see [`push_sample`](Self::push_sample))
+    sampling: bool,
 }
 impl<W: io::Write + Clone> Clone for ColumnarBlockWriter<W> {
     fn clone(&self) -> Self {
@@ -31,6 +35,7 @@ impl<W: io::Write + Clone> Clone for ColumnarBlockWriter<W> {
             block: self.block.clone(),
             headers: self.headers.clone(),
             cctx: zstd_safe::CCtx::create(),
+            sampling: self.sampling,
         };
         writer
             .init_compressor()
@@ -57,6 +62,7 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
             block: ColumnarBlock::new(header),
             headers: Vec::default(),
             cctx: zstd_safe::CCtx::create(),
+            sampling: false,
         };
 
         // Set the compression level for this writer
@@ -113,6 +119,7 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
     ///
     /// Always returns `Ok(true)` on success: CBQ encodes N's explicitly, so records are never skipped.
     pub fn push(&mut self, record: SequencingRecord) -> Result<bool> {
+        self.ensure_not_sampling("push to")?;
         if !self.block.can_fit(&record) {
             self.flush()?;
         }
@@ -122,8 +129,15 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
 
     /// Pushes a record to the sample for [`settle_codec_policies`](Self::settle_codec_policies);
     /// `Ok(false)` once the sample fills a block.
-    #[cfg(feature = "paraseq")]
-    pub(crate) fn push_sample(&mut self, record: SequencingRecord) -> Result<bool> {
+    ///
+    /// Sampling must come before any record is pushed or ingested, and must end with
+    /// `settle_codec_policies` before the writer is used otherwise: until then `push`,
+    /// `flush`, `finish` and the `ingest` methods fail rather than write the sample as data.
+    pub fn push_sample(&mut self, record: SequencingRecord) -> Result<bool> {
+        if !self.sampling && self.has_records() {
+            return Err(WriteError::CodecSampleAfterRecords.into());
+        }
+        self.sampling = true;
         if !self.block.can_fit(&record) {
             return Ok(false);
         }
@@ -134,12 +148,33 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
     /// Decides the codecs that would be trialled on this writer's first block from the
     /// pushed sample, fixes them as its policies and discards the sample, so writers made
     /// from it (e.g. per-thread writers) all code alike.
-    #[cfg(feature = "paraseq")] // only the parallel FASTX encoder settles codecs up front
-    pub(crate) fn settle_codec_policies(&mut self) -> Result<()> {
-        self.block.settle_quality_policy(&mut self.cctx)
+    ///
+    /// Use it on a parallel writer before making per-thread writers from it: otherwise
+    /// each writer trials its own first block and they may choose different codecs.
+    /// Fails if the writer holds records that were not pushed with
+    /// [`push_sample`](Self::push_sample).
+    pub fn settle_codec_policies(&mut self) -> Result<()> {
+        if !self.sampling && self.has_records() {
+            return Err(WriteError::CodecSampleAfterRecords.into());
+        }
+        self.block.settle_quality_policy(&mut self.cctx)?;
+        self.sampling = false;
+        Ok(())
+    }
+
+    fn has_records(&self) -> bool {
+        !self.block.is_empty() || !self.headers.is_empty()
+    }
+
+    fn ensure_not_sampling(&self, action: &'static str) -> Result<()> {
+        if self.sampling {
+            return Err(WriteError::CodecSamplePending(action).into());
+        }
+        Ok(())
     }
 
     pub fn flush(&mut self) -> Result<()> {
+        self.ensure_not_sampling("flush")?;
         if let Some(header) = self.block.flush_to(&mut self.inner, &mut self.cctx)? {
             self.headers.push(header);
         }
@@ -177,6 +212,8 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
     /// `other` keeps building its incomplete block across calls; only its
     /// completed-block buffer and headers are drained.
     pub fn ingest_completed(&mut self, other: &mut ColumnarBlockWriter<Vec<u8>>) -> Result<()> {
+        self.ensure_not_sampling("ingest into")?;
+        other.ensure_not_sampling("ingest from")?;
         if other.headers.is_empty() {
             return Ok(()); // short-circuit
         }
@@ -198,6 +235,8 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
     ///
     /// Only called via [`ingest`](Self::ingest), after [`ingest_completed`](Self::ingest_completed).
     fn ingest_incompleted(&mut self, other: &mut ColumnarBlockWriter<Vec<u8>>) -> Result<()> {
+        self.ensure_not_sampling("ingest into")?;
+        other.ensure_not_sampling("ingest from")?;
         if other.block.num_records == 0 {
             return Ok(()); // short-circuit
         }
@@ -307,6 +346,75 @@ mod tests {
                     .collect::<Vec<u8>>()
             })
             .collect()
+    }
+
+    /// A settled sample is discarded: only records pushed afterwards are written.
+    #[test]
+    fn test_sample_is_not_written() -> Result<()> {
+        let seqs = sample_sequences();
+        let mut w = ColumnarBlockWriter::new(Vec::new(), header(1024))?;
+        for seq in &seqs[..8] {
+            assert!(w.push_sample(record(seq))?);
+        }
+        w.settle_codec_policies()?;
+        for seq in &seqs[8..] {
+            w.push(record(seq))?;
+        }
+        w.finish()?;
+        assert_eq!(read_all_sequences(w.inner), seqs[8..].to_vec());
+        Ok(())
+    }
+
+    /// Sampling cannot be mixed with real records in either order.
+    #[test]
+    fn test_sample_misuse_is_an_error() -> Result<()> {
+        let seq = b"ACGTACGT";
+
+        let mut w = ColumnarBlockWriter::new(Vec::new(), header(1024))?;
+        w.push(record(seq))?;
+        assert!(w.push_sample(record(seq)).is_err());
+        assert!(
+            w.settle_codec_policies().is_err(),
+            "would discard a pushed record"
+        );
+
+        let mut w = ColumnarBlockWriter::new(Vec::new(), header(1024))?;
+        w.push_sample(record(seq))?;
+        assert!(w.push(record(seq)).is_err());
+        assert!(w.flush().is_err());
+        assert!(w.finish().is_err());
+        let mut local = ColumnarBlockWriter::new_headless(Vec::new(), header(1024))?;
+        local.push(record(seq))?;
+        assert!(w.ingest(&mut local).is_err());
+        assert!(local.ingest(&mut w).is_err());
+        w.settle_codec_policies()?;
+        w.push(record(seq))?;
+        Ok(())
+    }
+
+    /// Settling a quality sample replaces `Auto` with a concrete policy.
+    #[test]
+    fn test_settle_fixes_quality_policy() -> Result<()> {
+        let header = FileHeaderBuilder::new()
+            .headers(false)
+            .qualities(true)
+            .block_size(1 << 16)
+            .build();
+        let mut w = ColumnarBlockWriter::new(Vec::new(), header)?;
+        let seqs = sample_sequences();
+        let qual: Vec<u8> = (0..40)
+            .map(|i| if i % 7 == 0 { b'#' } else { b'F' })
+            .collect();
+        for seq in &seqs {
+            let rec = SequencingRecordBuilder::default()
+                .s_seq(seq)
+                .s_qual(&qual)
+                .build()?;
+            w.push_sample(rec)?;
+        }
+        w.settle_codec_policies()?;
+        assert_ne!(w.codec_policy(Attribute::Quality), CodecPolicy::Auto);
+        Ok(())
     }
 
     /// `ingest_completed` must leave the source's incomplete block untouched
