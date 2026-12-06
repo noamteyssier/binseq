@@ -1,3 +1,4 @@
+use std::io::Read as _;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -30,7 +31,15 @@ fn check_block_size(header: &FileHeader, limit: u64, setting: &'static str) -> R
     Ok(())
 }
 
+/// Read buffer of a stream [`Reader`]: blocks are often a few tens of KiB compressed, so
+/// reading each block's header and body straight from the source costs several system
+/// calls per block.
+const READ_BUFFER_SIZE: usize = 1 << 20;
+
 /// A streaming reader for CBQ files over any [`io::Read`] (pipes, sockets, stdin).
+///
+/// The reader buffers its input, so there is no need to wrap it in a
+/// [`BufReader`](std::io::BufReader); it may read past the end of the CBQ data.
 ///
 /// Blocks are decoded one at a time, so memory stays bounded by the block size.
 /// The index trailer is read and checked when the stream ends; a stream that
@@ -50,7 +59,7 @@ fn check_block_size(header: &FileHeader, limit: u64, setting: &'static str) -> R
 /// # }
 /// ```
 pub struct Reader<R: io::Read> {
-    inner: R,
+    inner: io::BufReader<R>,
     block: ColumnarBlock,
     zbuf: Vec<u8>,
     dctx: zstd_safe::DCtx<'static>,
@@ -74,7 +83,8 @@ impl<R: io::Read> Reader<R> {
 
     /// Opens a stream, rejecting files whose `block_size` exceeds `max_block_size` bytes
     /// (which bounds the memory a block may take to decode). `u64::MAX` means unlimited.
-    pub fn with_max_block_size(mut inner: R, max_block_size: u64) -> Result<Self> {
+    pub fn with_max_block_size(inner: R, max_block_size: u64) -> Result<Self> {
+        let mut inner = io::BufReader::with_capacity(READ_BUFFER_SIZE, inner);
         let mut header_buf = [0u8; size_of::<FileHeader>()];
         inner.read_exact(&mut header_buf)?;
         let header = FileHeader::from_bytes(&header_buf)?;
