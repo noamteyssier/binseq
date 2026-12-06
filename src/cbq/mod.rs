@@ -90,8 +90,9 @@ mod write;
 #[doc(hidden)]
 pub use core::fuzz_name_tok_decode;
 pub use core::{
-    Attribute, BlockHeader, BlockRange, Codec, CodecPolicy, Column, ColumnarBlock, FileHeader,
-    FileHeaderBuilder, Index, IndexFooter, IndexHeader, PhraseMethod, RefRecord, RefRecordIter,
+    Attribute, AttributeSet, BlockHeader, BlockRange, Codec, CodecPolicy, Column, ColumnarBlock,
+    FileHeader, FileHeaderBuilder, Index, IndexFooter, IndexHeader, PhraseMethod, RefRecord,
+    RefRecordIter,
 };
 pub use read::{MmapReader, Reader};
 pub use write::ColumnarBlockWriter;

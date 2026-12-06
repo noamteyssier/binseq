@@ -58,6 +58,64 @@ impl Attribute {
     }
 }
 
+/// The attributes a reader decodes (by default all of them).
+///
+/// Columns outside the set are neither checksummed, decompressed nor allocated, so an
+/// unknown codec or corrupt bytes in one is not an error. Requesting an attribute also
+/// decodes what it depends on:
+///
+/// - `SeqLen` is always decoded: every record's spans (and [`slen`](crate::BinseqRecord::slen))
+///   come from it, and it validates the block's `nuclen`.
+/// - `Seq` pulls in `NPos`, so `N`s are restored.
+/// - `Headers` (any codec, including [`Codec::NameTok`]) and `Quality` need only the record
+///   counts and `nuclen` of the block header and the paired flag of the file header, which are
+///   always read.
+///
+/// Fields of an attribute that was not decoded read as empty: `sseq`/`xseq`, `squal`/`xqual`
+/// and `sheader`/`xheader` return empty slices (not the default quality score or the record
+/// index used when the file lacks the attribute), and `flag` returns `None`.
+/// [`has_quality`](crate::BinseqRecord::has_quality) still reports the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttributeSet(u8);
+
+impl AttributeSet {
+    /// Every attribute.
+    pub const ALL: Self = Self((1 << Attribute::COUNT) - 1);
+
+    /// The set of `attributes` (their dependencies are added when decoding).
+    #[must_use]
+    pub const fn new(attributes: &[Attribute]) -> Self {
+        let mut bits = 0;
+        let mut i = 0;
+        while i < attributes.len() {
+            bits |= 1 << attributes[i] as u8;
+            i += 1;
+        }
+        Self(bits)
+    }
+
+    /// Whether `attribute` is in the set.
+    #[must_use]
+    pub const fn contains(self, attribute: Attribute) -> bool {
+        self.0 & (1 << attribute as u8) != 0
+    }
+
+    /// This set plus the attributes its members depend on.
+    pub(crate) fn with_dependencies(self) -> Self {
+        let mut bits = self.0 | 1 << Attribute::SeqLen as u8;
+        if self.contains(Attribute::Seq) {
+            bits |= 1 << Attribute::NPos as u8;
+        }
+        Self(bits)
+    }
+}
+
+impl Default for AttributeSet {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
 /// A column codec: how the bytes of a column are read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]

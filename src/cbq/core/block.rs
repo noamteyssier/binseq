@@ -11,7 +11,7 @@ use crate::{BinseqRecord, BitSize, DEFAULT_QUALITY_SCORE, IntoBinseqError, Resul
 
 #[cfg(test)]
 use super::codec::PhraseMethod;
-use super::codec::{self, Attribute, Codec, CodecPolicy};
+use super::codec::{self, Attribute, AttributeSet, Codec, CodecPolicy};
 use super::header_codec;
 use super::npos;
 use super::utils::{calculate_offsets, extension_read, resize_uninit, span};
@@ -63,6 +63,8 @@ pub struct ColumnarBlock {
 
     /// The reading side's absolute limit on decoded sizes (the reader's `max_block_size`)
     pub(crate) max_block_size: u64,
+    /// Attributes to decode, dependencies included
+    decode: AttributeSet,
 
     /// Number of records in the block (a pair counts as one record)
     pub(crate) num_records: usize,
@@ -118,6 +120,7 @@ impl ColumnarBlock {
             default_quality_score: DEFAULT_QUALITY_SCORE,
             level: DEFAULT_COMPRESSION_LEVEL,
             max_block_size: DEFAULT_MAX_BLOCK_SIZE,
+            decode: AttributeSet::ALL,
             ..Default::default()
         }
     }
@@ -142,6 +145,12 @@ impl ColumnarBlock {
             self.qual_choice = None;
         }
         Ok(())
+    }
+
+    /// Decode only `attributes` (and their dependencies) from blocks read from now on;
+    /// see [`AttributeSet`].
+    pub fn set_decode(&mut self, attributes: AttributeSet) {
+        self.decode = attributes.with_dependencies();
     }
 
     /// Update the default quality score for this block
@@ -756,7 +765,9 @@ impl ColumnarBlock {
         }
 
         // N positions
-        if let Some(col) = header.get(Attribute::NPos) {
+        if let Some(col) = header.get(Attribute::NPos)
+            && self.decode.contains(Attribute::NPos)
+        {
             // the Elias-Fano encoding of at most `nuclen` positions below `nuclen` is about
             // `nuclen / 3` bytes plus a small constant
             if col.raw_len > header.nuclen.saturating_add(4096) {
@@ -768,7 +779,7 @@ impl ColumnarBlock {
         }
 
         // sequence
-        {
+        if self.decode.contains(Attribute::Seq) {
             let col = Self::always(&header, Attribute::Seq)?;
             let ebuf_len = self.ebuf_len();
             Self::expect_raw_len(Attribute::Seq, &col, ebuf_len)?;
@@ -779,7 +790,9 @@ impl ColumnarBlock {
         }
 
         // flags
-        if let Some(col) = Self::present(&header, Attribute::Flags, self.header.has_flags())? {
+        if let Some(col) = Self::present(&header, Attribute::Flags, self.header.has_flags())?
+            && self.decode.contains(Attribute::Flags)
+        {
             Self::expect_raw_len(Attribute::Flags, &col, self.num_records * 8)?;
             resize_uninit(&mut self.flags, self.num_records);
             Self::decode_column(
@@ -792,12 +805,13 @@ impl ColumnarBlock {
         }
 
         // headers
-        if self.header.has_headers() {
+        if self.header.has_headers() && self.decode.contains(Attribute::Headers) {
             self.decode_headers(bytes, &header, dctx)?;
         }
 
         // quality scores
         if let Some(col) = Self::present(&header, Attribute::Quality, self.header.has_qualities())?
+            && self.decode.contains(Attribute::Quality)
         {
             Self::expect_raw_len(Attribute::Quality, &col, self.nuclen)?;
             if Self::column_codec(Attribute::Quality, &col)? == Codec::Phrase {
@@ -949,6 +963,7 @@ impl ColumnarBlock {
             index: 0,
             is_paired: self.header.is_paired(),
             has_headers: self.header.has_headers(),
+            headers_decoded: self.decode.contains(Attribute::Headers),
             header_buffer: itoa::Buffer::new(),
         }
     }
@@ -971,6 +986,9 @@ pub struct RefRecordIter<'a> {
     /// Convenience attribute if block has headers
     has_headers: bool,
 
+    /// Whether the headers were decoded (else their spans are empty)
+    headers_decoded: bool,
+
     /// Preallocated buffer for quality scores
     qbuf: &'a [u8],
 
@@ -992,14 +1010,16 @@ impl<'a> Iterator for RefRecordIter<'a> {
             };
 
             let sseq_span = span(self.block.l_seq_offsets[seq_idx], self.block.l_seq[seq_idx]);
-            let sheader_span = if self.has_headers {
-                Some(span(
-                    self.block.l_header_offsets[seq_idx],
-                    self.block.l_headers[seq_idx],
-                ))
-            } else {
-                None
+            let header_span = |i: usize| {
+                self.has_headers.then(|| {
+                    if self.headers_decoded {
+                        span(self.block.l_header_offsets[i], self.block.l_headers[i])
+                    } else {
+                        0..0
+                    }
+                })
             };
+            let sheader_span = header_span(seq_idx);
             let xseq_span = if self.is_paired {
                 Some(span(
                     self.block.l_seq_offsets[seq_idx + 1],
@@ -1008,11 +1028,8 @@ impl<'a> Iterator for RefRecordIter<'a> {
             } else {
                 None
             };
-            let xheader_span = if self.is_paired && self.has_headers {
-                Some(span(
-                    self.block.l_header_offsets[seq_idx + 1],
-                    self.block.l_headers[seq_idx + 1],
-                ))
+            let xheader_span = if self.is_paired {
+                header_span(seq_idx + 1)
             } else {
                 None
             };
@@ -1172,7 +1189,10 @@ impl BinseqRecord for RefRecord<'_> {
 
     fn squal(&self) -> &[u8] {
         if self.has_quality() {
-            &self.block.qual[self.sseq_span.clone()]
+            self.block
+                .qual
+                .get(self.sseq_span.clone())
+                .unwrap_or_default()
         } else {
             &self.qbuf[..self.slen() as usize]
         }
@@ -1182,7 +1202,7 @@ impl BinseqRecord for RefRecord<'_> {
         if self.has_quality()
             && let Some(span) = &self.xseq_span
         {
-            &self.block.qual[span.clone()]
+            self.block.qual.get(span.clone()).unwrap_or_default()
         } else {
             &self.qbuf[..self.xlen() as usize]
         }
@@ -2433,5 +2453,158 @@ mod tests {
         let data = &bytes[bh.encoded_len()..];
         let dctx = &mut zstd_safe::DCtx::create();
         assert!(limited.decompress_from_bytes(data, bh, dctx).is_err());
+    }
+
+    // ==================== Selective decoding ====================
+
+    type Fields = (u64, Option<u64>, [Vec<u8>; 6]);
+
+    fn fields(block: &ColumnarBlock) -> Vec<Fields> {
+        block
+            .iter_records(BlockRange::new(0, block.num_records as u64))
+            .map(|r| {
+                let f = [
+                    r.sseq(),
+                    r.xseq(),
+                    r.sheader(),
+                    r.xheader(),
+                    r.squal(),
+                    r.xqual(),
+                ];
+                (r.slen() + r.xlen(), r.flag(), f.map(<[u8]>::to_vec))
+            })
+            .collect()
+    }
+
+    /// A paired block with every attribute, `N`s and `NameTok` headers.
+    fn selective_block() -> (FileHeader, Vec<u8>) {
+        let header = full_header(1 << 20);
+        let mut block = ColumnarBlock::new(header);
+        block
+            .set_codec_policy(Attribute::Headers, CodecPolicy::Fixed(Codec::NameTok))
+            .unwrap();
+        let names = illumina_names(200);
+        let mut state = 7;
+        for (i, name) in names.iter().enumerate() {
+            let len = 20 + i % 13;
+            let seq: Vec<u8> = (0..len).map(|j| b"ACGTN"[(i + j * j) % 5]).collect();
+            let qual: Vec<u8> = (0..len).map(|_| binned(&mut state)).collect();
+            let rec = SequencingRecordBuilder::default()
+                .s_seq(&seq)
+                .x_seq(&seq[1..])
+                .s_header(name)
+                .x_header(name)
+                .s_qual(&qual)
+                .x_qual(&qual[1..])
+                .flag(i as u64)
+                .build()
+                .unwrap();
+            block.push(rec).unwrap();
+        }
+        let mut buffer = Vec::new();
+        let bh = block
+            .flush_to(&mut buffer, &mut zstd_safe::CCtx::create())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            bh.get(Attribute::Headers).unwrap().codec(),
+            Ok(Codec::NameTok)
+        );
+        assert!(bh.get(Attribute::NPos).is_some());
+        (header, buffer)
+    }
+
+    fn decode_only(header: FileHeader, bytes: &[u8], attrs: &[Attribute]) -> Result<ColumnarBlock> {
+        let bh = BlockHeader::from_bytes(bytes)?;
+        let mut block = ColumnarBlock::new(header);
+        block.set_decode(AttributeSet::new(attrs));
+        block.decompress_from_bytes(
+            &bytes[bh.encoded_len()..],
+            bh,
+            &mut zstd_safe::DCtx::create(),
+        )?;
+        Ok(block)
+    }
+
+    #[test]
+    fn test_selective_decode_matches_full() {
+        use Attribute::{Flags, Headers, Quality, Seq};
+        let (header, buffer) = selective_block();
+        let full = fields(&decode(header, &buffer).unwrap());
+        assert!(full.iter().any(|f| f.2[0].contains(&b'N')));
+        let sets: &[&[Attribute]] = &[
+            &[],
+            &[Seq],
+            &[Headers],
+            &[Quality],
+            &[Flags],
+            &[Seq, Quality],
+            &[Headers, Quality],
+            &[Seq, Headers, Flags],
+        ];
+        for &attrs in sets {
+            let set = AttributeSet::new(attrs);
+            let got = fields(&decode_only(header, &buffer, attrs).unwrap());
+            assert_eq!(got.len(), full.len());
+            let field_attr = [Seq, Seq, Headers, Headers, Quality, Quality];
+            for (g, f) in got.iter().zip(&full) {
+                assert_eq!(g.0, f.0, "{attrs:?}: lengths always decode");
+                let flag = if set.contains(Flags) { f.1 } else { None };
+                assert_eq!(g.1, flag, "{attrs:?}");
+                for (k, attr) in field_attr.into_iter().enumerate() {
+                    let want: &[u8] = if set.contains(attr) { &f.2[k] } else { &[] };
+                    assert_eq!(g.2[k], want, "{attrs:?} field {k}");
+                }
+            }
+        }
+    }
+
+    /// Directory entry offset of `attribute` (entries follow the 40-byte prefix in order).
+    fn entry_of(bh: &BlockHeader, attribute: Attribute) -> usize {
+        40 + 32 * bh.columns().position(|(a, _)| a == attribute).unwrap()
+    }
+
+    #[test]
+    fn test_unrequested_columns_are_not_checked() {
+        let (header, buffer) = selective_block();
+        let bh = BlockHeader::from_bytes(&buffer).unwrap();
+        for (attribute, col) in bh.columns() {
+            // corrupt bytes
+            let mut bad = buffer.clone();
+            bad[bh.encoded_len() + col.offset] ^= 0x01;
+            assert_eq!(
+                decode_only(header, &bad, &[]).is_ok(),
+                attribute != Attribute::SeqLen,
+                "{attribute:?}"
+            );
+            assert!(decode_only(header, &bad, &[attribute]).is_err());
+
+            // unknown codec
+            let mut bad = buffer.clone();
+            let entry = entry_of(&bh, attribute);
+            assert_eq!(bad[entry], attribute as u8);
+            bad[entry + 1] = 200;
+            super::super::block_header::reseal(&mut bad[..bh.encoded_len()]);
+            assert_eq!(
+                decode_only(header, &bad, &[]).is_ok(),
+                attribute != Attribute::SeqLen,
+                "{attribute:?}"
+            );
+            assert!(matches!(
+                decode_only(header, &bad, &[attribute]),
+                Err(Error::CbqError(CbqError::UnsupportedCodec { attribute: a, codec: 200 })) if a == attribute
+            ));
+        }
+
+        // `Seq` pulls in `NPos`
+        let npos = bh.get(Attribute::NPos).unwrap();
+        let mut bad = buffer.clone();
+        bad[bh.encoded_len() + npos.offset] ^= 0x01;
+        assert!(matches!(
+            decode_only(header, &bad, &[Attribute::Seq]),
+            Err(Error::CbqError(CbqError::ColumnChecksumMismatch(
+                Attribute::NPos
+            )))
+        ));
     }
 }

@@ -6,7 +6,8 @@ use zstd::zstd_safe;
 use crate::{
     BinseqRecord, ParallelProcessor, ParallelReader, Result,
     cbq::core::{
-        BlockHeader, BlockRange, ColumnarBlock, FileHeader, Index, IndexFooter, IndexHeader,
+        AttributeSet, BlockHeader, BlockRange, ColumnarBlock, FileHeader, Index, IndexFooter,
+        IndexHeader,
     },
     cbq::{DEFAULT_MAX_BLOCK_SIZE, INDEX_MAGIC},
     error::CbqError,
@@ -62,6 +63,11 @@ impl<R: io::Read> Reader<R> {
     /// Update the default quality score for this reader
     pub fn set_default_quality_score(&mut self, score: u8) {
         self.block.set_default_quality_score(score);
+    }
+
+    /// Decode only `attributes` (and their dependencies); see [`AttributeSet`].
+    pub fn set_decode(&mut self, attributes: AttributeSet) {
+        self.block.set_decode(attributes);
     }
 
     pub fn read_block(&mut self) -> Result<Option<BlockHeader>> {
@@ -181,6 +187,11 @@ impl MmapReader {
     /// Update the default quality score for this reader
     pub fn set_default_quality_score(&mut self, score: u8) {
         self.block.set_default_quality_score(score);
+    }
+
+    /// Decode only `attributes` (and their dependencies); see [`AttributeSet`].
+    pub fn set_decode(&mut self, attributes: AttributeSet) {
+        self.block.set_decode(attributes);
     }
 
     #[must_use]
@@ -357,6 +368,26 @@ mod tests {
     }
 
     const V1_FIXTURE_DIGEST: u64 = 16_703_204_984_403_897_397;
+
+    #[test]
+    fn test_v1_fixture_decodes_sequences_only() {
+        let mut full = MmapReader::new(TEST_CBQ_FILE).unwrap();
+        let mut seq = full.clone();
+        seq.set_decode(AttributeSet::new(&[crate::cbq::Attribute::Seq]));
+        let ranges: Vec<_> = full.index.iter_blocks().collect();
+        for range in ranges {
+            full.load_block(range).unwrap();
+            seq.load_block(range).unwrap();
+            let pairs = full
+                .block
+                .iter_records(range)
+                .zip(seq.block.iter_records(range));
+            for (f, s) in pairs {
+                assert_eq!((f.sseq(), f.xseq()), (s.sseq(), s.xseq()));
+                assert!(s.squal().is_empty() && s.sheader().is_empty());
+            }
+        }
+    }
 
     // ==================== MmapReader Basic Tests ====================
 
