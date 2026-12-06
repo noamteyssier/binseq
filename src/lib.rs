@@ -7,7 +7,8 @@
 //! The `binseq` library provides efficient APIs for working with the [BINSEQ](https://www.biorxiv.org/content/10.1101/2025.04.08.647863v2) file format family:
 //!
 //! - **[`cbq`]** — the recommended variant: columnar, block-compressed, lossless by default
-//! - **[`bq`]** and **[`vbq`]** — earlier variants, still fully supported
+//! - **[`bq`]** — fixed-length variant, still fully supported
+//! - **[`vbq`]** — earlier variable-length variant: reading is supported, writing is deprecated (use CBQ)
 //! - [`BinseqRecord`], [`BinseqReader`], and [`BinseqWriter`] — variant-agnostic record, reader, and writer abstractions
 //! - [`ParallelProcessor`] — parallel processing of records with arbitrary per-record logic
 //! - [`Policy`] — configurable handling of invalid nucleotides when encoding BQ/VBQ (CBQ stores `N` natively)

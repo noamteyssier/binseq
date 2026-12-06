@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+> **Upgrade readers first.** binseq 0.11 and earlier cannot open CBQ files written by 0.12 (they fail cleanly with `UnsupportedFileVersion`). 0.12 reads both v1 and v2 files but only writes v2; if a downstream tool still reads with 0.11, pin binseq 0.11 for the writer too.
+
 ### Changed
 
 - **CBQ format version 2** (`cbq::FILE_VERSION` and `cbq::BLOCK_VERSION` are now 2); version 1 files remain readable, new files are always version 2
@@ -18,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - it is variable-length on disk: use `encoded_len()`, not `size_of::<BlockHeader>()`;
   - `from_bytes` accepts a slice that may extend past the header;
   - columns are inspected with `get(Attribute)` / `columns()` (new `cbq::Column`).
+- **`compression_level` is no longer stored in the CBQ file header**: in v2 files its bytes are reserved (must be zero). Each zstd column records its level in the column entry instead (`cbq::Column::codec_param()`, informational; decoding never reads it). The level is a writer setting (`ColumnarBlockWriter::set_compression_level`, `BinseqWriterBuilder::compression_level`); `cbq::FileHeaderBuilder::compression_level` is removed, and `cbq::FileHeader::compression_level` is replaced by `v1_compression_level()` for v1 files.
+- The CBQ file header's reserved bytes now hold the writer string (see Added). The v2 index header carries an xxh3-64 checksum of the index.
+- **CBQ readers cap a file's `block_size` at 4 GiB by default** (`cbq::DEFAULT_MAX_BLOCK_SIZE`): larger files fail with `CbqError::BlockSizeExceedsLimit`; raise it with `MmapReader::with_max_block_size` / `Reader::with_max_block_size` (`u64::MAX` = unlimited). The writer has no cap. Each CBQ record now counts 8 bytes of overhead against `block_size`, so blocks of very short records hold slightly fewer records.
 - `ColumnarBlock::decompress_columns` and `ColumnarBlock::decompress_from_bytes` share one decoder; `read_from` now only reads the block's bytes.
 - **MSRV is now Rust 1.98** (for `core::fmt::NumBuffer`). The `itoa` dependency is removed: record indices are formatted with `u64::format_into`/`usize::format_into`.
 - CBQ records in files that store headers no longer format their record index on every record (it only stands in for missing headers): decode about 3% faster single-threaded.
@@ -37,10 +42,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cbq::Reader` buffers its input (1 MiB), so an unwrapped `File` or pipe reads as fast as one wrapped in a `BufReader`: 2x faster to read the stream (6 to 12 GB/s), and parallel decode at 16 threads goes from 3.1 to 4.1 GB/s on files with 128 KiB blocks. It may read past the end of the CBQ data.
 - **`BinseqReader::from_reader`**: opens a stream (stdin, a pipe, a socket), detecting the format from its magic bytes, as the new `BinseqReader::CbqStream` variant. Only CBQ can be read from a stream; BQ and VBQ return the new `FormatError::StreamUnsupported`.
 - `cbq::Reader::header()`, and `BinseqWriter::flush()` to make pushed records visible to a stream reader before `finish` (CBQ writes its current block early; no-op for VBQ).
-- Corruption checks on decode: block header and per-column checksums, decoded sizes checked against the block before allocating, and new `CbqError` variants (`UnknownAttribute`, `UnsupportedCodec`, `BlockHeaderChecksumMismatch`, `ColumnChecksumMismatch`, `ColumnLengthMismatch`, `MalformedBlock`).
+- Corruption checks on decode: block header, per-column and index checksums; decoded sizes checked against the block (and the reader's `block_size` limit) before allocating; index offsets bounds-checked. New `CbqError` variants: `UnsupportedCodec`, `BlockHeaderChecksumMismatch`, `ColumnChecksumMismatch`, `ColumnLengthMismatch`, `BlockSizeExceedsLimit`, `MalformedBlock`, `MalformedFileHeader`, `MalformedIndex`, `IndexChecksumMismatch`, `InvalidWriterString`, `Truncated`.
+- **Forward compatibility**: a CBQ reader skips block columns whose attribute it does not know (`cbq::BlockHeader::unknown_attributes()` lists them; the library never prints), so future attributes can be added without a format break. New attributes must be purely additive; anything else needs a new block version.
+- **Writer provenance**: CBQ files record the library that wrote them (`binseq-0.12.0`): `cbq::FileHeader::writer()` and a lenient `writer_version()` parser (`None` for v1 files). Together with `unknown_attributes()`, tools can warn "written by a newer binseq; some data was skipped".
+- **Selective column decoding**: `set_decode(cbq::AttributeSet)` on `cbq::MmapReader`, `cbq::Reader` and `ColumnarBlock` decodes only the requested attributes plus their dependencies (`SeqLen` always; `Seq` pulls in `NPos`). Columns that are not requested are not checksummed, decompressed or allocated, and their fields read as empty.
+- **Reproducible parallel writes**: with `ordered(true)`, `encode_fastx` output is byte-identical for any thread count (the `Auto` codec choice is made once from the read-ahead batch rather than per thread).
+- `cbq::Attribute::name()` / `cbq::Codec::name()` and `Display`, stable names for tools such as `bqtools info`.
+- A cargo-fuzz crate (`fuzz/`, not published) with targets for block headers, block decode, the stream reader and the name tokenizer.
+
+### Deprecated
+
+- **Writing VBQ**: `vbq::Writer`, `vbq::WriterBuilder` and `BinseqWriterBuilder::from_vbq_header` are deprecated (as is `BinseqWriterBuilder::new(Format::Vbq)` in the docs) and will be removed in a future release. Write CBQ instead; it supersedes VBQ in both size and speed. Reading VBQ files (`vbq::MmapReader`, `BinseqReader`) stays supported.
 
 ### Fixed
 
+- Ordered parallel ingest (CBQ and VBQ) wrote a thread's completed blocks ahead of the global writer's pending partial block, reordering records whenever a batch spanned blocks.
+- Crafted or corrupt CBQ files could panic or allocate without bound: NPos positions are now parsed and validated by binseq instead of `sucds` deserialization (same on-disk layout), and loading the index of a truncated file returns an error instead of underflowing.
 - A CBQ file with headers enabled in which every header in a block was empty could not be read back (panic).
 
 ## [0.11.0] 
