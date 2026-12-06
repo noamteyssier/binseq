@@ -302,6 +302,16 @@ pub enum CbqError {
         found: u64,
     },
 
+    /// The file's `block_size` exceeds the limit this reader allows
+    #[error(
+        "block_size {block_size} bytes exceeds this reader's limit of {limit} bytes; raise it with {setting}"
+    )]
+    BlockSizeExceedsLimit {
+        block_size: u64,
+        limit: u64,
+        setting: &'static str,
+    },
+
     /// A block is structurally invalid
     #[error("Malformed CBQ block: {0}")]
     MalformedBlock(&'static str),

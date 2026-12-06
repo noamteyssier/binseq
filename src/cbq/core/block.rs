@@ -17,6 +17,14 @@ use super::utils::{calculate_offsets, extension_read, resize_uninit, span};
 use super::{BlockHeader, BlockRange, Column, DEFAULT_COMPRESSION_LEVEL, FileHeader};
 use crate::SequencingRecord;
 
+/// Bytes each record counts against `block_size` beyond its configured size.
+const RECORD_OVERHEAD: usize = 8;
+
+/// Sum of untrusted lengths, `None` on overflow.
+fn checked_sum(values: &[u64]) -> Option<u64> {
+    values.iter().try_fold(0u64, |acc, &v| acc.checked_add(v))
+}
+
 /// A block of records where all data is stored in separate columns.
 #[derive(Clone, Default)]
 pub struct ColumnarBlock {
@@ -278,14 +286,20 @@ impl ColumnarBlock {
         self.current_size as f64 / self.header.block_size as f64
     }
 
-    pub(crate) fn can_fit(&self, record: &SequencingRecord<'_>) -> bool {
-        let configured_size = record.configured_size_cbq(
+    /// Bytes a record counts against `block_size`: its configured size plus a `u64` of
+    /// per-record overhead (its stored length), so a block's record count is bounded too.
+    /// [`decompress_from_bytes`](Self::decompress_from_bytes) relies on this accounting.
+    fn record_size(&self, record: &SequencingRecord<'_>) -> usize {
+        record.configured_size_cbq(
             self.header.is_paired(),
             self.header.has_flags(),
             self.header.has_headers(),
             self.header.has_qualities(),
-        );
-        self.current_size + configured_size <= self.header.block_size as usize
+        ) + RECORD_OVERHEAD
+    }
+
+    pub(crate) fn can_fit(&self, record: &SequencingRecord<'_>) -> bool {
+        self.current_size + self.record_size(record) <= self.header.block_size as usize
     }
 
     pub(crate) fn can_ingest(&self, other: &Self) -> bool {
@@ -294,12 +308,7 @@ impl ColumnarBlock {
 
     /// Ensure that the record can be pushed into the block
     fn validate_record(&self, record: &SequencingRecord) -> Result<()> {
-        let configured_size = record.configured_size_cbq(
-            self.header.is_paired(),
-            self.header.has_flags(),
-            self.header.has_headers(),
-            self.header.has_qualities(),
-        );
+        let configured_size = self.record_size(record);
 
         if !self.can_fit(record) {
             if configured_size > self.header.block_size as usize {
@@ -361,13 +370,7 @@ impl ColumnarBlock {
 
     pub fn push(&mut self, record: SequencingRecord) -> Result<()> {
         self.validate_record(&record)?;
-
-        let configured_size = record.configured_size_cbq(
-            self.header.is_paired(),
-            self.header.has_flags(),
-            self.header.has_headers(),
-            self.header.has_qualities(),
-        );
+        let configured_size = self.record_size(&record);
 
         self.add_sequence(&record)?;
         self.add_flag(&record)?;
@@ -699,6 +702,23 @@ impl ColumnarBlock {
         {
             return Err(CbqError::MalformedBlock("sequence count does not match records").into());
         }
+        // The writer's accounting (`record_size`) holds for every block it writes; checking it
+        // first bounds every allocation below by a small multiple of `block_size`. Version 1
+        // writers counted no per-record overhead, but every non-empty sequence takes a word.
+        let block_size = u128::from(self.header.block_size);
+        let (overhead, min_seq_bytes) = if header.version() == 1 {
+            (0, u128::from(header.num_sequences) * 8)
+        } else {
+            (RECORD_OVERHEAD as u128, 0)
+        };
+        let quals = u128::from(self.header.has_qualities()) * u128::from(header.nuclen);
+        let flags = u128::from(self.header.has_flags()) * 8;
+        let min_size = u128::from(header.num_records) * (overhead + flags)
+            + u128::from(header.nuclen).div_ceil(32) * 8
+            + quals;
+        if min_size > block_size || min_seq_bytes > block_size {
+            return Err(CbqError::MalformedBlock("block exceeds the file's block_size").into());
+        }
         self.nuclen = header.nuclen as usize;
         self.num_records = header.num_records as usize;
         self.num_sequences = header.num_sequences as usize;
@@ -716,7 +736,7 @@ impl ColumnarBlock {
                 cast_slice_mut(&mut self.l_seq),
                 dctx,
             )?;
-            if self.l_seq.iter().sum::<u64>() != header.nuclen {
+            if checked_sum(&self.l_seq) != Some(header.nuclen) {
                 return Err(
                     CbqError::MalformedBlock("sequence lengths do not sum to nuclen").into(),
                 );
@@ -731,6 +751,11 @@ impl ColumnarBlock {
 
         // N positions
         if let Some(col) = header.get(Attribute::NPos) {
+            // the Elias-Fano encoding of at most `nuclen` positions below `nuclen` is about
+            // `nuclen / 3` bytes plus a small constant
+            if col.raw_len > header.nuclen.saturating_add(4096) {
+                return Err(CbqError::MalformedBlock("N positions exceed the block").into());
+            }
             resize_uninit(&mut self.ef_bytes, col.raw_len as usize);
             Self::decode_column(bytes, Attribute::NPos, col, &mut self.ef_bytes, dctx)?;
             #[allow(clippy::redundant_closure_for_method_calls)]
@@ -812,7 +837,12 @@ impl ColumnarBlock {
                 cast_slice_mut(&mut self.l_headers),
                 dctx,
             )?;
-            names.raw_len = self.l_headers.iter().sum();
+            names.raw_len = checked_sum(&self.l_headers).unwrap_or(u64::MAX);
+            if names.raw_len > self.header.block_size {
+                return Err(
+                    CbqError::MalformedBlock("headers exceed the file's block_size").into(),
+                );
+            }
             resize_uninit(&mut self.headers, names.raw_len as usize);
             return Self::decode_column(bytes, Attribute::Headers, &names, &mut self.headers, dctx);
         }
@@ -825,6 +855,9 @@ impl ColumnarBlock {
                 found: col.raw_len,
             }
             .into());
+        }
+        if col.raw_len - lens_len as u64 > self.header.block_size {
+            return Err(CbqError::MalformedBlock("headers exceed the file's block_size").into());
         }
         if Self::column_codec(Attribute::Headers, &col)? == Codec::NameTok {
             let src = Self::column_bytes(bytes, Attribute::Headers, &col)?;
@@ -858,7 +891,7 @@ impl ColumnarBlock {
         cast_slice_mut(&mut self.l_headers).copy_from_slice(&self.headers[..lens_len]);
         self.headers.copy_within(lens_len.., 0);
         self.headers.truncate(col.raw_len as usize - lens_len);
-        if self.l_headers.iter().sum::<u64>() != self.headers.len() as u64 {
+        if checked_sum(&self.l_headers) != Some(self.headers.len() as u64) {
             return Err(
                 CbqError::MalformedBlock("header lengths do not match header bytes").into(),
             );
@@ -1285,8 +1318,8 @@ mod tests {
 
     #[test]
     fn test_push_block_full() {
-        // Block fits exactly one 8-byte-encoded record (32bp -> 1 word == 8 bytes)
-        let mut block = ColumnarBlock::new(unpaired_header(8));
+        // Block fits exactly one record (32bp -> 1 word == 8 bytes, plus 8 of overhead)
+        let mut block = ColumnarBlock::new(unpaired_header(16));
         let seq = vec![b'A'; 32];
         block
             .push(
@@ -1535,7 +1568,7 @@ mod tests {
 
     #[test]
     fn test_take_incomplete_cannot_ingest() {
-        let mut block = ColumnarBlock::new(unpaired_header(8));
+        let mut block = ColumnarBlock::new(unpaired_header(16));
         let seq = vec![b'A'; 32];
         block
             .push(
@@ -1546,7 +1579,7 @@ mod tests {
             )
             .unwrap();
 
-        let mut other = ColumnarBlock::new(unpaired_header(8));
+        let mut other = ColumnarBlock::new(unpaired_header(16));
         other
             .push(
                 SequencingRecordBuilder::default()
@@ -2256,5 +2289,101 @@ mod tests {
             super::super::block_header::reseal(&mut buffer[..bh.encoded_len()]);
             assert!(decode(block.header, &buffer).is_err(), "{raw_len}");
         }
+    }
+
+    // ==================== Decode-time size bounds ====================
+
+    /// Every block the writer produces passes the decoder's `block_size` bounds, including
+    /// records close to `block_size` and blocks of empty records.
+    #[test]
+    fn test_writer_blocks_pass_size_bounds() {
+        let block_size = 512;
+        let mut state = 7;
+        for config in 0..16u8 {
+            let [paired, headers, quals, flags] = [1, 2, 4, 8].map(|bit| config & bit != 0);
+            let header = FileHeaderBuilder::new()
+                .paired(paired)
+                .headers(headers)
+                .qualities(quals)
+                .flags(flags)
+                .block_size(block_size)
+                .build();
+            let mut block = ColumnarBlock::new(header);
+            let mut pushed = Vec::new();
+            let flush = |block: &mut ColumnarBlock, pushed: &mut Vec<Vec<u8>>| {
+                let mut buffer = Vec::new();
+                block
+                    .flush_to(&mut buffer, &mut zstd_safe::CCtx::create())
+                    .unwrap();
+                let decoded = decode(header, &buffer).unwrap();
+                let range = BlockRange::new(0, pushed.len() as u64);
+                let seqs: Vec<_> = decoded
+                    .iter_records(range)
+                    .map(|r| r.sseq().to_vec())
+                    .collect();
+                assert_eq!(&seqs, pushed, "config {config}");
+                pushed.clear();
+            };
+            for i in 0..600 {
+                // empty, short, and long records (up to all of block_size)
+                let len = match lcg(&mut state) % 4 {
+                    0 => 0,
+                    1 => lcg(&mut state) as usize % 500,
+                    _ => lcg(&mut state) as usize % 40,
+                };
+                let seq: Vec<u8> = (0..len)
+                    .map(|_| b"ACGTN"[lcg(&mut state) as usize % 5])
+                    .collect();
+                let qual = vec![b'I'; len];
+                let name = format!("r{i}");
+                let mut b = SequencingRecordBuilder::default()
+                    .s_seq(&seq)
+                    .s_header(name.as_bytes())
+                    .s_qual(&qual)
+                    .flag(i);
+                if paired {
+                    b = b.x_seq(&seq).x_header(name.as_bytes()).x_qual(&qual);
+                }
+                let record = b.build().unwrap();
+                if block.record_size(&record) > block_size {
+                    continue;
+                }
+                if !block.can_fit(&record) {
+                    flush(&mut block, &mut pushed);
+                }
+                block.push(record).unwrap();
+                pushed.push(seq);
+            }
+            flush(&mut block, &mut pushed);
+        }
+    }
+
+    /// Forged sizes fail before anything is allocated for them.
+    #[test]
+    fn test_forged_sizes_fail_fast() {
+        let start = std::time::Instant::now();
+        let (header, bh, buffer) = encoded_full_block();
+        assert!(bh.get(Attribute::NPos).is_some());
+        let forge = |at: usize, value: u64| {
+            let mut bad = buffer.clone();
+            bad[at..at + 8].copy_from_slice(&value.to_le_bytes());
+            super::super::block_header::reseal(&mut bad[..bh.encoded_len()]);
+            decode(header, &bad)
+        };
+        // every column's raw_len (bytes 16..24 of each 32-byte directory entry)
+        for entry in (40..bh.encoded_len()).step_by(32) {
+            assert!(forge(entry + 16, 1 << 40).is_err(), "entry {entry}");
+        }
+        // record count (with a matching sequence count) and nuclen
+        let mut bad = buffer.clone();
+        bad[8..16].copy_from_slice(&(1u64 << 40).to_le_bytes());
+        bad[16..24].copy_from_slice(&(2u64 << 40).to_le_bytes());
+        super::super::block_header::reseal(&mut bad[..bh.encoded_len()]);
+        assert!(matches!(
+            decode(header, &bad),
+            Err(Error::CbqError(CbqError::MalformedBlock(_)))
+        ));
+        assert!(forge(24, 1 << 40).is_err());
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
     }
 }

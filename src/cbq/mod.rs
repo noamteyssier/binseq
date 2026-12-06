@@ -111,5 +111,11 @@ pub const BLOCK_VERSION: u8 = 2;
 /// The default block size.
 pub const DEFAULT_BLOCK_SIZE: u64 = 1024 * 1024;
 
+/// The default limit readers place on a file's `block_size` (4 GiB), which bounds the
+/// memory decoding a block may take. Raise it with
+/// [`MmapReader::with_max_block_size`] or [`Reader::with_max_block_size`];
+/// `u64::MAX` removes it for trusted input. Writers have no limit.
+pub const DEFAULT_MAX_BLOCK_SIZE: u64 = 4 << 30;
+
 /// The default compression level.
 pub const DEFAULT_COMPRESSION_LEVEL: i32 = 0;

@@ -5,29 +5,55 @@ use zstd::zstd_safe;
 
 use crate::{
     BinseqRecord, ParallelProcessor, ParallelReader, Result,
-    cbq::INDEX_MAGIC,
     cbq::core::{
         BlockHeader, BlockRange, ColumnarBlock, FileHeader, Index, IndexFooter, IndexHeader,
     },
+    cbq::{DEFAULT_MAX_BLOCK_SIZE, INDEX_MAGIC},
     error::CbqError,
 };
+
+/// Rejects a file whose `block_size` exceeds the reader's `limit`, naming the `setting`
+/// that raises it.
+fn check_block_size(header: &FileHeader, limit: u64, setting: &'static str) -> Result<()> {
+    if header.block_size > limit {
+        return Err(CbqError::BlockSizeExceedsLimit {
+            block_size: header.block_size,
+            limit,
+            setting,
+        }
+        .into());
+    }
+    Ok(())
+}
 
 /// A reader for CBQ files operating on generic readers (streaming).
 pub struct Reader<R: io::Read> {
     inner: R,
     pub block: ColumnarBlock,
     iheader: Option<IndexHeader>,
+    /// Bytes consumed through the last complete block
+    pos: u64,
 }
 impl<R: io::Read> Reader<R> {
-    pub fn new(mut inner: R) -> Result<Self> {
+    /// Opens a stream, rejecting files whose `block_size` exceeds
+    /// [`DEFAULT_MAX_BLOCK_SIZE`](crate::cbq::DEFAULT_MAX_BLOCK_SIZE).
+    pub fn new(inner: R) -> Result<Self> {
+        Self::with_max_block_size(inner, DEFAULT_MAX_BLOCK_SIZE)
+    }
+
+    /// Opens a stream, rejecting files whose `block_size` exceeds `max_block_size` bytes
+    /// (which bounds the memory a block may take to decode). `u64::MAX` means unlimited.
+    pub fn with_max_block_size(mut inner: R, max_block_size: u64) -> Result<Self> {
         let mut header_buf = [0u8; size_of::<FileHeader>()];
         inner.read_exact(&mut header_buf)?;
         let header = FileHeader::from_bytes(&header_buf)?;
+        check_block_size(&header, max_block_size, "Reader::with_max_block_size")?;
 
         Ok(Self {
             inner,
             block: ColumnarBlock::new(header),
             iheader: None,
+            pos: header_buf.len() as u64,
         })
     }
 
@@ -72,6 +98,7 @@ impl<R: io::Read> Reader<R> {
 
         let header = BlockHeader::from_bytes(&header_buf)?;
         self.block.read_from(&mut self.inner, header)?;
+        self.pos += (header_len + header.block_len()) as u64;
 
         Ok(Some(header))
     }
@@ -88,7 +115,8 @@ impl<R: io::Read> Reader<R> {
             &mut io::Read::take(&mut self.inner, header.z_bytes),
             &mut z_index_buf,
         )?;
-        let index = header.decode(&z_index_buf, self.block.header.version, u64::MAX)?;
+        // block offsets (and so the index size) are bounded by the bytes before the index
+        let index = header.decode(&z_index_buf, self.block.header.version, self.pos)?;
 
         // Read the footer data from the reader
         self.inner.read_exact(&mut footer_buf)?;
@@ -120,13 +148,22 @@ impl Clone for MmapReader {
     }
 }
 impl MmapReader {
+    /// Opens a file, rejecting it if its `block_size` exceeds
+    /// [`DEFAULT_MAX_BLOCK_SIZE`](crate::cbq::DEFAULT_MAX_BLOCK_SIZE).
     pub fn new<P: AsRef<Path>>(path: P) -> Result<Self> {
+        Self::with_max_block_size(path, DEFAULT_MAX_BLOCK_SIZE)
+    }
+
+    /// Opens a file, rejecting it if its `block_size` exceeds `max_block_size` bytes
+    /// (which bounds the memory a block may take to decode). `u64::MAX` means unlimited.
+    pub fn with_max_block_size<P: AsRef<Path>>(path: P, max_block_size: u64) -> Result<Self> {
         let file = fs::File::open(path)?;
 
         // Load the mmap
         let inner = unsafe { Mmap::map(&file) }?;
 
         let header = FileHeader::from_bytes(&inner)?;
+        check_block_size(&header, max_block_size, "MmapReader::with_max_block_size")?;
         let index = Index::load(&inner, header.version)?;
 
         Ok(Self {
@@ -473,6 +510,40 @@ mod tests {
         let n = bad.len();
         bad[n - 16..n - 8].copy_from_slice(&u64::MAX.to_le_bytes());
         assert!(Index::load(&bad, 2).is_err());
+    }
+
+    #[test]
+    fn test_block_size_limit() {
+        // the v1 fixture, claiming a 6 GiB block_size (version 1 headers have no checksum)
+        let mut bytes = std::fs::read(TEST_CBQ_FILE).unwrap();
+        bytes[24..32].copy_from_slice(&(6u64 << 30).to_le_bytes());
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(&bytes).unwrap();
+
+        let err = MmapReader::new(file.path()).err().unwrap().to_string();
+        assert!(err.contains("MmapReader::with_max_block_size"), "{err}");
+        let err = Reader::new(bytes.as_slice()).err().unwrap().to_string();
+        assert!(err.contains("Reader::with_max_block_size"), "{err}");
+
+        let reader = MmapReader::with_max_block_size(file.path(), u64::MAX).unwrap();
+        let expected = MmapReader::new(TEST_CBQ_FILE).unwrap().num_records();
+        assert_eq!(reader.num_records(), expected);
+        let mut reader = Reader::with_max_block_size(bytes.as_slice(), 6 << 30).unwrap();
+        while reader.read_block().unwrap().is_some() {
+            reader.block.decompress_columns().unwrap();
+        }
+        assert!(reader.read_index().unwrap().is_some());
+    }
+
+    #[test]
+    fn test_stream_index_size_bounded() {
+        // an index claiming more bytes than precede it errors before decompressing
+        let mut bytes = make_small_cbq();
+        let footer = IndexFooter::from_bytes(&bytes[bytes.len() - 16..]).unwrap();
+        let header_start = bytes.len() - 16 - footer.bytes as usize - 32;
+        bytes[header_start + 8..header_start + 16].copy_from_slice(&(1u64 << 40).to_le_bytes());
+        let err = stream_all(&bytes).err().unwrap().to_string();
+        assert!(err.contains("invalid uncompressed size"), "{err}");
     }
 
     #[test]
