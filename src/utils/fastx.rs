@@ -110,6 +110,8 @@ impl<'a> FastxEncoderBuilder<'a> {
     }
 
     /// Set whether the output should be ordered as input (small perf cost, switch off for speed)
+    ///
+    /// Ordered output is also reproducible for any thread count; see [`run`](Self::run).
     #[must_use]
     pub fn ordered(mut self, ordered: bool) -> Self {
         self.ordered = ordered;
@@ -117,49 +119,75 @@ impl<'a> FastxEncoderBuilder<'a> {
     }
 
     /// Execute the FASTX encoding, consuming the builder
+    ///
+    /// With [`ordered(true)`](Self::ordered), the output is reproducible: the same input,
+    /// settings and binseq version (recorded in CBQ file headers) give byte-identical
+    /// files for any thread count. CBQ's [`CodecPolicy::Auto`](crate::cbq::CodecPolicy::Auto)
+    /// is decided once, from the first block's worth of input, for every thread.
     pub fn run(mut self) -> Result<()> {
-        let (r1, r2) = match self.input {
-            Some(FastxInput::Single(path)) => {
-                // build interleaved reader
-                let mut reader = ReaderBuilder::path(path)
-                    .build()
-                    .map_err(IntoBinseqError::into_binseq_error)?;
-                // Only probe for an extended length when the writer is configured
-                // as paired (i.e. the single input is interleaved); otherwise a
-                // second read's length would mark fixed-length formats as paired.
-                let (slen, xlen) = detect_seq_len(&mut reader, self.builder.paired)?;
-                self.builder = self.builder.slen(slen as u32).xlen(xlen as u32);
-                (reader, None)
-            }
-            Some(FastxInput::Stdin) => {
-                let mut reader = ReaderBuilder::stdin()
-                    .build()
-                    .map_err(IntoBinseqError::into_binseq_error)?;
-                // Only probe for an extended length when the writer is configured
-                // as paired (i.e. the single input is interleaved); otherwise a
-                // second read's length would mark fixed-length formats as paired.
-                let (slen, xlen) = detect_seq_len(&mut reader, self.builder.paired)?;
-                self.builder = self.builder.slen(slen as u32).xlen(xlen as u32);
-                (reader, None)
-            }
-            Some(FastxInput::Paired(path1, path2)) => {
-                // build interleaved reader
-                let mut reader1 = ReaderBuilder::path(path1)
-                    .build()
-                    .map_err(IntoBinseqError::into_binseq_error)?;
-                let mut reader2 = ReaderBuilder::path(path2)
-                    .build()
-                    .map_err(IntoBinseqError::into_binseq_error)?;
-                let (slen, _) = detect_seq_len(&mut reader1, false)?;
-                let (xlen, _) = detect_seq_len(&mut reader2, false)?;
-                self.builder = self.builder.slen(slen as u32).xlen(xlen as u32);
-                (reader1, Some(reader2))
-            }
+        let build =
+            |builder: ReaderBuilder| builder.build().map_err(IntoBinseqError::into_binseq_error);
+        let (mut r1, mut r2) = match self.input {
+            Some(FastxInput::Single(path)) => (build(ReaderBuilder::path(path))?, None),
+            Some(FastxInput::Stdin) => (build(ReaderBuilder::stdin())?, None),
+            Some(FastxInput::Paired(path1, path2)) => (
+                build(ReaderBuilder::path(path1))?,
+                Some(build(ReaderBuilder::path(path2))?),
+            ),
             None => return Err(WriteError::MissingInput.into()),
         };
 
-        let writer = self.builder.build(self.output)?;
+        // Read ahead the first batch of records, for lengths and codec decisions.
+        let mut s1 = peek(&mut r1)?;
+        let mut s2 = r2.as_mut().map(peek).transpose()?;
+        let (slen, xlen) = match &s2 {
+            Some(s2) => (seq_len(&s1, 0)?, seq_len(s2, 0)?),
+            // Only probe for an extended length when the writer is configured
+            // as paired (i.e. the single input is interleaved); otherwise a
+            // second read's length would mark fixed-length formats as paired.
+            None if self.builder.paired => (seq_len(&s1, 0)?, seq_len(&s1, 1)?),
+            None => (seq_len(&s1, 0)?, 0),
+        };
+        self.builder = self.builder.slen(slen as u32).xlen(xlen as u32);
+
+        let mut writer = self.builder.build(self.output)?;
         let paired = writer.is_paired();
+        if let BinseqWriter::Cbq(w) = &mut writer {
+            let mut it1 = s1.iter();
+            let mut it2 = s2.as_ref().map(|s2| s2.iter());
+            while let Some(rec1) = it1.next() {
+                let rec1 = rec1.map_err(IntoBinseqError::into_binseq_error)?;
+                let rec2 = match &mut it2 {
+                    Some(it2) => it2.next(),
+                    None if paired => it1.next(),
+                    None => None,
+                }
+                .transpose()
+                .map_err(IntoBinseqError::into_binseq_error)?;
+                if paired && rec2.is_none() {
+                    break;
+                }
+                let (sseq, xseq) = (rec1.seq(), rec2.as_ref().map(Record::seq));
+                let record = SequencingRecordBuilder::default()
+                    .s_header(rec1.id())
+                    .s_seq(&sseq)
+                    .opt_s_qual(rec1.qual())
+                    .opt_x_header(rec2.as_ref().map(Record::id))
+                    .opt_x_seq(xseq.as_deref())
+                    .opt_x_qual(rec2.as_ref().and_then(Record::qual))
+                    .build()?;
+                if !w.push_sample(record)? {
+                    break;
+                }
+            }
+            w.settle_codec_policies()?;
+        }
+        r1.reload(&mut s1)
+            .map_err(IntoBinseqError::into_binseq_error)?;
+        if let (Some(r2), Some(s2)) = (r2.as_mut(), s2.as_mut()) {
+            r2.reload(s2).map_err(IntoBinseqError::into_binseq_error)?;
+        }
+
         let mut encoder = Encoder::new(writer, self.ordered)?;
         match (paired, r2) {
             (true, Some(r2)) => r1.process_parallel_paired(r2, &mut encoder, self.threads),
@@ -173,34 +201,22 @@ impl<'a> FastxEncoderBuilder<'a> {
     }
 }
 
-fn detect_seq_len(
-    reader: &mut fastx::Reader<BoxedRead>,
-    interleaved: bool,
-) -> Result<(usize, usize)> {
-    // Initialize the record set
+/// Fills a record set with the reader's first batch; give it back with `reload`.
+fn peek(reader: &mut fastx::Reader<BoxedRead>) -> Result<fastx::RecordSet> {
     let mut rset = reader.new_record_set();
     rset.fill(reader)
         .map_err(IntoBinseqError::into_binseq_error)?;
+    Ok(rset)
+}
 
-    let (slen, xlen) = {
-        let mut rset_iter = rset.iter();
-        let mut next_len = || -> Result<usize> {
-            let rec = rset_iter
-                .next()
-                .ok_or(WriteError::EmptyFastxFile)?
-                .map_err(IntoBinseqError::into_binseq_error)?;
-            Ok(rec.seq().len())
-        };
-
-        let slen = next_len()?;
-        let xlen = if interleaved { next_len()? } else { 0 };
-        (slen, xlen)
-    };
-
-    reader
-        .reload(&mut rset)
+/// The sequence length of the `n`th record in `rset`.
+fn seq_len(rset: &fastx::RecordSet, n: usize) -> Result<usize> {
+    let rec = rset
+        .iter()
+        .nth(n)
+        .ok_or(WriteError::EmptyFastxFile)?
         .map_err(IntoBinseqError::into_binseq_error)?;
-    Ok((slen, xlen))
+    Ok(rec.seq().len())
 }
 
 /// Parallel encoder implementing `paraseq`'s processor traits
@@ -460,6 +476,111 @@ mod tests {
         for (i, (idx, header)) in results.iter().enumerate() {
             assert_eq!(*idx, i as u64);
             assert_eq!(header, &format!("read_{i:06}"));
+        }
+    }
+
+    /// A FASTQ whose qualities alternate every 1024 records (a paraseq batch) between a
+    /// binned regime, where `Auto` picks phrase, and a uniform one, where it picks zstd:
+    /// per-thread `Auto` trials would make the codec mix depend on scheduling.
+    fn alternating_fastq(n_records: usize, seed: u64) -> String {
+        use std::fmt::Write as _;
+        let mut state = seed;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            state >> 33
+        };
+        let mut out = String::new();
+        for i in 0..n_records {
+            let seq: String = (0..100)
+                .map(|_| b"ACGT"[next() as usize % 4] as char)
+                .collect();
+            let qual: String = (0..100)
+                .map(|_| match ((i / 1024) % 2, next() % 100) {
+                    (0, 0..=84) => 'F',
+                    (0, 85..=94) => ':',
+                    (0, _) => '#',
+                    (_, q) => (b'!' + (q % 40) as u8) as char,
+                })
+                .collect();
+            let _ = writeln!(out, "@read_{i:06}:{seed}\n{seq}\n+\n{qual}");
+        }
+        out
+    }
+
+    /// Ordered output (CBQ single and paired, VBQ) is byte-identical for 1, 2 and 8 threads, keeps
+    /// input order across many small blocks, and codes quality as decided up front.
+    #[test]
+    fn test_ordered_output_is_thread_count_independent() {
+        use crate::cbq::{Attribute, Codec, Reader};
+        use crate::{BinseqReader, ParallelReader as DecodeReader};
+
+        const N_RECORDS: usize = 20_000;
+        let dir = tempfile::tempdir().unwrap();
+        let (r1, r2) = (dir.path().join("r1.fq"), dir.path().join("r2.fq"));
+        std::fs::write(&r1, alternating_fastq(N_RECORDS, 1)).unwrap();
+        std::fs::write(&r2, alternating_fastq(N_RECORDS, 2)).unwrap();
+
+        let encode = |format: Format, paired: bool, threads: usize| {
+            let mut out = Vec::new();
+            let encoder = BinseqWriterBuilder::new(format)
+                .quality(true)
+                .headers(true)
+                .block_size(32 * 1024)
+                .encode_fastx(&mut out);
+            if paired {
+                encoder.input_paired(&r1, &r2)
+            } else {
+                encoder.input(&r1)
+            }
+            .threads(threads)
+            .ordered(true)
+            .run()
+            .unwrap();
+            out
+        };
+
+        for (format, paired) in [
+            (Format::Cbq, false),
+            (Format::Cbq, true),
+            (Format::Vbq, false),
+        ] {
+            let reference = encode(format, paired, 1);
+            for threads in [2, 8] {
+                assert!(
+                    encode(format, paired, threads) == reference,
+                    "{format:?} paired={paired} threads={threads}"
+                );
+            }
+
+            if format == Format::Cbq {
+                // the first batch is binned, so every block (uniform ones too) is phrase-coded
+                let mut reader = Reader::new(Cursor::new(&reference)).unwrap();
+                let mut n_blocks = 0;
+                while let Some(bh) = reader.read_block().unwrap() {
+                    let codec = bh.get(Attribute::Quality).unwrap().codec().unwrap();
+                    assert_eq!(codec, Codec::Phrase);
+                    n_blocks += 1;
+                }
+                assert!(n_blocks > 50, "{n_blocks} blocks");
+            }
+
+            let path = dir.path().join(format!("out{}", format.extension()));
+            std::fs::write(&path, &reference).unwrap();
+            let processor = HeaderCollector::default();
+            let headers = processor.headers.clone();
+            BinseqReader::new(&path)
+                .unwrap()
+                .process_parallel(processor, 1)
+                .unwrap();
+            let mut results = headers.lock().clone();
+            results.sort();
+            assert_eq!(results.len(), N_RECORDS);
+            for (i, (idx, header)) in results.iter().enumerate() {
+                assert_eq!(*idx, i as u64);
+                assert_eq!(header, &format!("read_{i:06}:1"));
+            }
         }
     }
 }

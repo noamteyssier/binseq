@@ -279,10 +279,6 @@ pub enum CbqError {
     #[error("Unable to cast bytes to Index - likely an alignment error")]
     IndexCastingError,
 
-    /// A block names an attribute this library does not know
-    #[error("Unknown CBQ column attribute id {0}")]
-    UnknownAttribute(u8),
-
     /// A column uses a codec this library does not support
     #[error("Unsupported codec id {codec} for CBQ column {attribute:?}")]
     UnsupportedCodec {
@@ -306,9 +302,35 @@ pub enum CbqError {
         found: u64,
     },
 
+    /// The file's `block_size` exceeds the limit this reader allows
+    #[error(
+        "block_size {block_size} bytes exceeds this reader's limit of {limit} bytes; raise it with {setting}"
+    )]
+    BlockSizeExceedsLimit {
+        block_size: u64,
+        limit: u64,
+        setting: &'static str,
+    },
+
     /// A block is structurally invalid
     #[error("Malformed CBQ block: {0}")]
     MalformedBlock(&'static str),
+
+    /// The file header is structurally invalid
+    #[error("Malformed CBQ file header: {0}")]
+    MalformedFileHeader(&'static str),
+
+    /// The embedded index is structurally invalid
+    #[error("Malformed CBQ index: {0}")]
+    MalformedIndex(&'static str),
+
+    /// The index's stored checksum does not match its compressed bytes
+    #[error("CBQ index checksum mismatch (corrupt file)")]
+    IndexChecksumMismatch,
+
+    /// A writer string cannot be recorded in the file header
+    #[error("Invalid CBQ writer string: {0}")]
+    InvalidWriterString(&'static str),
 }
 
 #[derive(thiserror::Error, Debug)]

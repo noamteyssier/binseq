@@ -56,6 +56,83 @@ impl Attribute {
     pub(crate) fn from_u8(id: u8) -> Option<Self> {
         Self::ALL.get(id as usize).copied()
     }
+
+    /// Stable lowercase name, also used by [`Display`](std::fmt::Display).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::SeqLen => "seq_len",
+            Self::Seq => "seq",
+            Self::NPos => "npos",
+            Self::Flags => "flags",
+            Self::Headers => "headers",
+            Self::Quality => "quality",
+        }
+    }
+}
+
+impl std::fmt::Display for Attribute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// The attributes a reader decodes (by default all of them).
+///
+/// Columns outside the set are neither checksummed, decompressed nor allocated, so an
+/// unknown codec or corrupt bytes in one is not an error. Requesting an attribute also
+/// decodes what it depends on:
+///
+/// - `SeqLen` is always decoded: every record's spans (and [`slen`](crate::BinseqRecord::slen))
+///   come from it, and it validates the block's `nuclen`.
+/// - `Seq` pulls in `NPos`, so `N`s are restored.
+/// - `Headers` (any codec, including [`Codec::NameTok`]) and `Quality` need only the record
+///   counts and `nuclen` of the block header and the paired flag of the file header, which are
+///   always read.
+///
+/// Fields of an attribute that was not decoded read as empty: `sseq`/`xseq`, `squal`/`xqual`
+/// and `sheader`/`xheader` return empty slices (not the default quality score or the record
+/// index used when the file lacks the attribute), and `flag` returns `None`.
+/// [`has_quality`](crate::BinseqRecord::has_quality) still reports the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttributeSet(u8);
+
+impl AttributeSet {
+    /// Every attribute.
+    pub const ALL: Self = Self((1 << Attribute::COUNT) - 1);
+
+    /// The set of `attributes` (their dependencies are added when decoding).
+    #[must_use]
+    pub const fn new(attributes: &[Attribute]) -> Self {
+        let mut bits = 0;
+        let mut i = 0;
+        while i < attributes.len() {
+            bits |= 1 << attributes[i] as u8;
+            i += 1;
+        }
+        Self(bits)
+    }
+
+    /// Whether `attribute` is in the set.
+    #[must_use]
+    pub const fn contains(self, attribute: Attribute) -> bool {
+        self.0 & (1 << attribute as u8) != 0
+    }
+
+    /// This set plus the attributes its members depend on.
+    pub(crate) fn with_dependencies(self) -> Self {
+        let mut bits = self.0 | 1 << Attribute::SeqLen as u8;
+        if self.contains(Attribute::Seq) {
+            bits |= 1 << Attribute::NPos as u8;
+        }
+        Self(bits)
+    }
+}
+
+impl Default for AttributeSet {
+    fn default() -> Self {
+        Self::ALL
+    }
 }
 
 /// A column codec: how the bytes of a column are read.
@@ -67,6 +144,12 @@ pub enum Codec {
     Stored = 0,
     /// One or more concatenated zstd frames.
     Zstd = 1,
+    /// One self-describing [`phrase_codec`] buffer (phrase or trie method). `Quality` only.
+    Phrase = 2,
+    /// Names split into typed columns, each coded on its own (see `header_codec`).
+    /// Stands in for the whole `Headers` raw layout: the lengths are implied by the
+    /// tokens. `Headers` only.
+    NameTok = 3,
 }
 
 impl Codec {
@@ -74,7 +157,87 @@ impl Codec {
         match id {
             0 => Some(Self::Stored),
             1 => Some(Self::Zstd),
+            2 => Some(Self::Phrase),
+            3 => Some(Self::NameTok),
             _ => None,
+        }
+    }
+
+    /// Whether this codec may store `attribute` (checked by writers and readers alike).
+    #[must_use]
+    pub fn is_valid_for(self, attribute: Attribute) -> bool {
+        match self {
+            Self::Stored | Self::Zstd => true,
+            Self::Phrase => attribute == Attribute::Quality,
+            Self::NameTok => attribute == Attribute::Headers,
+        }
+    }
+
+    /// Stable lowercase name, also used by [`Display`](std::fmt::Display).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Stored => "stored",
+            Self::Zstd => "zstd",
+            Self::Phrase => "phrase",
+            Self::NameTok => "name_tok",
+        }
+    }
+}
+
+impl std::fmt::Display for Codec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// How a writer chooses the codec of an attribute's column. Writer-only: never stored on
+/// disk, since every column records the codec it was written with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CodecPolicy {
+    /// Always this codec (still [`Codec::Stored`] in a block it would not shrink).
+    /// `Fixed(Codec::Phrase)` lets the phrase codec pick its method on the first block.
+    /// `Fixed(Codec::NameTok)` falls back to zstd in a block whose names do not tokenize.
+    Fixed(Codec),
+    /// [`Codec::Phrase`] with a fixed method, e.g. [`PhraseMethod::Trie`] for its faster
+    /// decode where it is slightly larger. `Quality` only.
+    Phrase(PhraseMethod),
+    /// The smallest of the codecs valid for the attribute, trialled on the writer's first
+    /// block and kept for its later blocks. Only `Quality` has more than one candidate
+    /// (zstd and phrase); every other attribute uses zstd. [`Codec::NameTok`] is opt-in
+    /// (`Fixed`) for now: it is smaller than zstd but slower to decode.
+    #[default]
+    Auto,
+}
+
+impl CodecPolicy {
+    /// The codec this policy always writes, if it fixes one.
+    pub(crate) fn fixed_codec(self) -> Option<Codec> {
+        match self {
+            Self::Fixed(codec) => Some(codec),
+            Self::Phrase(_) => Some(Codec::Phrase),
+            Self::Auto => None,
+        }
+    }
+}
+
+/// A method of the phrase codec ([`Codec::Phrase`]). The method is recorded in the
+/// column's own bytes, so it is a writer choice only and readers decode either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PhraseMethod {
+    /// The phrase method: fastest encoder, smallest output on binned qualities.
+    Phrase,
+    /// The trie method: fastest decoder; often smaller on full-resolution and long reads.
+    Trie,
+}
+
+impl From<PhraseMethod> for phrase_codec::Mode {
+    fn from(method: PhraseMethod) -> Self {
+        match method {
+            PhraseMethod::Phrase => Self::Phrase,
+            PhraseMethod::Trie => Self::Trie,
         }
     }
 }
@@ -111,7 +274,69 @@ pub(crate) fn encode_into(
     }
 }
 
-/// Decodes `src` into exactly `dst.len()` bytes.
+/// Appends `data` to `dst` as one phrase-codec buffer coded with `mode`, or stored if it
+/// does not shrink. Returns the codec and the method used ([`Mode::Phrase`] or
+/// [`Mode::Trie`]; `None` when stored).
+///
+/// [`Mode::Phrase`]: phrase_codec::Mode::Phrase
+/// [`Mode::Trie`]: phrase_codec::Mode::Trie
+pub(crate) fn phrase_encode_into(
+    dst: &mut Vec<u8>,
+    data: &[u8],
+    mode: phrase_codec::Mode,
+) -> (Codec, Option<phrase_codec::Mode>) {
+    let start = dst.len();
+    let opts = phrase_codec::Options {
+        mode,
+        ..Default::default()
+    };
+    phrase_codec::encode_with(data, &opts, dst);
+    // the buffer's first byte names its method (0 stored, 1 phrase, 2 trie)
+    let method = match dst[start] {
+        1 => phrase_codec::Mode::Phrase,
+        2 => phrase_codec::Mode::Trie,
+        _ => {
+            dst.truncate(start);
+            dst.extend_from_slice(data);
+            return (Codec::Stored, None);
+        }
+    };
+    if dst.len() - start < data.len() {
+        (Codec::Phrase, Some(method))
+    } else {
+        dst.truncate(start);
+        dst.extend_from_slice(data);
+        (Codec::Stored, None)
+    }
+}
+
+/// Decodes the phrase-codec buffer `src` into `dst`, replacing its contents with exactly
+/// `expected` bytes. The declared length is checked before anything is allocated.
+pub(crate) fn phrase_decode_into(
+    src: &[u8],
+    dst: &mut Vec<u8>,
+    expected: usize,
+    decoder: &mut phrase_codec::Decoder,
+) -> Result<()> {
+    let mismatch = |found: usize| CbqError::ColumnLengthMismatch {
+        attribute: Attribute::Quality,
+        expected: expected as u64,
+        found: found as u64,
+    };
+    let declared = phrase_codec::decoded_len(src).map_err(io::Error::other)?;
+    if declared != expected {
+        return Err(mismatch(declared).into());
+    }
+    dst.clear();
+    decoder.decode(src, dst).map_err(io::Error::other)?;
+    if dst.len() != expected {
+        return Err(mismatch(dst.len()).into());
+    }
+    Ok(())
+}
+
+/// Decodes `src` into exactly `dst.len()` bytes. [`Codec::Phrase`] and
+/// [`Codec::NameTok`] decode straight into a `Vec` through their own paths.
 pub(crate) fn decode_into(
     attribute: Attribute,
     codec: Codec,
@@ -129,6 +354,13 @@ pub(crate) fn decode_into(
         Codec::Zstd => dctx
             .decompress(dst, src)
             .map_err(|e| io::Error::other(zstd_safe::get_error_name(e)))?,
+        Codec::Phrase | Codec::NameTok => {
+            return Err(CbqError::UnsupportedCodec {
+                attribute,
+                codec: codec as u8,
+            }
+            .into());
+        }
     };
     if written != dst.len() {
         return Err(CbqError::ColumnLengthMismatch {
@@ -139,4 +371,63 @@ pub(crate) fn decode_into(
         .into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Names are a display contract for tools like `bqtools info`: don't change them.
+    #[test]
+    fn display_names() {
+        let attrs: Vec<String> = Attribute::ALL.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            attrs,
+            ["seq_len", "seq", "npos", "flags", "headers", "quality"]
+        );
+        let codecs: Vec<String> = (0..=3)
+            .map(|id| Codec::from_u8(id).unwrap().to_string())
+            .collect();
+        assert_eq!(codecs, ["stored", "zstd", "phrase", "name_tok"]);
+    }
+
+    /// A tiny binned quality string: long runs so both methods shrink it.
+    const INPUT: &[u8] = b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
+
+    /// Encodes `INPUT` with `method`, asserts the exact bytes, and decodes the hard-coded
+    /// bytes back through binseq. Fails if phrase-codec changes codec ID 2's layout.
+    fn golden(method: PhraseMethod, expected: &[u8]) {
+        let mut enc = Vec::new();
+        let (codec, used) = phrase_encode_into(&mut enc, INPUT, method.into());
+        assert_eq!(codec, Codec::Phrase);
+        assert_eq!(used, Some(method.into()));
+        assert_eq!(enc, expected);
+
+        let mut dec = Vec::new();
+        let mut decoder = phrase_codec::Decoder::default();
+        phrase_decode_into(expected, &mut dec, INPUT.len(), &mut decoder).unwrap();
+        assert_eq!(dec, INPUT);
+    }
+
+    #[test]
+    fn test_phrase_golden_bytes() {
+        golden(
+            PhraseMethod::Phrase,
+            &[
+                0x01, 0x61, 0x01, 0x2c, 0x3a, 0x46, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x03, 0x23, 0x00,
+                0x00, 0x01, 0x49, 0x92, 0x04, 0x10, 0x0c, 0x0e, 0x00, 0x00, 0x00, 0x10, 0x00,
+            ],
+        );
+    }
+
+    #[test]
+    fn test_trie_golden_bytes() {
+        golden(
+            PhraseMethod::Trie,
+            &[
+                0x02, 0x61, 0x02, 0x2c, 0x3a, 0x46, 0x00, 0x04, 0x30, 0x01, 0x32, 0xff, 0xff, 0xff,
+                0xff, 0xfd, 0xff, 0xff, 0xff, 0xf2, 0xff, 0xff, 0xff, 0x0f,
+            ],
+        );
+    }
 }

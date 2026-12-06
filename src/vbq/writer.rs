@@ -323,6 +323,11 @@ impl<W: Write> Writer<W> {
             return Err(WriteError::IncompatibleHeaders(self.header, other.header).into());
         }
 
+        // Our partial block holds earlier records than other's complete blocks
+        if !other.ranges.is_empty() && self.cblock.pos > 0 {
+            self.flush_block()?;
+        }
+
         // Write complete blocks from other directly
         // and clear the other (mimics reading)
         {

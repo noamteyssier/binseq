@@ -1,4 +1,7 @@
+use std::io::Read;
+
 use bytemuck::{Pod, Zeroable};
+use xxhash_rust::xxh3::xxh3_64;
 use zstd::stream::copy_encode;
 
 use crate::{Result, error::CbqError};
@@ -7,7 +10,8 @@ use super::{BlockHeader, FileHeader, INDEX_MAGIC};
 
 /// The header for a compressed index.
 ///
-/// This is stored identically in memory and on disk.
+/// On disk (little-endian): `magic "CBQINDEX" | u_bytes u64 | z_bytes u64`, followed in
+/// file version 2 by `checksum u64` (xxh3-64 of the compressed index bytes).
 #[derive(Debug, Clone, Copy, Zeroable, Pod)]
 #[repr(C)]
 pub struct IndexHeader {
@@ -19,29 +23,85 @@ pub struct IndexHeader {
 
     /// Number of bytes in the compressed index
     pub(crate) z_bytes: u64,
+
+    /// xxh3-64 of the compressed index (file version 2 only; 0 in version 1)
+    pub(crate) checksum: u64,
 }
 impl IndexHeader {
-    /// Creates a new index header
+    /// Size of the version 1 header, enough to recognize the magic of either version.
+    pub(crate) const V1_LEN: usize = 24;
+
+    /// Creates a new index header for the compressed index `z_index`
     #[must_use]
-    pub fn new(u_bytes: u64, z_bytes: u64) -> Self {
+    pub fn new(u_bytes: u64, z_index: &[u8]) -> Self {
         Self {
             magic: *INDEX_MAGIC,
             u_bytes,
-            z_bytes,
+            z_bytes: z_index.len() as u64,
+            checksum: xxh3_64(z_index),
         }
     }
 
+    /// Size of the serialized header in a file of the given version
     #[must_use]
-    pub fn as_bytes(&self) -> &[u8] {
-        bytemuck::bytes_of(self)
+    pub fn encoded_len(version: u8) -> usize {
+        if version >= 2 {
+            size_of::<Self>()
+        } else {
+            Self::V1_LEN
+        }
     }
 
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let header: Self = *bytemuck::from_bytes(bytes);
+    /// The serialized header for a file of the given version
+    #[must_use]
+    pub fn to_bytes(&self, version: u8) -> &[u8] {
+        &bytemuck::bytes_of(self)[..Self::encoded_len(version)]
+    }
+
+    /// Parses a header for a file of the given version from the start of `bytes`
+    pub fn from_bytes(bytes: &[u8], version: u8) -> Result<Self> {
+        let len = Self::encoded_len(version);
+        let bytes = bytes
+            .get(..len)
+            .ok_or(CbqError::MalformedIndex("truncated index header"))?;
+        let mut header = Self::zeroed();
+        bytemuck::bytes_of_mut(&mut header)[..len].copy_from_slice(bytes);
         if header.magic != *INDEX_MAGIC {
             return Err(CbqError::InvalidIndexHeaderMagic.into());
         }
         Ok(header)
+    }
+
+    /// Verifies and decompresses the index stored in `z_index`, requiring every block
+    /// offset to lie in `FileHeader..data_end` (the start of the index header).
+    pub(crate) fn decode(&self, z_index: &[u8], version: u8, data_end: u64) -> Result<Index> {
+        let malformed = |msg| CbqError::MalformedIndex(msg);
+        if z_index.len() as u64 != self.z_bytes {
+            return Err(malformed("compressed size mismatch").into());
+        }
+        if !cfg!(fuzzing) && version >= 2 && xxh3_64(z_index) != self.checksum {
+            return Err(CbqError::IndexChecksumMismatch.into());
+        }
+        // each 16-byte range points at a distinct block, which is larger than 16 bytes
+        if !self.u_bytes.is_multiple_of(16) || self.u_bytes > data_end {
+            return Err(malformed("invalid uncompressed size").into());
+        }
+        let mut bytes = Vec::new();
+        zstd::stream::read::Decoder::new(z_index)?
+            .take(self.u_bytes + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != self.u_bytes {
+            return Err(malformed("uncompressed size mismatch").into());
+        }
+        let index = Index::from_bytes(&bytes)?;
+        let mut min = size_of::<FileHeader>() as u64;
+        for range in &index.ranges {
+            if range.offset < min || range.offset >= data_end {
+                return Err(malformed("block offset out of order or out of bounds").into());
+            }
+            min = range.offset + 1;
+        }
+        Ok(index)
     }
 }
 
@@ -71,8 +131,12 @@ impl IndexFooter {
     pub fn as_bytes(&self) -> &[u8] {
         bytemuck::bytes_of(self)
     }
+    /// Parses a footer from the start of `bytes`
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let footer: Self = *bytemuck::from_bytes(bytes);
+        let bytes = bytes
+            .get(..size_of::<Self>())
+            .ok_or(CbqError::MalformedIndex("truncated index footer"))?;
+        let footer: Self = bytemuck::pod_read_unaligned(bytes);
         if footer.magic != *INDEX_MAGIC {
             return Err(CbqError::InvalidIndexFooterMagic.into());
         }
@@ -109,18 +173,35 @@ impl Index {
 
     /// Builds the index from a byte slice
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        // A zero-record CBQ has an empty index whose decompressed buffer has
-        // a dangling pointer, which fails `try_cast_slice`'s alignment check.
-        if bytes.is_empty() {
-            return Ok(Self {
-                ranges: Vec::default(),
-            });
+        let (ranges, rest) = bytes.as_chunks::<16>();
+        if !rest.is_empty() {
+            return Err(CbqError::IndexCastingError.into());
         }
-        let ranges = match bytemuck::try_cast_slice(bytes) {
-            Ok(ranges) => ranges.to_vec(),
-            Err(_) => return Err(CbqError::IndexCastingError.into()),
-        };
+        let ranges = ranges
+            .iter()
+            .map(|r| bytemuck::pod_read_unaligned(r))
+            .collect();
         Ok(Self { ranges })
+    }
+
+    /// Loads the index of a whole CBQ file of the given version from its tail.
+    pub fn load(file: &[u8], version: u8) -> Result<Self> {
+        let truncated = || CbqError::MalformedIndex("truncated file or index");
+        let footer_start = file
+            .len()
+            .checked_sub(size_of::<IndexFooter>())
+            .ok_or_else(truncated)?;
+        let footer = IndexFooter::from_bytes(&file[footer_start..])?;
+        let z_start = usize::try_from(footer.bytes)
+            .ok()
+            .and_then(|z| footer_start.checked_sub(z))
+            .ok_or_else(truncated)?;
+        let header_start = z_start
+            .checked_sub(IndexHeader::encoded_len(version))
+            .filter(|&start| start >= size_of::<FileHeader>())
+            .ok_or_else(truncated)?;
+        let header = IndexHeader::from_bytes(&file[header_start..], version)?;
+        header.decode(&file[z_start..footer_start], version, header_start as u64)
     }
 
     /// Returns the size of the index in bytes
@@ -195,5 +276,33 @@ impl BlockRange {
             offset,
             cumulative_records,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pins the version 2 index header layout.
+    #[test]
+    fn test_v2_index_header_golden_bytes() {
+        let header = IndexHeader::new(32, b"zz");
+        let mut expected = b"CBQINDEX".to_vec();
+        expected.extend_from_slice(&32u64.to_le_bytes());
+        expected.extend_from_slice(&2u64.to_le_bytes());
+        expected.extend_from_slice(&xxh3_64(b"zz").to_le_bytes());
+        assert_eq!(header.to_bytes(2), expected);
+        assert_eq!(header.to_bytes(1), &expected[..24]);
+        assert_eq!(
+            IndexHeader::from_bytes(&expected, 2).unwrap().checksum,
+            xxh3_64(b"zz")
+        );
+        assert!(IndexHeader::from_bytes(&expected[..31], 2).is_err());
+        assert_eq!(
+            IndexHeader::from_bytes(&expected[..24], 1)
+                .unwrap()
+                .checksum,
+            0
+        );
     }
 }

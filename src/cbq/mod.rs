@@ -29,7 +29,10 @@
 //! [`BlockHeader`](crate::cbq::BlockHeader) with block metadata followed by a
 //! [`ColumnarBlock`](crate::cbq::ColumnarBlock) of data. The
 //! [`IndexHeader`](crate::cbq::IndexHeader) and [`IndexFooter`](crate::cbq::IndexFooter)
-//! locate the index for memory-mapped reading.
+//! locate the index for memory-mapped reading; the index header carries an xxh3-64
+//! checksum of the compressed index. The file header records the library that wrote the
+//! file ([`FileHeader::writer`](crate::cbq::FileHeader::writer)); each zstd column records
+//! its level ([`Column::codec_param`](crate::cbq::Column::codec_param)).
 //!
 //! ```text
 //! ┌───────────────────┐
@@ -43,7 +46,7 @@
 //! ├───────────────────┤
 //! │       ...         │ More blocks
 //! ├───────────────────┤
-//! │    Index Header   │ 24 bytes
+//! │    Index Header   │ 32 bytes (24 in version 1, without the checksum)
 //! ├───────────────────┤
 //! │ Compressed Index  │ Variable size
 //! ├───────────────────┤
@@ -65,7 +68,10 @@
 //!
 //! Columns appear in ascending attribute order, at most once each; an attribute the file
 //! does not store has no column. The codec is chosen per column per block, so a reader
-//! follows the directory and never needs writer settings. Attributes:
+//! follows the directory and never needs writer settings; a writer picks codecs with a
+//! [`CodecPolicy`](crate::cbq::CodecPolicy) per attribute (by default zstd, and for quality
+//! scores whichever of zstd and the phrase codec is smaller on its first block; the header
+//! tokenizer is opt-in). Attributes:
 //!
 //! 1. `SeqLen` - sequence lengths
 //! 2. `Seq` - sequence data (2-bit encoded)
@@ -80,9 +86,13 @@ mod core;
 mod read;
 mod write;
 
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub use core::fuzz_name_tok_decode;
 pub use core::{
-    Attribute, BlockHeader, BlockRange, Codec, Column, ColumnarBlock, FileHeader,
-    FileHeaderBuilder, Index, IndexFooter, IndexHeader, RefRecord, RefRecordIter,
+    Attribute, AttributeSet, BlockHeader, BlockRange, Codec, CodecPolicy, Column, ColumnarBlock,
+    FileHeader, FileHeaderBuilder, Index, IndexFooter, IndexHeader, PhraseMethod, RefRecord,
+    RefRecordIter,
 };
 pub use read::{MmapReader, Reader};
 pub use write::ColumnarBlockWriter;
@@ -104,6 +114,12 @@ pub const BLOCK_VERSION: u8 = 2;
 
 /// The default block size.
 pub const DEFAULT_BLOCK_SIZE: u64 = 1024 * 1024;
+
+/// The default limit readers place on a file's `block_size` (4 GiB), which bounds the
+/// memory decoding a block may take. Raise it with
+/// [`MmapReader::with_max_block_size`] or [`Reader::with_max_block_size`];
+/// `u64::MAX` removes it for trusted input. Writers have no limit.
+pub const DEFAULT_MAX_BLOCK_SIZE: u64 = 4 << 30;
 
 /// The default compression level.
 pub const DEFAULT_COMPRESSION_LEVEL: i32 = 0;

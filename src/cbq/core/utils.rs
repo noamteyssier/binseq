@@ -1,4 +1,4 @@
-use std::io;
+use std::io::{self, Read};
 
 use crate::Result;
 
@@ -7,8 +7,11 @@ pub(crate) fn extension_read<R: io::Read>(
     dst: &mut Vec<u8>,
     size: usize,
 ) -> Result<()> {
-    dst.resize(size, 0);
-    reader.read_exact(dst)?;
+    // grow with the bytes actually read, so a corrupt `size` can't force a huge allocation
+    dst.clear();
+    if reader.take(size as u64).read_to_end(dst)? != size {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+    }
     Ok(())
 }
 
