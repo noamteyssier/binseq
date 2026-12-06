@@ -195,21 +195,72 @@ mod tests {
         assert_eq!(ef.iter(0).collect::<Vec<_>>(), [1, 4, 9]);
     }
 
+    /// `serialize` builds exactly as `ColumnarBlock::fill_npos` does: universe = the block's
+    /// nucleotide count, `n` = the number of (distinct, sorted) N positions.
+    fn assert_round_trip(universe: u64, vals: &[u64]) {
+        let bytes = serialize(universe, vals);
+        let out = decoded(&bytes, universe);
+        assert_eq!(
+            out.ok().as_deref(),
+            Some(vals),
+            "universe {universe} n {}",
+            vals.len()
+        );
+    }
+
+    /// The strict invariants must accept everything the sucds builder writes: exhaustively
+    /// for small blocks (first n, last n, evenly spaced positions)...
     #[test]
-    fn round_trips_builder_output() {
-        for (universe, vals) in [
-            (1, vec![0]),
-            (64, vec![63]),
-            (64, (0..64).collect()),
-            (1000, vec![0, 1, 2, 500, 998, 999]),
-            (100_000, (0..100_000).step_by(37).collect()),
-        ] {
-            let bytes = serialize(universe, &vals);
-            assert_eq!(
-                decoded(&bytes, universe).unwrap(),
-                vals,
-                "universe {universe}"
-            );
+    fn round_trips_builder_output_exhaustive() {
+        // split across threads to stay fast in debug builds
+        std::thread::scope(|s| {
+            for lane in 0..8u64 {
+                s.spawn(move || {
+                    for universe in (1..=300u64).filter(|u| u % 8 == lane) {
+                        for n in 1..=universe {
+                            assert_round_trip(universe, &(0..n).collect::<Vec<_>>());
+                            let last: Vec<u64> = (universe - n..universe).collect();
+                            assert_round_trip(universe, &last);
+                            let spaced: Vec<u64> = (0..n).map(|i| i * universe / n).collect();
+                            assert_round_trip(universe, &spaced);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    /// ...and on seeded random cases up to ~1e6, with the edge shapes forced in.
+    #[test]
+    fn round_trips_builder_output_random() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            // xorshift64*
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+        for case in 0..3000u64 {
+            let universe = match case % 4 {
+                0 => 1 << (1 + next() % 20),
+                1 => (1 << (1 + next() % 20)) - 1,
+                2 => (1 << (1 + next() % 19)) + 1,
+                _ => 1 + next() % 1_000_000,
+            };
+            let n = match case % 5 {
+                0 => 1,
+                1 => universe.min(4096), // universe = n when small
+                _ => 1 + next() % universe.min(2000),
+            };
+            // n distinct sorted positions: a random subset via sorted sampling
+            let mut vals: Vec<u64> = (0..n).map(|_| next() % universe).collect();
+            vals.sort_unstable();
+            vals.dedup();
+            if case % 5 == 1 && universe <= 4096 {
+                vals = (0..universe).collect();
+            }
+            assert_round_trip(universe, &vals);
         }
     }
 
