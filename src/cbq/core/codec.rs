@@ -278,3 +278,48 @@ pub(crate) fn decode_into(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tiny binned quality string: long runs so both methods shrink it.
+    const INPUT: &[u8] = b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF,FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
+
+    /// Encodes `INPUT` with `method`, asserts the exact bytes, and decodes the hard-coded
+    /// bytes back through binseq. Fails if phrase-codec changes codec ID 2's layout.
+    fn golden(method: PhraseMethod, expected: &[u8]) {
+        let mut enc = Vec::new();
+        let (codec, used) = phrase_encode_into(&mut enc, INPUT, method.into());
+        assert_eq!(codec, Codec::Phrase);
+        assert_eq!(used, Some(method.into()));
+        assert_eq!(enc, expected);
+
+        let mut dec = Vec::new();
+        let mut decoder = phrase_codec::Decoder::default();
+        phrase_decode_into(expected, &mut dec, INPUT.len(), &mut decoder).unwrap();
+        assert_eq!(dec, INPUT);
+    }
+
+    #[test]
+    fn test_phrase_golden_bytes() {
+        golden(
+            PhraseMethod::Phrase,
+            &[
+                0x01, 0x61, 0x01, 0x2c, 0x3a, 0x46, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x03, 0x23, 0x00,
+                0x00, 0x01, 0x49, 0x92, 0x04, 0x10, 0x0c, 0x0e, 0x00, 0x00, 0x00, 0x10, 0x00,
+            ],
+        );
+    }
+
+    #[test]
+    fn test_trie_golden_bytes() {
+        golden(
+            PhraseMethod::Trie,
+            &[
+                0x02, 0x61, 0x02, 0x2c, 0x3a, 0x46, 0x00, 0x04, 0x30, 0x01, 0x32, 0xff, 0xff, 0xff,
+                0xff, 0xfd, 0xff, 0xff, 0xff, 0xf2, 0xff, 0xff, 0xff, 0x0f,
+            ],
+        );
+    }
+}

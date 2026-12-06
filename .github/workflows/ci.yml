@@ -25,6 +25,15 @@ jobs:
           cargo check --no-default-features --features paraseq
           cargo check --no-default-features --features anyhow
 
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install MSRV toolchain
+        run: rustup toolchain install 1.89 --profile minimal
+      - name: Run tests (MSRV)
+        run: cargo +1.89 test --verbose --all-features
+
   fmt_lint:
     runs-on: ubuntu-latest
     steps:

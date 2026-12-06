@@ -2,6 +2,7 @@
 name = "binseq"
 version = "0.12.0"
 edition = "2024"
+rust-version = "1.89"
 description = "A high efficiency binary format for sequencing data"
 license = "MIT"
 authors = ["Noam Teyssier"]
@@ -24,7 +25,7 @@ sucds = "0.9.1"
 thiserror = "2.0.21"
 zstd = { version = "0.14.0", features = ["zstdmt"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
-phrase-codec = "0.1.0"
+phrase-codec = "~0.1.0"
 
 [dev-dependencies]
 memchr = "2.8.3"
