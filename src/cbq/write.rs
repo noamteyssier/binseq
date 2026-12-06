@@ -122,6 +122,7 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
 
     /// Pushes a record to the sample for [`settle_codec_policies`](Self::settle_codec_policies);
     /// `Ok(false)` once the sample fills a block.
+    #[cfg(feature = "paraseq")]
     pub(crate) fn push_sample(&mut self, record: SequencingRecord) -> Result<bool> {
         if !self.block.can_fit(&record) {
             return Ok(false);
@@ -133,6 +134,7 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
     /// Decides the codecs that would be trialled on this writer's first block from the
     /// pushed sample, fixes them as its policies and discards the sample, so writers made
     /// from it (e.g. per-thread writers) all code alike.
+    #[cfg(feature = "paraseq")] // only the parallel FASTX encoder settles codecs up front
     pub(crate) fn settle_codec_policies(&mut self) -> Result<()> {
         self.block.settle_quality_policy(&mut self.cctx)
     }

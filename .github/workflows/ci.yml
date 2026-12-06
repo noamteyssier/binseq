@@ -20,6 +20,10 @@ jobs:
       - name: Run tests (release)
         run: cargo test --verbose --release --all-features
       - name: Check feature matrix
+        # deny warnings here too: clippy runs with --all-features, so code dead
+        # without an optional feature is only seen by these builds
+        env:
+          RUSTFLAGS: -D warnings
         run: |
           cargo check --no-default-features
           cargo check --no-default-features --features paraseq

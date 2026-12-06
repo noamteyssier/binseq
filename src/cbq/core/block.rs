@@ -9,7 +9,7 @@ use zstd::zstd_safe;
 use crate::error::{CbqError, WriteError};
 use crate::{BinseqRecord, BitSize, DEFAULT_QUALITY_SCORE, IntoBinseqError, Result};
 
-use super::codec::{self, Attribute, AttributeSet, Codec, CodecPolicy, PhraseMethod};
+use super::codec::{self, Attribute, AttributeSet, Codec, CodecPolicy};
 use super::header_codec;
 use super::npos;
 use super::utils::{calculate_offsets, extension_read, resize_uninit, span};
@@ -586,7 +586,9 @@ impl ColumnarBlock {
     /// Trials the quality codec on the records pushed so far, as a first block would, fixes
     /// the outcome as the quality policy (an undecided `Auto` becomes zstd), and discards
     /// the records. Writers given the settled policy code quality alike.
+    #[cfg(feature = "paraseq")] // only the parallel FASTX encoder settles codecs up front
     pub(crate) fn settle_quality_policy(&mut self, cctx: &mut zstd_safe::CCtx) -> Result<()> {
+        use super::codec::PhraseMethod;
         let q = Attribute::Quality as usize;
         let trials = matches!(
             self.policies[q],
@@ -1239,7 +1241,7 @@ mod tests {
     use crate::Error;
     use crate::SequencingRecordBuilder;
     use crate::cbq::core::FileHeaderBuilder;
-    use crate::cbq::core::codec::Codec;
+    use crate::cbq::core::codec::{Codec, PhraseMethod};
     use zstd::zstd_safe;
 
     fn full_header(block_size: usize) -> FileHeader {
