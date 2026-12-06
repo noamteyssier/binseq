@@ -13,6 +13,7 @@ use crate::{BinseqRecord, BitSize, DEFAULT_QUALITY_SCORE, IntoBinseqError, Resul
 use super::codec::PhraseMethod;
 use super::codec::{self, Attribute, Codec, CodecPolicy};
 use super::header_codec;
+use super::npos;
 use super::utils::{calculate_offsets, extension_read, resize_uninit, span};
 use super::{
     BlockHeader, BlockRange, Column, DEFAULT_COMPRESSION_LEVEL, DEFAULT_MAX_BLOCK_SIZE, FileHeader,
@@ -422,12 +423,10 @@ impl ColumnarBlock {
 
     /// Convert all ambiguous bases back to N
     fn backfill_npos(&mut self) {
-        if let Some(ef) = self.ef.as_ref() {
-            ef.iter(0).for_each(|idx| {
-                if let Some(base) = self.seq.get_mut(idx as usize) {
-                    *base = b'N';
-                }
-            });
+        for &idx in &self.npos {
+            if let Some(base) = self.seq.get_mut(idx as usize) {
+                *base = b'N';
+            }
         }
     }
 
@@ -765,10 +764,7 @@ impl ColumnarBlock {
             }
             resize_uninit(&mut self.ef_bytes, col.raw_len as usize);
             Self::decode_column(bytes, Attribute::NPos, col, &mut self.ef_bytes, dctx)?;
-            #[allow(clippy::redundant_closure_for_method_calls)]
-            let ef = EliasFano::deserialize_from(self.ef_bytes.as_slice())
-                .map_err(IntoBinseqError::into_binseq_error)?;
-            self.ef = Some(ef);
+            npos::decode(&self.ef_bytes, header.nuclen, &mut self.npos)?;
         }
 
         // sequence

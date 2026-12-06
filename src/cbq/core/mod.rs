@@ -4,6 +4,7 @@ mod codec;
 mod header;
 mod header_codec;
 mod index;
+mod npos;
 pub(crate) mod utils;
 
 pub use block::{ColumnarBlock, RefRecord, RefRecordIter};
