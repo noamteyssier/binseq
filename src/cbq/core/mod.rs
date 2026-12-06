@@ -1,11 +1,13 @@
 mod block;
 mod block_header;
+mod codec;
 mod header;
 mod index;
 pub(crate) mod utils;
 
 pub use block::{ColumnarBlock, RefRecord, RefRecordIter};
-pub use block_header::BlockHeader;
+pub use block_header::{BlockHeader, Column};
+pub use codec::{Attribute, Codec};
 pub use header::{FileHeader, FileHeaderBuilder};
 pub use index::{BlockRange, Index, IndexFooter, IndexHeader};
 

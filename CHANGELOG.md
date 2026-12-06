@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **CBQ format version 2** (`cbq::FILE_VERSION` and `cbq::BLOCK_VERSION` are now 2); version 1 files remain readable, new files are always version 2
+  - the fixed seven-column block header is replaced by a column directory: each column records its `cbq::Attribute`, its `cbq::Codec`, stored and decoded sizes, and an xxh3-64 checksum of its stored bytes;
+  - the codec is chosen per column per block, so new codecs can be added without another format change;
+  - header lengths are part of the `Headers` column (no separate header-length column);
+  - columns that zstd does not shrink are written uncompressed (`Codec::Stored`).
+- **`cbq::BlockHeader` is no longer `Pod`**
+  - it is variable-length on disk: use `encoded_len()`, not `size_of::<BlockHeader>()`;
+  - `from_bytes` accepts a slice that may extend past the header;
+  - columns are inspected with `get(Attribute)` / `columns()` (new `cbq::Column`).
+- `ColumnarBlock::decompress_columns` and `ColumnarBlock::decompress_from_bytes` share one decoder; `read_from` now only reads the block's bytes.
+
+### Added
+
+- Corruption checks on decode: block header and per-column checksums, decoded sizes checked against the block before allocating, and new `CbqError` variants (`UnknownAttribute`, `UnsupportedCodec`, `BlockHeaderChecksumMismatch`, `ColumnChecksumMismatch`, `ColumnLengthMismatch`, `MalformedBlock`).
+
+### Fixed
+
+- A CBQ file with headers enabled in which every header in a block was empty could not be read back (panic).
+
 ## [0.11.0] 
 
 ### Changed

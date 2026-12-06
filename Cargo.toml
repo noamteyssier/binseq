@@ -23,6 +23,7 @@ rand = { version = "0.10.3" }
 sucds = "0.9.1"
 thiserror = "2.0.21"
 zstd = { version = "0.14.0", features = ["zstdmt"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dev-dependencies]
 memchr = "2.8.3"

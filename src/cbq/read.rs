@@ -8,6 +8,7 @@ use crate::{
     cbq::core::{
         BlockHeader, BlockRange, ColumnarBlock, FileHeader, Index, IndexFooter, IndexHeader,
     },
+    error::CbqError,
 };
 
 /// A reader for CBQ files operating on generic readers (streaming).
@@ -36,8 +37,6 @@ impl<R: io::Read> Reader<R> {
 
     pub fn read_block(&mut self) -> Result<Option<BlockHeader>> {
         let mut iheader_buf = [0u8; size_of::<IndexHeader>()];
-        let mut diff_buf = [0u8; size_of::<BlockHeader>() - size_of::<IndexHeader>()];
-        let mut header_buf = [0u8; size_of::<BlockHeader>()];
 
         // Attempt to read the index header
         match self.inner.read_exact(&mut iheader_buf) {
@@ -56,15 +55,15 @@ impl<R: io::Read> Reader<R> {
             self.iheader = Some(iheader);
             return Ok(None);
         }
-        // attempt to read the rest of the block header
-        match self.inner.read_exact(&mut diff_buf) {
-            Ok(()) => {}
-            Err(e) => {
-                return Err(e.into());
-            }
-        }
-        header_buf[..iheader_buf.len()].copy_from_slice(&iheader_buf);
-        header_buf[iheader_buf.len()..].copy_from_slice(&diff_buf);
+        // read enough of the block header to learn its length, then the rest of it
+        let mut header_buf = iheader_buf.to_vec();
+        header_buf.resize(BlockHeader::PEEK_LEN, 0);
+        self.inner
+            .read_exact(&mut header_buf[iheader_buf.len()..])?;
+        let header_len = BlockHeader::encoded_len_from(&header_buf)?;
+        header_buf.resize(header_len, 0);
+        self.inner
+            .read_exact(&mut header_buf[BlockHeader::PEEK_LEN..])?;
 
         let header = BlockHeader::from_bytes(&header_buf)?;
         self.block.read_from(&mut self.inner, header)?;
@@ -187,15 +186,14 @@ impl MmapReader {
 
     fn load_block(&mut self, range: BlockRange) -> Result<()> {
         let header_start = range.offset as usize;
-        let header_end = size_of::<BlockHeader>() + header_start;
-        let block_header = {
-            let mut block_header_buf = [0u8; size_of::<BlockHeader>()];
-            block_header_buf.copy_from_slice(&self.inner[header_start..header_end]);
-            BlockHeader::from_bytes(&block_header_buf)
-        }?;
-
-        let data_end = header_end + block_header.block_len();
-        let block_data_slice = &self.inner[header_end..data_end];
+        let truncated = || CbqError::MalformedBlock("truncated block");
+        let block_header =
+            BlockHeader::from_bytes(self.inner.get(header_start..).ok_or_else(truncated)?)?;
+        let header_end = header_start + block_header.encoded_len();
+        let block_data_slice = header_end
+            .checked_add(block_header.block_len())
+            .and_then(|end| self.inner.get(header_end..end))
+            .ok_or_else(truncated)?;
         self.block
             .decompress_from_bytes(block_data_slice, block_header, &mut self.dctx)?;
         Ok(())
@@ -206,12 +204,11 @@ impl MmapReader {
     /// Note: This requires reading slices from the file so it will be IO-bound.
     pub fn iter_block_headers(&self) -> impl Iterator<Item = Result<BlockHeader>> {
         self.index.iter_blocks().map(|range| {
-            let mut block_header_buf = [0u8; size_of::<BlockHeader>()];
-            block_header_buf.copy_from_slice(
-                &self.inner
-                    [range.offset as usize..range.offset as usize + size_of::<BlockHeader>()],
-            );
-            BlockHeader::from_bytes(&block_header_buf)
+            let bytes = self
+                .inner
+                .get(range.offset as usize..)
+                .ok_or(CbqError::MalformedBlock("truncated block"))?;
+            BlockHeader::from_bytes(bytes)
         })
     }
 }
@@ -295,6 +292,47 @@ mod tests {
     use crate::BinseqRecord;
 
     const TEST_CBQ_FILE: &str = "./data/subset.cbq";
+
+    // ==================== Version 1 compatibility ====================
+
+    /// The fixture is a version 1 file: pin its decoded contents so the legacy read
+    /// path stays byte-exact (digest recorded from binseq 0.11.0, which wrote it).
+    #[test]
+    fn test_v1_fixture_decodes_identically() {
+        let reader = MmapReader::new(TEST_CBQ_FILE).unwrap();
+        assert_eq!(reader.header().version, 1);
+        assert!(
+            reader
+                .iter_block_headers()
+                .all(|h| h.unwrap().version() == 1)
+        );
+
+        let mut file = std::fs::File::open(TEST_CBQ_FILE).unwrap();
+        let mut stream = Reader::new(&mut file).unwrap();
+        let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+        let mut cumulative = 0;
+        while let Some(bh) = stream.read_block().unwrap() {
+            stream.block.decompress_columns().unwrap();
+            cumulative += bh.num_records;
+            for rec in stream.block.iter_records(BlockRange::new(0, cumulative)) {
+                for part in [
+                    rec.sheader(),
+                    rec.sseq(),
+                    rec.squal(),
+                    rec.xheader(),
+                    rec.xseq(),
+                    rec.xqual(),
+                ] {
+                    hasher.update(&(part.len() as u64).to_le_bytes());
+                    hasher.update(part);
+                }
+            }
+        }
+        assert_eq!(cumulative, reader.num_records() as u64);
+        assert_eq!(hasher.digest(), V1_FIXTURE_DIGEST);
+    }
+
+    const V1_FIXTURE_DIGEST: u64 = 16_703_204_984_403_897_397;
 
     // ==================== MmapReader Basic Tests ====================
 

@@ -7,7 +7,7 @@
 //!
 //! Records are grouped into blocks; within each block every record attribute
 //! (lengths, sequences, quality scores, headers, flags) is stored as a separate
-//! column, and each column is ZSTD-compressed independently. Compared to the
+//! column, and each column is compressed independently with its own codec. Compared to the
 //! row-based VBQ this gives better compression ratios, faster reads
 //! (pay-per-use decompression), and simpler record parsing.
 //!
@@ -35,7 +35,7 @@
 //! ┌───────────────────┐
 //! │    File Header    │ 64 bytes
 //! ├───────────────────┤
-//! │   Block Header    │ 96 bytes
+//! │   Block Header    │ 40 + 32 bytes per column
 //! ├───────────────────┤
 //! │                   │
 //! │   Block Records   │ Variable size
@@ -53,31 +53,36 @@
 //!
 //! ## Block Format
 //!
-//! Each column is ZSTD-compressed and stored contiguously; the
-//! [`BlockHeader`](crate::cbq::BlockHeader) records the compressed and
-//! uncompressed sizes of every column.
+//! Each block is a [`BlockHeader`](crate::cbq::BlockHeader) followed by the stored bytes of
+//! its columns. The header carries a column directory: one entry per column naming its
+//! [`Attribute`](crate::cbq::Attribute) (what the bytes mean) and
+//! [`Codec`](crate::cbq::Codec) (how to read them), with its stored and decoded sizes and
+//! an xxh3-64 checksum of its stored bytes. The header has its own checksum.
 //!
 //! ```text
-//! [BlockHeader][col1][col2][col3]...[BlockHeader][col1][col2][col3]...
+//! [BlockHeader | directory][col 1][col 2]...[BlockHeader | directory][col 1]...
 //! ```
 //!
-//! Column order:
+//! Columns appear in ascending attribute order, at most once each; an attribute the file
+//! does not store has no column. The codec is chosen per column per block, so a reader
+//! follows the directory and never needs writer settings. Attributes:
 //!
-//! 1. `z_seq_len` - sequence lengths
-//! 2. `z_header_len` - header lengths (optional)
-//! 3. `z_npos` - Elias-Fano encoded positions of N's (optional)
-//! 4. `z_seq` - sequence data (2-bit encoded)
-//! 5. `z_flags` - flags (optional)
-//! 6. `z_headers` - sequence headers (optional)
-//! 7. `z_qual` - sequence quality scores (optional)
+//! 1. `SeqLen` - sequence lengths
+//! 2. `Seq` - sequence data (2-bit encoded)
+//! 3. `NPos` - Elias-Fano encoded positions of N's (only if the block has any)
+//! 4. `Flags` - flags (optional)
+//! 5. `Headers` - header lengths followed by the headers (optional)
+//! 6. `Quality` - quality scores (optional)
+//!
+//! Version 1 files (seven fixed zstd columns, no checksums) remain readable.
 
 mod core;
 mod read;
 mod write;
 
 pub use core::{
-    BlockHeader, BlockRange, ColumnarBlock, FileHeader, FileHeaderBuilder, Index, IndexFooter,
-    IndexHeader, RefRecord, RefRecordIter,
+    Attribute, BlockHeader, BlockRange, Codec, Column, ColumnarBlock, FileHeader,
+    FileHeaderBuilder, Index, IndexFooter, IndexHeader, RefRecord, RefRecordIter,
 };
 pub use read::{MmapReader, Reader};
 pub use write::ColumnarBlockWriter;
@@ -92,10 +97,10 @@ pub const BLOCK_MAGIC: &[u8; 3] = b"BLK";
 pub const INDEX_MAGIC: &[u8; 8] = b"CBQINDEX";
 
 /// The current file version.
-pub const FILE_VERSION: u8 = 1;
+pub const FILE_VERSION: u8 = 2;
 
 /// The current block version.
-pub const BLOCK_VERSION: u8 = 1;
+pub const BLOCK_VERSION: u8 = 2;
 
 /// The default block size.
 pub const DEFAULT_BLOCK_SIZE: u64 = 1024 * 1024;

@@ -3,15 +3,15 @@ use std::io;
 use bytemuck::{cast_slice, cast_slice_mut};
 use sucds::Serializable;
 use sucds::mii_sequences::{EliasFano, EliasFanoBuilder};
-use zstd::stream::copy_decode;
+use xxhash_rust::xxh3::xxh3_64;
 use zstd::zstd_safe;
 
-use crate::cbq::core::utils::sized_compress;
 use crate::error::{CbqError, WriteError};
 use crate::{BinseqRecord, BitSize, DEFAULT_QUALITY_SCORE, IntoBinseqError, Result};
 
-use super::utils::{calculate_offsets, extension_read, resize_uninit, slice_and_increment, span};
-use super::{BlockHeader, BlockRange, FileHeader};
+use super::codec::{self, Attribute};
+use super::utils::{calculate_offsets, extension_read, resize_uninit, span};
+use super::{BlockHeader, BlockRange, Column, FileHeader};
 use crate::SequencingRecord;
 
 /// A block of records where all data is stored in separate columns.
@@ -37,17 +37,11 @@ pub struct ColumnarBlock {
     pub(crate) ef: Option<EliasFano>,
     /// Reusable buffer for encoding Elias-Fano struct
     pub(crate) ef_bytes: Vec<u8>,
-    /// Length of serialized Elias-Fano encoding in bytes
-    pub(crate) len_nef: usize,
 
-    // Reusable zstd compression buffer for columnar data
-    pub(crate) z_seq_len: Vec<u8>,
-    pub(crate) z_header_len: Vec<u8>,
-    pub(crate) z_npos: Vec<u8>,
-    pub(crate) z_seq: Vec<u8>,
-    pub(crate) z_flags: Vec<u8>,
-    pub(crate) z_headers: Vec<u8>,
-    pub(crate) z_qual: Vec<u8>,
+    /// Stored column bytes of the block, in on-disk order
+    zbuf: Vec<u8>,
+    /// Header of the block loaded by `read_from`, awaiting `decompress_columns`
+    loaded: Option<BlockHeader>,
 
     // reusable offset buffers
     l_seq_offsets: Vec<u64>,
@@ -100,7 +94,7 @@ impl ColumnarBlock {
             self.num_sequences = 0;
             self.num_records = 0;
             self.current_size = 0;
-            self.len_nef = 0;
+            self.loaded = None;
         }
 
         // clear spans
@@ -124,13 +118,7 @@ impl ColumnarBlock {
         // clear encodings
         {
             self.ebuf.clear();
-            self.z_seq_len.clear();
-            self.z_header_len.clear();
-            self.z_npos.clear();
-            self.z_seq.clear();
-            self.z_flags.clear();
-            self.z_headers.clear();
-            self.z_qual.clear();
+            self.zbuf.clear();
             self.ef_bytes.clear();
         }
     }
@@ -381,119 +369,56 @@ impl ColumnarBlock {
         }
     }
 
-    /// Compress all native columns into compressed representation
-    fn compress_columns(&mut self, cctx: &mut zstd_safe::CCtx) -> Result<()> {
-        // compress sequence lengths
+    /// Encode all columns into `zbuf` and return the block header describing them.
+    fn compress_columns(&mut self, cctx: &mut zstd_safe::CCtx) -> Result<BlockHeader> {
+        let mut columns = [None; Attribute::COUNT];
+        let zbuf = &mut self.zbuf;
+        let mut put = |attribute: Attribute, parts: &[&[u8]]| -> Result<()> {
+            let offset = zbuf.len();
+            let codec = codec::encode_into(zbuf, parts, cctx)?;
+            let raw_len = parts.iter().map(|p| p.len()).sum();
+            columns[attribute as usize] =
+                Some(BlockHeader::column(codec, offset, &zbuf[offset..], raw_len));
+            Ok(())
+        };
 
-        sized_compress(&mut self.z_seq_len, cast_slice(&self.l_seq), cctx)?;
-
-        if !self.headers.is_empty() {
-            sized_compress(&mut self.z_header_len, cast_slice(&self.l_headers), cctx)?;
-        }
-
-        // compress N-positions (Elias-Fano encoded)
+        put(Attribute::SeqLen, &[cast_slice(&self.l_seq)])?;
+        put(Attribute::Seq, &[&self.ebuf])?;
         if let Some(ef) = self.ef.as_ref() {
             ef.serialize_into(&mut self.ef_bytes)
                 .map_err(IntoBinseqError::into_binseq_error)?;
-            self.len_nef = self.ef_bytes.len();
-            sized_compress(&mut self.z_npos, &self.ef_bytes, cctx)?;
+            put(Attribute::NPos, &[&self.ef_bytes])?;
         }
-
-        // compress sequence
-        sized_compress(&mut self.z_seq, &self.ebuf, cctx)?;
-
-        // compress flags
-        if !self.flags.is_empty() {
-            sized_compress(&mut self.z_flags, cast_slice(&self.flags), cctx)?;
+        if self.header.has_flags() {
+            put(Attribute::Flags, &[cast_slice(&self.flags)])?;
         }
-
-        // compress headers
-        if !self.headers.is_empty() {
-            sized_compress(&mut self.z_headers, cast_slice(&self.headers), cctx)?;
-        }
-
-        // compress quality
-        if !self.qual.is_empty() {
-            sized_compress(&mut self.z_qual, cast_slice(&self.qual), cctx)?;
-        }
-
-        Ok(())
-    }
-
-    /// Decompress all columns back to native representation.
-    ///
-    /// Note: `copy_decode` into a `&mut Vec<T>` appends; pre-resized buffers
-    /// must be passed as `&mut [T]` to be overwritten.
-    pub fn decompress_columns(&mut self) -> Result<()> {
-        // decompress sequence lengths
-        {
-            self.l_seq.resize(self.num_sequences, 0);
-            copy_decode(self.z_seq_len.as_slice(), cast_slice_mut(&mut self.l_seq))?;
-        }
-
-        // decompress header lengths
-        if !self.z_header_len.is_empty() {
-            self.l_headers.resize(self.num_sequences, 0);
-            copy_decode(
-                self.z_header_len.as_slice(),
-                cast_slice_mut(&mut self.l_headers),
+        if self.header.has_headers() {
+            put(
+                Attribute::Headers,
+                &[cast_slice(&self.l_headers), &self.headers],
             )?;
         }
-
-        // decompress npos
-        if !self.z_npos.is_empty() {
-            self.ef_bytes.reserve(self.len_nef);
-            copy_decode(self.z_npos.as_slice(), &mut self.ef_bytes)?;
-
-            #[allow(clippy::redundant_closure_for_method_calls)]
-            let ef = EliasFano::deserialize_from(self.ef_bytes.as_slice())
-                .map_err(IntoBinseqError::into_binseq_error)?;
-            self.ef = Some(ef);
+        if self.header.has_qualities() {
+            put(Attribute::Quality, &[&self.qual])?;
         }
 
-        // decompress sequence
-        {
-            self.ebuf.resize(self.ebuf_len(), 0);
-            copy_decode(self.z_seq.as_slice(), self.ebuf.as_mut_slice())?;
-
-            bitnuc::decode_resize(&self.ebuf, self.nuclen, &mut self.seq)?;
-            self.backfill_npos();
-        }
-
-        // decompress flags
-        if !self.z_flags.is_empty() {
-            self.flags.resize(self.num_records, 0);
-            copy_decode(self.z_flags.as_slice(), cast_slice_mut(&mut self.flags))?;
-        }
-
-        // decompress headers
-        if !self.z_headers.is_empty() {
-            copy_decode(self.z_headers.as_slice(), &mut self.headers)?;
-        }
-
-        // decompress quality scores
-        if !self.z_qual.is_empty() {
-            copy_decode(self.z_qual.as_slice(), &mut self.qual)?;
-        }
-
-        // calculate offsets
-        {
-            calculate_offsets(&self.l_seq, &mut self.l_seq_offsets);
-            calculate_offsets(&self.l_headers, &mut self.l_header_offsets);
-        }
-
-        Ok(())
+        Ok(BlockHeader::new(
+            self.num_records as u64,
+            self.num_sequences as u64,
+            self.nuclen as u64,
+            &columns,
+        ))
     }
 
-    fn write<W: io::Write>(&mut self, writer: &mut W) -> Result<()> {
-        writer.write_all(&self.z_seq_len)?;
-        writer.write_all(&self.z_header_len)?;
-        writer.write_all(&self.z_npos)?;
-        writer.write_all(&self.z_seq)?;
-        writer.write_all(&self.z_flags)?;
-        writer.write_all(&self.z_headers)?;
-        writer.write_all(&self.z_qual)?;
-        Ok(())
+    /// Decompress the block loaded by [`read_from`](Self::read_from).
+    pub fn decompress_columns(&mut self) -> Result<()> {
+        let header = self
+            .loaded
+            .ok_or(CbqError::MalformedBlock("no block loaded"))?;
+        let zbuf = std::mem::take(&mut self.zbuf);
+        let result = self.decompress_from_bytes(&zbuf, header, &mut zstd_safe::DCtx::create());
+        self.zbuf = zbuf;
+        result
     }
 
     pub fn flush_to<W: io::Write>(
@@ -505,55 +430,94 @@ impl ColumnarBlock {
             return Ok(None);
         }
 
-        // encode all sequences at once
         self.encode_sequence();
-
-        // fill npos
         self.fill_npos()?;
-
-        // compress each column
-        self.compress_columns(cctx)?;
-
-        // build the block header
-        let header = BlockHeader::from_block(self);
-        // eprintln!("{header:?}");
-
-        // write the block header
+        let header = self.compress_columns(cctx)?;
         header.write(writer)?;
-
-        // write the internal state to the inner writer
-        self.write(writer)?;
-
-        // clear the internal state
+        writer.write_all(&self.zbuf)?;
         self.clear();
 
         Ok(Some(header))
     }
 
+    /// Read the column bytes of the block described by `header`; decode them with
+    /// [`decompress_columns`](Self::decompress_columns).
     pub fn read_from<R: io::Read>(&mut self, reader: &mut R, header: BlockHeader) -> Result<()> {
-        // clears the internal state
         self.clear();
-
-        // reload the internal state from the reader
-        self.nuclen = header.nuclen as usize;
-        self.num_records = header.num_records as usize;
-        self.num_sequences = header.num_sequences as usize;
-        self.len_nef = header.len_nef as usize;
-
-        extension_read(reader, &mut self.z_seq_len, header.len_z_seq_len as usize)?;
-        extension_read(
-            reader,
-            &mut self.z_header_len,
-            header.len_z_header_len as usize,
-        )?;
-        extension_read(reader, &mut self.z_npos, header.len_z_npos as usize)?;
-        extension_read(reader, &mut self.z_seq, header.len_z_seq as usize)?;
-        extension_read(reader, &mut self.z_flags, header.len_z_flags as usize)?;
-        extension_read(reader, &mut self.z_headers, header.len_z_headers as usize)?;
-        extension_read(reader, &mut self.z_qual, header.len_z_qual as usize)?;
+        extension_read(reader, &mut self.zbuf, header.block_len())?;
+        self.loaded = Some(header);
         Ok(())
     }
 
+    /// The verified stored bytes of `column` within `bytes`.
+    fn column_bytes<'a>(
+        bytes: &'a [u8],
+        attribute: Attribute,
+        column: &Column,
+    ) -> Result<&'a [u8]> {
+        let src = usize::try_from(column.z_len)
+            .ok()
+            .and_then(|z| column.offset.checked_add(z))
+            .and_then(|end| bytes.get(column.offset..end))
+            .ok_or(CbqError::MalformedBlock("truncated column"))?;
+        if column.checksum.is_some_and(|c| c != xxh3_64(src)) {
+            return Err(CbqError::ColumnChecksumMismatch(attribute).into());
+        }
+        Ok(src)
+    }
+
+    /// Decode `column` into `dst`, which must have length `expected`.
+    fn decode_column(
+        bytes: &[u8],
+        attribute: Attribute,
+        column: &Column,
+        dst: &mut [u8],
+        dctx: &mut zstd_safe::DCtx,
+    ) -> Result<()> {
+        let codec = column
+            .codec()
+            .map_err(|codec| CbqError::UnsupportedCodec { attribute, codec })?;
+        let src = Self::column_bytes(bytes, attribute, column)?;
+        codec::decode_into(attribute, codec, src, dst, dctx)
+    }
+
+    /// Check that a column's recorded raw length is the one the block requires
+    /// (bounding every allocation by values validated against the header).
+    fn expect_raw_len(attribute: Attribute, column: &Column, expected: usize) -> Result<()> {
+        if column.raw_len != expected as u64 {
+            return Err(CbqError::ColumnLengthMismatch {
+                attribute,
+                expected: expected as u64,
+                found: column.raw_len,
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    /// The column for `attribute`, which must be present iff the file has the attribute.
+    fn present(
+        header: &BlockHeader,
+        attribute: Attribute,
+        expected: bool,
+    ) -> Result<Option<Column>> {
+        match (header.get(attribute), expected) {
+            (Some(c), true) => Ok(Some(*c)),
+            (None, false) => Ok(None),
+            (None, true) => Err(CbqError::MalformedBlock("missing column").into()),
+            (Some(_), false) => Err(CbqError::MalformedBlock("unexpected column").into()),
+        }
+    }
+
+    /// The column for an attribute every block has.
+    fn always(header: &BlockHeader, attribute: Attribute) -> Result<Column> {
+        header
+            .get(attribute)
+            .copied()
+            .ok_or(CbqError::MalformedBlock("missing column").into())
+    }
+
+    /// Decode a block from its column bytes (everything after the block header).
     pub fn decompress_from_bytes(
         &mut self,
         bytes: &[u8],
@@ -563,110 +527,146 @@ impl ColumnarBlock {
         // clears the internal state
         self.clear();
 
-        // reload the internal state from the header
+        let per_record = if self.header.is_paired() { 2 } else { 1 };
+        if header.num_records.checked_mul(per_record) != Some(header.num_sequences)
+            || header.num_sequences > (usize::MAX / 8) as u64
+        {
+            return Err(CbqError::MalformedBlock("sequence count does not match records").into());
+        }
         self.nuclen = header.nuclen as usize;
         self.num_records = header.num_records as usize;
         self.num_sequences = header.num_sequences as usize;
-        self.len_nef = header.len_nef as usize;
+        let n_seq = self.num_sequences;
 
-        let mut byte_offset = 0;
-
-        // decompress sequence lengths
+        // sequence lengths
         {
-            resize_uninit(&mut self.l_seq, self.num_sequences);
-            dctx.decompress(
+            let col = Self::always(&header, Attribute::SeqLen)?;
+            Self::expect_raw_len(Attribute::SeqLen, &col, n_seq * 8)?;
+            resize_uninit(&mut self.l_seq, n_seq);
+            Self::decode_column(
+                bytes,
+                Attribute::SeqLen,
+                &col,
                 cast_slice_mut(&mut self.l_seq),
-                slice_and_increment(&mut byte_offset, header.len_z_seq_len, bytes),
-            )
-            .map_err(|e| io::Error::other(zstd_safe::get_error_name(e)))?;
+                dctx,
+            )?;
+            if self.l_seq.iter().sum::<u64>() != header.nuclen {
+                return Err(
+                    CbqError::MalformedBlock("sequence lengths do not sum to nuclen").into(),
+                );
+            }
 
             // update default quality score buffer size
-            self.l_seq.iter().for_each(|len| {
-                if *len as usize > self.qbuf.len() {
-                    self.qbuf.resize(*len as usize, self.default_quality_score);
-                }
-            });
+            let max_len = self.l_seq.iter().copied().max().unwrap_or(0) as usize;
+            if max_len > self.qbuf.len() {
+                self.qbuf.resize(max_len, self.default_quality_score);
+            }
         }
 
-        // decompress header lengths
-        if header.len_z_header_len > 0 {
-            resize_uninit(&mut self.l_headers, self.num_sequences);
-            dctx.decompress(
-                cast_slice_mut(&mut self.l_headers),
-                slice_and_increment(&mut byte_offset, header.len_z_header_len, bytes),
-            )
-            .map_err(|e| io::Error::other(zstd_safe::get_error_name(e)))?;
-        }
-
-        // calculate offsets
-        {
-            calculate_offsets(&self.l_seq, &mut self.l_seq_offsets);
-            calculate_offsets(&self.l_headers, &mut self.l_header_offsets);
-        }
-
-        // decompress npos
-        if header.len_z_npos > 0 {
-            resize_uninit(&mut self.ef_bytes, self.len_nef);
-            dctx.decompress(
-                &mut self.ef_bytes,
-                slice_and_increment(&mut byte_offset, header.len_z_npos, bytes),
-            )
-            .map_err(|e| io::Error::other(zstd_safe::get_error_name(e)))?;
-
-            // reinitialize the EliasFano encoding
+        // N positions
+        if let Some(col) = header.get(Attribute::NPos) {
+            resize_uninit(&mut self.ef_bytes, col.raw_len as usize);
+            Self::decode_column(bytes, Attribute::NPos, col, &mut self.ef_bytes, dctx)?;
             #[allow(clippy::redundant_closure_for_method_calls)]
             let ef = EliasFano::deserialize_from(self.ef_bytes.as_slice())
                 .map_err(IntoBinseqError::into_binseq_error)?;
             self.ef = Some(ef);
         }
 
-        // decompress sequence
+        // sequence
         {
+            let col = Self::always(&header, Attribute::Seq)?;
             let ebuf_len = self.ebuf_len();
+            Self::expect_raw_len(Attribute::Seq, &col, ebuf_len)?;
             resize_uninit(&mut self.ebuf, ebuf_len);
-            dctx.decompress(
-                self.ebuf.as_mut_slice(),
-                slice_and_increment(&mut byte_offset, header.len_z_seq, bytes),
-            )
-            .map_err(|e| io::Error::other(zstd_safe::get_error_name(e)))?;
-
+            Self::decode_column(bytes, Attribute::Seq, &col, &mut self.ebuf, dctx)?;
             bitnuc::decode_resize(&self.ebuf, self.nuclen, &mut self.seq)?;
             self.backfill_npos();
         }
 
-        // decompress flags
-        if header.len_z_flags > 0 {
+        // flags
+        if let Some(col) = Self::present(&header, Attribute::Flags, self.header.has_flags())? {
+            Self::expect_raw_len(Attribute::Flags, &col, self.num_records * 8)?;
             resize_uninit(&mut self.flags, self.num_records);
-            dctx.decompress(
+            Self::decode_column(
+                bytes,
+                Attribute::Flags,
+                &col,
                 cast_slice_mut(&mut self.flags),
-                slice_and_increment(&mut byte_offset, header.len_z_flags, bytes),
-            )
-            .map_err(|e| io::Error::other(zstd_safe::get_error_name(e)))?;
+                dctx,
+            )?;
         }
 
-        // decompress headers
-        if header.len_z_headers > 0 {
-            let headers_len = (self.l_header_offsets.last().copied().unwrap_or(0)
-                + self.l_headers.last().copied().unwrap_or(0))
-                as usize;
-            resize_uninit(&mut self.headers, headers_len);
-            dctx.decompress(
-                &mut self.headers,
-                slice_and_increment(&mut byte_offset, header.len_z_headers, bytes),
-            )
-            .map_err(|e| io::Error::other(zstd_safe::get_error_name(e)))?;
+        // headers
+        if self.header.has_headers() {
+            self.decode_headers(bytes, &header, dctx)?;
         }
 
-        // decompress quality scores
-        if header.len_z_qual > 0 {
+        // quality scores
+        if let Some(col) = Self::present(&header, Attribute::Quality, self.header.has_qualities())?
+        {
+            Self::expect_raw_len(Attribute::Quality, &col, self.nuclen)?;
             resize_uninit(&mut self.qual, self.nuclen);
-            dctx.decompress(
-                &mut self.qual,
-                slice_and_increment(&mut byte_offset, header.len_z_qual, bytes),
-            )
-            .map_err(|e| io::Error::other(zstd_safe::get_error_name(e)))?;
+            Self::decode_column(bytes, Attribute::Quality, &col, &mut self.qual, dctx)?;
         }
 
+        calculate_offsets(&self.l_seq, &mut self.l_seq_offsets);
+        calculate_offsets(&self.l_headers, &mut self.l_header_offsets);
+        Ok(())
+    }
+
+    /// Decode the headers column into `l_headers` and `headers`.
+    fn decode_headers(
+        &mut self,
+        bytes: &[u8],
+        header: &BlockHeader,
+        dctx: &mut zstd_safe::DCtx,
+    ) -> Result<()> {
+        let n_seq = self.num_sequences;
+        let lens_len = n_seq * 8;
+        let names = header.get(Attribute::Headers).copied();
+
+        // version 1: lengths and names are separate zstd columns, absent when all names are empty
+        if header.version() == 1 {
+            resize_uninit(&mut self.l_headers, n_seq);
+            let (Some(lens), Some(mut names)) = (header.legacy_header_len, names) else {
+                self.l_headers.fill(0);
+                return Ok(());
+            };
+            Self::decode_column(
+                bytes,
+                Attribute::Headers,
+                &lens,
+                cast_slice_mut(&mut self.l_headers),
+                dctx,
+            )?;
+            names.raw_len = self.l_headers.iter().sum();
+            resize_uninit(&mut self.headers, names.raw_len as usize);
+            return Self::decode_column(bytes, Attribute::Headers, &names, &mut self.headers, dctx);
+        }
+
+        let col = names.ok_or(CbqError::MalformedBlock("missing column"))?;
+        if (col.raw_len as usize) < lens_len {
+            return Err(CbqError::ColumnLengthMismatch {
+                attribute: Attribute::Headers,
+                expected: lens_len as u64,
+                found: col.raw_len,
+            }
+            .into());
+        }
+        resize_uninit(&mut self.headers, col.raw_len as usize);
+        Self::decode_column(bytes, Attribute::Headers, &col, &mut self.headers, dctx)?;
+
+        // split the raw column: lengths first, then the names
+        resize_uninit(&mut self.l_headers, n_seq);
+        cast_slice_mut(&mut self.l_headers).copy_from_slice(&self.headers[..lens_len]);
+        self.headers.copy_within(lens_len.., 0);
+        self.headers.truncate(col.raw_len as usize - lens_len);
+        if self.l_headers.iter().sum::<u64>() != self.headers.len() as u64 {
+            return Err(
+                CbqError::MalformedBlock("header lengths do not match header bytes").into(),
+            );
+        }
         Ok(())
     }
 
@@ -963,6 +963,7 @@ mod tests {
     use crate::Error;
     use crate::SequencingRecordBuilder;
     use crate::cbq::core::FileHeaderBuilder;
+    use crate::cbq::core::codec::Codec;
     use zstd::zstd_safe;
 
     fn full_header(block_size: usize) -> FileHeader {
@@ -1058,8 +1059,7 @@ mod tests {
         let mut buffer = Vec::new();
         let block_header = block.flush_to(&mut buffer, &mut cctx).unwrap().unwrap();
 
-        let mut cursor =
-            std::io::Cursor::new(buffer[std::mem::size_of::<BlockHeader>()..].to_vec());
+        let mut cursor = std::io::Cursor::new(buffer[block_header.encoded_len()..].to_vec());
         let mut reader_block = ColumnarBlock::new(header);
         reader_block.read_from(&mut cursor, block_header).unwrap();
         reader_block.decompress_columns().unwrap();
@@ -1388,8 +1388,7 @@ mod tests {
 
         // Stream the compressed columns back through `read_from` + `decompress_columns`,
         // matching what the streaming `Reader` does.
-        let mut cursor =
-            std::io::Cursor::new(buffer[std::mem::size_of::<BlockHeader>()..].to_vec());
+        let mut cursor = std::io::Cursor::new(buffer[block_header.encoded_len()..].to_vec());
         let mut reader_block = ColumnarBlock::new(header);
         reader_block.read_from(&mut cursor, block_header).unwrap();
         reader_block.decompress_columns().unwrap();
@@ -1435,7 +1434,7 @@ mod tests {
 
         // Skip the serialized block header - `decompress_from_bytes` expects
         // only the compressed column bytes, matching `MmapReader::load_block`.
-        let column_bytes = &buffer[std::mem::size_of::<BlockHeader>()..];
+        let column_bytes = &buffer[block_header.encoded_len()..];
 
         let mut dctx = zstd_safe::DCtx::create();
         let mut reader_block = ColumnarBlock::new(header);
@@ -1476,8 +1475,7 @@ mod tests {
         let mut buffer = Vec::new();
         let block_header = block.flush_to(&mut buffer, &mut cctx).unwrap().unwrap();
 
-        let mut cursor =
-            std::io::Cursor::new(buffer[std::mem::size_of::<BlockHeader>()..].to_vec());
+        let mut cursor = std::io::Cursor::new(buffer[block_header.encoded_len()..].to_vec());
         let mut reader_block = ColumnarBlock::new(header);
         reader_block.read_from(&mut cursor, block_header).unwrap();
         reader_block.decompress_columns().unwrap();
@@ -1509,8 +1507,7 @@ mod tests {
         let mut buffer = Vec::new();
         let block_header = block.flush_to(&mut buffer, &mut cctx).unwrap().unwrap();
 
-        let mut cursor =
-            std::io::Cursor::new(buffer[std::mem::size_of::<BlockHeader>()..].to_vec());
+        let mut cursor = std::io::Cursor::new(buffer[block_header.encoded_len()..].to_vec());
         let mut reader_block = ColumnarBlock::new(header);
         reader_block.read_from(&mut cursor, block_header).unwrap();
         reader_block.decompress_columns().unwrap();
@@ -1518,5 +1515,146 @@ mod tests {
         let range = BlockRange::new(0, block_header.num_records);
         let rec = reader_block.iter_records(range).next().unwrap();
         let _ = rec.sbuf();
+    }
+
+    // ==================== Column directory, codecs and checksums ====================
+
+    /// Encode one full-feature record; returns (file header, block header, serialized block).
+    fn encoded_full_block() -> (FileHeader, BlockHeader, Vec<u8>) {
+        let header = full_header(1 << 16);
+        let mut block = ColumnarBlock::new(header);
+        let qual = vec![b'I'; 9];
+        block
+            .push(full_record(b"ACGTNACGT", b"TTGGNCCAA", &qual, &qual))
+            .unwrap();
+        let mut buffer = Vec::new();
+        let bh = block
+            .flush_to(&mut buffer, &mut zstd_safe::CCtx::create())
+            .unwrap()
+            .unwrap();
+        (header, bh, buffer)
+    }
+
+    fn decode(header: FileHeader, bytes: &[u8]) -> Result<ColumnarBlock> {
+        let bh = BlockHeader::from_bytes(bytes)?;
+        let mut block = ColumnarBlock::new(header);
+        block.decompress_from_bytes(
+            &bytes[bh.encoded_len()..],
+            bh,
+            &mut zstd_safe::DCtx::create(),
+        )?;
+        Ok(block)
+    }
+
+    #[test]
+    fn test_directory_lists_present_attributes() {
+        let (_, bh, buffer) = encoded_full_block();
+        let attrs: Vec<_> = bh.columns().map(|(a, _)| a).collect();
+        assert_eq!(
+            attrs,
+            [
+                Attribute::SeqLen,
+                Attribute::Seq,
+                Attribute::NPos,
+                Attribute::Flags,
+                Attribute::Headers,
+                Attribute::Quality
+            ]
+        );
+        assert_eq!(BlockHeader::from_bytes(&buffer).unwrap(), bh);
+        assert_eq!(buffer.len(), bh.encoded_len() + bh.block_len());
+        // tiny columns do not compress: the writer falls back to stored
+        assert!(bh.columns().any(|(_, c)| c.codec() == Ok(Codec::Stored)));
+        // headers raw layout: u64 lengths then names
+        let h = bh.get(Attribute::Headers).unwrap();
+        assert_eq!(h.raw_len, 2 * 8 + 10);
+    }
+
+    #[test]
+    fn test_column_corruption_detected() {
+        let (header, bh, buffer) = encoded_full_block();
+        for (attribute, col) in bh.columns() {
+            let mut bad = buffer.clone();
+            bad[bh.encoded_len() + col.offset] ^= 0x01;
+            assert!(
+                matches!(
+                    decode(header, &bad),
+                    Err(Error::CbqError(CbqError::ColumnChecksumMismatch(a))) if a == attribute
+                ),
+                "{attribute:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_unknown_codec_is_an_error() {
+        let (header, bh, mut buffer) = encoded_full_block();
+        // the quality column is the last directory entry; its codec is byte 1 of the entry
+        let entry = bh.encoded_len() - 32;
+        assert_eq!(buffer[entry], Attribute::Quality as u8);
+        buffer[entry + 1] = 200;
+        super::super::block_header::reseal(&mut buffer[..bh.encoded_len()]);
+        let parsed = BlockHeader::from_bytes(&buffer).unwrap();
+        assert_eq!(parsed.get(Attribute::Quality).unwrap().codec(), Err(200));
+        assert!(matches!(
+            decode(header, &buffer),
+            Err(Error::CbqError(CbqError::UnsupportedCodec {
+                attribute: Attribute::Quality,
+                codec: 200
+            }))
+        ));
+    }
+
+    #[test]
+    fn test_raw_len_mismatch_is_an_error() {
+        let (header, bh, mut buffer) = encoded_full_block();
+        // claim a longer quality column: decoding must refuse rather than allocate it
+        let raw_len = bh.encoded_len() - 32 + 16;
+        buffer[raw_len..raw_len + 8].copy_from_slice(&(1u64 << 40).to_le_bytes());
+        super::super::block_header::reseal(&mut buffer[..bh.encoded_len()]);
+        assert!(matches!(
+            decode(header, &buffer),
+            Err(Error::CbqError(CbqError::ColumnLengthMismatch { .. }))
+        ));
+    }
+
+    #[test]
+    fn test_missing_column_is_an_error() {
+        // a file that declares qualities must carry the quality column
+        let (header, _, buffer) = encoded_full_block();
+        let no_qual = FileHeaderBuilder::new()
+            .paired(true)
+            .flags(true)
+            .headers(true)
+            .qualities(false)
+            .build();
+        assert!(decode(no_qual, &buffer).is_err());
+        assert!(decode(header, &buffer).is_ok());
+    }
+
+    #[test]
+    fn test_empty_headers_roundtrip() {
+        let header = FileHeaderBuilder::new().headers(true).build();
+        let mut block = ColumnarBlock::new(header);
+        for _ in 0..3 {
+            block
+                .push(
+                    SequencingRecordBuilder::default()
+                        .s_seq(b"ACGT")
+                        .s_header(b"")
+                        .s_qual(b"IIII")
+                        .build()
+                        .unwrap(),
+                )
+                .unwrap();
+        }
+        let mut buffer = Vec::new();
+        block
+            .flush_to(&mut buffer, &mut zstd_safe::CCtx::create())
+            .unwrap();
+        let decoded = decode(header, &buffer).unwrap();
+        let recs: Vec<_> = decoded.iter_records(BlockRange::new(0, 3)).collect();
+        assert_eq!(recs.len(), 3);
+        assert!(recs.iter().all(|r| r.sheader().is_empty()));
     }
 }
