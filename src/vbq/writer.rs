@@ -9,6 +9,8 @@
 //!
 //! Call `finish()` when done so the embedded index is written.
 
+#![allow(deprecated)] // implements / dispatches the deprecated VBQ writer
+
 use std::io::Write;
 
 use zstd::stream::copy_encode;
@@ -23,6 +25,10 @@ use crate::vbq::index::{INDEX_END_MAGIC, IndexHeader};
 use crate::vbq::{BlockIndex, BlockRange};
 
 /// Builder for configured [`Writer`] instances.
+#[deprecated(
+    since = "0.12.0",
+    note = "VBQ is superseded by CBQ; write CBQ instead. Reading VBQ files stays supported."
+)]
 #[derive(Default)]
 pub struct WriterBuilder {
     /// Header of the file
@@ -72,6 +78,10 @@ impl WriterBuilder {
 /// record would overflow the current one. Create via [`WriterBuilder`]; call
 /// [`Writer::finish`] (also invoked on drop) to flush and embed the index.
 #[derive(Clone)]
+#[deprecated(
+    since = "0.12.0",
+    note = "VBQ is superseded by CBQ; write CBQ instead. Reading VBQ files stays supported."
+)]
 pub struct Writer<W: Write> {
     /// Inner Writer
     inner: W,

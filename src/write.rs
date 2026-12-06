@@ -59,6 +59,8 @@
 //! global.finish().unwrap();
 //! ```
 
+#![allow(deprecated)] // implements / dispatches the deprecated VBQ writer
+
 use std::{io::Write, str::FromStr};
 
 use crate::{BitSize, Policy, Result, SequencingRecord, bq, cbq, error::WriteError, vbq};
@@ -137,6 +139,8 @@ impl Format {
 /// | `xlen(n)` | required if paired | ignored | ignored |
 /// | `policy(p)` | applied | applied | ignored |
 /// | `headless(true)` | applied | applied | applied |
+///
+/// Writing VBQ ([`Format::Vbq`]) is deprecated since 0.12.0; use [`Format::Cbq`].
 #[derive(Debug, Clone)]
 pub struct BinseqWriterBuilder {
     pub(crate) format: Format,
@@ -285,6 +289,10 @@ impl BinseqWriterBuilder {
 
     /// Sets the corresponding values for this builder given an existing VBQ header
     #[must_use]
+    #[deprecated(
+        since = "0.12.0",
+        note = "VBQ is superseded by CBQ; write CBQ instead. Reading VBQ files stays supported."
+    )]
     pub fn from_vbq_header(header: vbq::FileHeader) -> Self {
         Self {
             format: Format::Vbq,
