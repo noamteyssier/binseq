@@ -36,6 +36,11 @@ fn check_block_size(header: &FileHeader, limit: u64, setting: &'static str) -> R
 /// calls per block.
 const READ_BUFFER_SIZE: usize = 1 << 20;
 
+/// Compressed bytes of blocks a thread claims per turn at a stream's lock in parallel
+/// decoding. Claiming one block per turn left threads waiting on the lock's handoff
+/// (about 3 us per block, as long as reading the block); 256 KiB matched mmap at 16 threads.
+const CLAIM_BYTES: usize = 256 << 10;
+
 /// A streaming reader for CBQ files over any [`io::Read`] (pipes, sockets, stdin).
 ///
 /// The reader buffers its input, so there is no need to wrap it in a
@@ -181,8 +186,8 @@ impl<R: io::Read> Reader<R> {
     }
 
     /// Decodes blocks on `num_threads` threads, passing the records in `range` to
-    /// `processor`. Threads take turns reading one block's bytes from the stream and
-    /// decode outside the lock, so at most one block per thread is held in memory.
+    /// `processor`. Threads take turns reading about [`CLAIM_BYTES`] of blocks from the
+    /// stream and decode them outside the lock.
     ///
     /// Returns the stream's record count if it was read to its end.
     fn process_stream<P: ParallelProcessor>(
@@ -218,38 +223,49 @@ impl<R: io::Read> Reader<R> {
                     let mut block = template.clone();
                     let mut proc = processor.clone();
                     s.spawn(move || -> Result<()> {
-                        let mut zbuf = Vec::new();
                         let mut dctx = zstd_safe::DCtx::create();
+                        // blocks claimed in one turn at the lock, and buffers to reuse for them
+                        let mut batch: Vec<(BlockHeader, BlockRange, Vec<u8>)> = Vec::new();
+                        let mut spare: Vec<Vec<u8>> = Vec::new();
                         let mut work = || -> Result<()> {
                             loop {
-                                let (header, b_range) = {
+                                {
                                     let mut g = lock();
-                                    if g.stop {
-                                        return Ok(());
-                                    }
-                                    let Some((header, b_range)) = g.reader.next_raw_block()? else {
-                                        g.stop = true;
-                                        g.exhausted = true;
-                                        return Ok(());
-                                    };
-                                    let end = b_range.cumulative_records as usize;
-                                    if end - header.num_records as usize >= range.end {
-                                        g.stop = true;
-                                        return Ok(());
-                                    }
-                                    if end <= range.start {
-                                        continue; // before the range: read, never decoded
-                                    }
-                                    std::mem::swap(&mut g.reader.zbuf, &mut zbuf);
-                                    (header, b_range)
-                                };
-                                block.decompress_from_bytes(&zbuf, header, &mut dctx)?;
-                                for record in block.iter_records(b_range) {
-                                    if range.contains(&(record.index() as usize)) {
-                                        proc.process_record(record)?;
+                                    let mut claimed = 0;
+                                    while !g.stop && claimed < CLAIM_BYTES {
+                                        let Some((header, b_range)) = g.reader.next_raw_block()?
+                                        else {
+                                            g.stop = true;
+                                            g.exhausted = true;
+                                            break;
+                                        };
+                                        let end = b_range.cumulative_records as usize;
+                                        if end - header.num_records as usize >= range.end {
+                                            g.stop = true;
+                                            break;
+                                        }
+                                        if end <= range.start {
+                                            continue; // before the range: read, never decoded
+                                        }
+                                        let mut zbuf = spare.pop().unwrap_or_default();
+                                        std::mem::swap(&mut g.reader.zbuf, &mut zbuf);
+                                        claimed += zbuf.len();
+                                        batch.push((header, b_range, zbuf));
                                     }
                                 }
-                                proc.on_batch_complete()?;
+                                if batch.is_empty() {
+                                    return Ok(());
+                                }
+                                for (header, b_range, zbuf) in batch.drain(..) {
+                                    block.decompress_from_bytes(&zbuf, header, &mut dctx)?;
+                                    spare.push(zbuf);
+                                    for record in block.iter_records(b_range) {
+                                        if range.contains(&(record.index() as usize)) {
+                                            proc.process_record(record)?;
+                                        }
+                                    }
+                                    proc.on_batch_complete()?;
+                                }
                             }
                         };
                         if let Err(e) = work() {
@@ -337,7 +353,7 @@ impl<R: io::Read> Reader<R> {
 
 /// Decodes a stream on several threads; see [`ParallelReader`].
 ///
-/// One thread at a time reads a block's bytes from the stream; decoding runs in
+/// Threads take turns reading a few blocks (about 256 KiB) from the stream; decoding runs in
 /// parallel. Records before a range's start are read but not decoded, and reading
 /// stops once the range is done. A range past the end of the stream is reported as
 /// an error after the stream's records in it have been processed.
