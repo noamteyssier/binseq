@@ -224,11 +224,9 @@ impl BlockIndex {
     /// Returns the total number of records in the dataset
     #[must_use]
     pub fn num_records(&self) -> usize {
-        self.ranges
-            .iter()
-            .next_back()
-            .map(|r| (r.cumulative_records + u64::from(r.block_records)) as usize)
-            .unwrap_or_default()
+        self.ranges.iter().next_back().map_or(0, |r| {
+            (r.cumulative_records + u64::from(r.block_records)) as usize
+        })
     }
 }
 
