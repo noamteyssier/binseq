@@ -16,7 +16,7 @@ For details on its structure see the [documentation](https://docs.rs/binseq/late
 
 Two earlier variants remain readable:
 
-- **BQ** (`*.bq`): fixed-length records without quality scores. Minimal and fast for uniform reads.
+- **BQ** (`*.bq`): fixed-length records without quality scores. Minimal and fast for uniform reads, but lossy: it cannot store qualities, headers or `N` bases. Reading BQ stays supported, but writing it is deprecated since 0.12 and will be removed.
 - **VBQ** (`*.vbq`): variable-length records with optional quality scores and headers. Superseded by CBQ, which improves on its compression and decoding speed. Reading VBQ stays supported, but writing it is deprecated since 0.12 and will be removed.
 
 All variants support both single and paired sequences.

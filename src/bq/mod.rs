@@ -5,6 +5,12 @@
 //! with minimal overhead. For variable-length records and optional quality
 //! scores use [`cbq`](crate::cbq).
 //!
+//! **Writing BQ is deprecated since 0.12.0.** BQ cannot store qualities, headers or
+//! `N` bases, so it is not lossless; write [`cbq`](crate::cbq) instead. Reading BQ files
+//! ([`MmapReader`](crate::bq::MmapReader), [`StreamReader`](crate::bq::StreamReader),
+//! [`BinseqReader`](crate::BinseqReader)) stays supported;
+//! [`Writer`](crate::bq::Writer) and [`WriterBuilder`](crate::bq::WriterBuilder) will be removed in a future release.
+//!
 //! For detailed information on the file format, see our [paper](https://www.biorxiv.org/content/10.1101/2025.04.08.647863v1).
 //!
 //! ## Usage
@@ -28,6 +34,7 @@
 //! ### Writing
 //!
 //! ```rust
+//! # #![allow(deprecated)]
 //! use binseq::{bq, SequencingRecordBuilder};
 //! use std::io::Cursor;
 //!
@@ -86,4 +93,5 @@ mod writer;
 
 pub use header::{FILE_MAGIC, FileHeader, FileHeaderBuilder, SIZE_HEADER};
 pub use reader::{MmapReader, RefRecord, StreamReader};
+#[allow(deprecated)]
 pub use writer::{Writer, WriterBuilder};

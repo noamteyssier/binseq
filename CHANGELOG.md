@@ -52,6 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Deprecated
 
+- **Writing BQ**: `bq::Writer`, `bq::WriterBuilder` and `BinseqWriterBuilder::from_bq_header` are deprecated (as is `BinseqWriterBuilder::new(Format::Bq)` in the docs) and will be removed in a future release. BQ cannot store qualities, headers or `N` bases, so it is not lossless; write CBQ instead. Reading BQ files (`bq::MmapReader`, `bq::StreamReader`, `BinseqReader`) stays supported.
 - **Writing VBQ**: `vbq::Writer`, `vbq::WriterBuilder` and `BinseqWriterBuilder::from_vbq_header` are deprecated (as is `BinseqWriterBuilder::new(Format::Vbq)` in the docs) and will be removed in a future release. Write CBQ instead; it supersedes VBQ in both size and speed. Reading VBQ files (`vbq::MmapReader`, `BinseqReader`) stays supported.
 
 ### Fixed
