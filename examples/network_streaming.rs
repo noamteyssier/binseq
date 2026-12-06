@@ -1,3 +1,5 @@
+#![allow(deprecated)] // writes BQ, deprecated since 0.12.0
+
 use std::io::{BufReader, BufWriter};
 use std::net::{TcpListener, TcpStream};
 use std::thread;

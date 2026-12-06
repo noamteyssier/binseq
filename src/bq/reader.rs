@@ -1083,6 +1083,7 @@ mod tests {
 
     // ==================== StreamReader Tests ====================
 
+    #[allow(deprecated)] // writing BQ is deprecated; these tests read it
     fn build_stream_bytes(paired: bool) -> Vec<u8> {
         use crate::SequencingRecordBuilder;
         use crate::bq::{FileHeaderBuilder, WriterBuilder};

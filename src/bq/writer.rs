@@ -1,5 +1,7 @@
 //! BQ writer for encoding nucleotide sequences into fixed-length binary records.
 
+#![allow(deprecated)] // implements the deprecated BQ writer
+
 use std::io::Write;
 
 use super::FileHeader;
@@ -33,6 +35,10 @@ fn write_buffer<W: Write>(writer: &mut W, ebuf: &[u64]) -> Result<()> {
 /// # Ok(())
 /// # }
 /// ```
+#[deprecated(
+    since = "0.12.0",
+    note = "BQ is lossy (no qualities, headers or N); write CBQ instead. Reading BQ files stays supported."
+)]
 #[derive(Default)]
 pub struct WriterBuilder {
     /// Required header defining sequence lengths and format
@@ -79,6 +85,10 @@ impl WriterBuilder {
 /// Headless mode skips writing the file header, for parallel writing where
 /// only one writer should emit it.
 #[derive(Clone)]
+#[deprecated(
+    since = "0.12.0",
+    note = "BQ is lossy (no qualities, headers or N); write CBQ instead. Reading BQ files stays supported."
+)]
 pub struct Writer<W: Write> {
     /// The underlying writer for output
     inner: W,
