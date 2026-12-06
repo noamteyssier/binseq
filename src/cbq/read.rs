@@ -48,10 +48,12 @@ impl<R: io::Read> Reader<R> {
         inner.read_exact(&mut header_buf)?;
         let header = FileHeader::from_bytes(&header_buf)?;
         check_block_size(&header, max_block_size, "Reader::with_max_block_size")?;
+        let mut block = ColumnarBlock::new(header);
+        block.max_block_size = max_block_size;
 
         Ok(Self {
             inner,
-            block: ColumnarBlock::new(header),
+            block,
             iheader: None,
             pos: header_buf.len() as u64,
         })
@@ -165,11 +167,13 @@ impl MmapReader {
         let header = FileHeader::from_bytes(&inner)?;
         check_block_size(&header, max_block_size, "MmapReader::with_max_block_size")?;
         let index = Index::load(&inner, header.version)?;
+        let mut block = ColumnarBlock::new(header);
+        block.max_block_size = max_block_size;
 
         Ok(Self {
             inner: Arc::new(inner),
             index: Arc::new(index),
-            block: ColumnarBlock::new(header),
+            block,
             dctx: zstd_safe::DCtx::create(),
         })
     }

@@ -14,7 +14,9 @@ use super::codec::PhraseMethod;
 use super::codec::{self, Attribute, Codec, CodecPolicy};
 use super::header_codec;
 use super::utils::{calculate_offsets, extension_read, resize_uninit, span};
-use super::{BlockHeader, BlockRange, Column, DEFAULT_COMPRESSION_LEVEL, FileHeader};
+use super::{
+    BlockHeader, BlockRange, Column, DEFAULT_COMPRESSION_LEVEL, DEFAULT_MAX_BLOCK_SIZE, FileHeader,
+};
 use crate::SequencingRecord;
 
 /// Bytes each record counts against `block_size` beyond its configured size.
@@ -57,6 +59,9 @@ pub struct ColumnarBlock {
     // reusable offset buffers
     l_seq_offsets: Vec<u64>,
     l_header_offsets: Vec<u64>,
+
+    /// The reading side's absolute limit on decoded sizes (the reader's `max_block_size`)
+    pub(crate) max_block_size: u64,
 
     /// Number of records in the block (a pair counts as one record)
     pub(crate) num_records: usize,
@@ -111,6 +116,7 @@ impl ColumnarBlock {
             header,
             default_quality_score: DEFAULT_QUALITY_SCORE,
             level: DEFAULT_COMPRESSION_LEVEL,
+            max_block_size: DEFAULT_MAX_BLOCK_SIZE,
             ..Default::default()
         }
     }
@@ -704,19 +710,20 @@ impl ColumnarBlock {
         }
         // The writer's accounting (`record_size`) holds for every block it writes; checking it
         // first bounds every allocation below by a small multiple of `block_size`. Version 1
-        // writers counted no per-record overhead, but every non-empty sequence takes a word.
+        // writers counted no per-record overhead, so their lengths columns are bounded by the
+        // reader's limit instead (never rejecting a file they wrote).
         let block_size = u128::from(self.header.block_size);
-        let (overhead, min_seq_bytes) = if header.version() == 1 {
-            (0, u128::from(header.num_sequences) * 8)
+        let (overhead, seq_lens_limit) = if header.version() == 1 {
+            (0, u128::from(self.max_block_size))
         } else {
-            (RECORD_OVERHEAD as u128, 0)
+            (RECORD_OVERHEAD as u128, u128::MAX) // already bounded by `min_size`
         };
         let quals = u128::from(self.header.has_qualities()) * u128::from(header.nuclen);
         let flags = u128::from(self.header.has_flags()) * 8;
         let min_size = u128::from(header.num_records) * (overhead + flags)
             + u128::from(header.nuclen).div_ceil(32) * 8
             + quals;
-        if min_size > block_size || min_seq_bytes > block_size {
+        if min_size > block_size || u128::from(header.num_sequences) * 8 > seq_lens_limit {
             return Err(CbqError::MalformedBlock("block exceeds the file's block_size").into());
         }
         self.nuclen = header.nuclen as usize;
@@ -2385,5 +2392,50 @@ mod tests {
         ));
         assert!(forge(24, 1 << 40).is_err());
         assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    /// A version 1 block of empty records (which the old writer counted as 0 bytes) decodes
+    /// although its sequence-length column exceeds `block_size`.
+    #[test]
+    fn test_v1_empty_records_decode() {
+        let n = 100u64;
+        let seq_lens = zstd::encode_all(&vec![0u8; n as usize * 8][..], 0).unwrap();
+        let seq = zstd::encode_all(&[][..], 0).unwrap();
+        // RawHeaderV1: magic, version, padding, 7 compressed lengths, nuclen, len_nef,
+        // num_records, num_sequences
+        let mut bytes = b"BLK\x01\0\0\0\0".to_vec();
+        for v in [
+            seq_lens.len() as u64,
+            0,
+            0,
+            seq.len() as u64,
+            0,
+            0,
+            0,
+            0,
+            0,
+            n,
+            n,
+        ] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        bytes.extend_from_slice(&seq_lens);
+        bytes.extend_from_slice(&seq);
+
+        let block = decode(unpaired_header(64), &bytes).unwrap();
+        assert!(n * 8 > 64);
+        let range = BlockRange::new(0, n);
+        assert_eq!(
+            block.iter_records(range).filter(|r| r.slen() == 0).count(),
+            n as usize
+        );
+
+        // the reader's absolute limit still applies
+        let mut limited = ColumnarBlock::new(unpaired_header(64));
+        limited.max_block_size = n * 8 - 1;
+        let bh = BlockHeader::from_bytes(&bytes).unwrap();
+        let data = &bytes[bh.encoded_len()..];
+        let dctx = &mut zstd_safe::DCtx::create();
+        assert!(limited.decompress_from_bytes(data, bh, dctx).is_err());
     }
 }
