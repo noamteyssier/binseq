@@ -168,17 +168,17 @@ impl<'a> FastxEncoderBuilder<'a> {
                     break;
                 }
                 let (sseq, xseq) = (rec1.seq(), rec2.as_ref().map(Record::seq));
-                let mut record = SequencingRecord::new().segment(SequencingSegment {
-                    seq: &sseq,
-                    qual: rec1.qual(),
-                    header: Some(rec1.id()),
-                });
+                let mut record = SequencingRecord::new().segment(
+                    SequencingSegment::new(&sseq)
+                        .opt_qual(rec1.qual())
+                        .header(rec1.id()),
+                );
                 if let (Some(seq), Some(rec2)) = (xseq.as_deref(), &rec2) {
-                    record = record.segment(SequencingSegment {
-                        seq,
-                        qual: rec2.qual(),
-                        header: Some(rec2.id()),
-                    });
+                    record = record.segment(
+                        SequencingSegment::new(seq)
+                            .opt_qual(rec2.qual())
+                            .header(rec2.id()),
+                    );
                 }
                 if !w.push_sample(record)? {
                     break;
@@ -264,11 +264,11 @@ impl<'a> Encoder<'a> {
 impl<Rf: Record> ParallelProcessor<Rf> for Encoder<'_> {
     fn process_record(&mut self, record: Rf) -> paraseq::Result<()> {
         let seq = record.seq();
-        let seq_record = SequencingRecord::new().segment(SequencingSegment {
-            seq: &seq,
-            qual: record.qual(),
-            header: Some(record.id()),
-        });
+        let seq_record = SequencingRecord::new().segment(
+            SequencingSegment::new(&seq)
+                .opt_qual(record.qual())
+                .header(record.id()),
+        );
         self.thread_writer
             .push(seq_record)
             .map_err(IntoParaseqError::into_paraseq_error)?;
@@ -297,16 +297,16 @@ impl<Rf: Record> PairedParallelProcessor<Rf> for Encoder<'_> {
         let sseq = record1.seq();
         let xseq = record2.seq();
         let seq_record = SequencingRecord::new()
-            .segment(SequencingSegment {
-                seq: &sseq,
-                qual: record1.qual(),
-                header: Some(record1.id()),
-            })
-            .segment(SequencingSegment {
-                seq: &xseq,
-                qual: record2.qual(),
-                header: Some(record2.id()),
-            });
+            .segment(
+                SequencingSegment::new(&sseq)
+                    .opt_qual(record1.qual())
+                    .header(record1.id()),
+            )
+            .segment(
+                SequencingSegment::new(&xseq)
+                    .opt_qual(record2.qual())
+                    .header(record2.id()),
+            );
 
         self.thread_writer
             .push(seq_record)

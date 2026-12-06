@@ -36,6 +36,22 @@ impl<'a> SequencingSegment<'a> {
         self.header = Some(header);
         self
     }
+
+    /// Sets the quality scores from an `Option` (as parsers return them).
+    #[inline]
+    #[must_use]
+    pub const fn opt_qual(mut self, qual: Option<&'a [u8]>) -> Self {
+        self.qual = qual;
+        self
+    }
+
+    /// Sets the header from an `Option`.
+    #[inline]
+    #[must_use]
+    pub const fn opt_header(mut self, header: Option<&'a [u8]>) -> Self {
+        self.header = header;
+        self
+    }
 }
 
 /// Most segments a record built with [`SequencingRecord::segment`] can hold. Use
@@ -329,11 +345,9 @@ mod tests {
     use crate::Error;
 
     fn seg<'a>(seq: &'a [u8], qual: Option<&'a [u8]>) -> SequencingSegment<'a> {
-        SequencingSegment {
-            seq,
-            qual,
-            header: Some(b"h"),
-        }
+        SequencingSegment::new(seq)
+            .opt_qual(qual)
+            .opt_header(Some(b"h"))
     }
 
     #[test]
