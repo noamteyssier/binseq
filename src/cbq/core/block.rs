@@ -12,6 +12,7 @@ use crate::{BinseqRecord, BitSize, DEFAULT_QUALITY_SCORE, IntoBinseqError, Resul
 #[cfg(test)]
 use super::codec::PhraseMethod;
 use super::codec::{self, Attribute, Codec, CodecPolicy};
+use super::header_codec;
 use super::utils::{calculate_offsets, extension_read, resize_uninit, span};
 use super::{BlockHeader, BlockRange, Column, FileHeader};
 use crate::SequencingRecord;
@@ -449,10 +450,14 @@ impl ColumnarBlock {
             put(Attribute::Flags, &[cast_slice(&self.flags)])?;
         }
         if self.header.has_headers() {
-            put(
-                Attribute::Headers,
-                &[cast_slice(&self.l_headers), &self.headers],
-            )?;
+            let offset = self.zbuf.len();
+            let codec = self.encode_headers(cctx)?;
+            columns[Attribute::Headers as usize] = Some(BlockHeader::column(
+                codec,
+                offset,
+                &self.zbuf[offset..],
+                self.l_headers.len() * 8 + self.headers.len(),
+            ));
         }
         if self.header.has_qualities() {
             let offset = self.zbuf.len();
@@ -471,6 +476,36 @@ impl ColumnarBlock {
             self.nuclen as u64,
             &columns,
         ))
+    }
+
+    /// Append the headers column to `zbuf` under the headers [`CodecPolicy`].
+    ///
+    /// The tokenizer is opt-in (`Fixed(NameTok)`): it decodes slower than zstd, so `Auto`
+    /// writes zstd. A block whose names do not tokenize, or that the tokenizer would not
+    /// shrink, falls back to zstd.
+    fn encode_headers(&mut self, cctx: &mut zstd_safe::CCtx) -> Result<Codec> {
+        let (zbuf, names) = (&mut self.zbuf, self.headers.as_slice());
+        let parts = [cast_slice(&self.l_headers), names];
+        match self.policies[Attribute::Headers as usize] {
+            CodecPolicy::Fixed(Codec::Stored) => {
+                zbuf.extend_from_slice(parts[0]);
+                zbuf.extend_from_slice(names);
+                Ok(Codec::Stored)
+            }
+            // an all-empty-name block has nothing to tokenize
+            CodecPolicy::Fixed(Codec::NameTok) if !names.is_empty() => {
+                let start = zbuf.len();
+                let stride = if self.header.is_paired() { 2 } else { 1 };
+                if header_codec::encode(names, &self.l_headers, stride, cctx, zbuf)?
+                    && zbuf.len() - start < parts[0].len() + names.len()
+                {
+                    return Ok(Codec::NameTok);
+                }
+                zbuf.truncate(start);
+                codec::encode_into(zbuf, &parts, cctx)
+            }
+            _ => codec::encode_into(zbuf, &parts, cctx),
+        }
     }
 
     /// Append the quality column to `zbuf` under the quality [`CodecPolicy`].
@@ -778,6 +813,30 @@ impl ColumnarBlock {
                 found: col.raw_len,
             }
             .into());
+        }
+        if Self::column_codec(Attribute::Headers, &col)? == Codec::NameTok {
+            let src = Self::column_bytes(bytes, Attribute::Headers, &col)?;
+            let names_len = col.raw_len as usize - lens_len;
+            self.headers.clear();
+            self.l_headers.clear();
+            // `max(n_seq)`: the tokenizer's own sanity bound wants at least a byte per name
+            header_codec::decode(
+                src,
+                n_seq,
+                names_len.max(n_seq),
+                dctx,
+                &mut self.headers,
+                &mut self.l_headers,
+            )?;
+            if self.headers.len() != names_len {
+                return Err(CbqError::ColumnLengthMismatch {
+                    attribute: Attribute::Headers,
+                    expected: col.raw_len,
+                    found: (lens_len + self.headers.len()) as u64,
+                }
+                .into());
+            }
+            return Ok(());
         }
         resize_uninit(&mut self.headers, col.raw_len as usize);
         Self::decode_column(bytes, Attribute::Headers, &col, &mut self.headers, dctx)?;
@@ -1962,5 +2021,176 @@ mod tests {
                 ..
             }))
         ));
+    }
+
+    // ==================== Tokenized header column ====================
+
+    fn illumina_names(n: u64) -> Vec<Vec<u8>> {
+        (0..n)
+            .map(|i| {
+                format!(
+                    "LH00544:371:232MVLLT3:8:1101:{}:{}",
+                    (i * 7919) % 30000,
+                    1000 + i * 16
+                )
+                .into_bytes()
+            })
+            .collect()
+    }
+
+    /// Flushes `names` (mate pairs when `paired`) through `block`, checks they decode back
+    /// on both read paths, and returns the headers codec used.
+    fn flush_names(block: &mut ColumnarBlock, names: &[Vec<u8>]) -> (Codec, Vec<u8>) {
+        let paired = block.header.is_paired();
+        for pair in names.chunks(if paired { 2 } else { 1 }) {
+            let mut rec = SequencingRecordBuilder::default()
+                .s_seq(b"ACGT")
+                .s_header(&pair[0]);
+            if paired {
+                rec = rec.x_seq(b"TTGG").x_header(&pair[1]);
+            }
+            block.push(rec.build().unwrap()).unwrap();
+        }
+        let mut buffer = Vec::new();
+        let bh = block
+            .flush_to(&mut buffer, &mut zstd_safe::CCtx::create())
+            .unwrap()
+            .unwrap();
+
+        let header = block.header;
+        let mut stream = ColumnarBlock::new(header);
+        stream
+            .read_from(&mut &buffer[bh.encoded_len()..], bh)
+            .unwrap();
+        stream.decompress_columns().unwrap();
+        let mmap = decode(header, &buffer).unwrap();
+        for decoded in [&stream, &mmap] {
+            let got: Vec<Vec<u8>> = decoded
+                .iter_records(BlockRange::new(0, bh.num_records))
+                .flat_map(|r| {
+                    let mut v = vec![r.sheader().to_vec()];
+                    if paired {
+                        v.push(r.xheader().to_vec());
+                    }
+                    v
+                })
+                .collect();
+            assert_eq!(got, names);
+        }
+        let col = bh.get(Attribute::Headers).unwrap();
+        let n_bytes: usize = names.iter().map(Vec::len).sum();
+        assert_eq!(col.raw_len as usize, names.len() * 8 + n_bytes);
+        (col.codec().unwrap(), buffer)
+    }
+
+    fn name_block(paired: bool, policy: CodecPolicy) -> ColumnarBlock {
+        let header = FileHeaderBuilder::new()
+            .paired(paired)
+            .headers(true)
+            .qualities(false)
+            .build();
+        let mut block = ColumnarBlock::new(header);
+        block.set_codec_policy(Attribute::Headers, policy).unwrap();
+        block
+    }
+
+    #[test]
+    fn test_name_tok_is_opt_in() {
+        let names = illumina_names(500);
+        let mut block = name_block(false, CodecPolicy::Auto);
+        assert_eq!(flush_names(&mut block, &names).0, Codec::Zstd);
+        let mut block = name_block(false, CodecPolicy::Fixed(Codec::NameTok));
+        assert_eq!(flush_names(&mut block, &names).0, Codec::NameTok);
+        assert_eq!(flush_names(&mut block, &names).0, Codec::NameTok);
+    }
+
+    #[test]
+    fn test_name_tok_paired_roundtrip() {
+        let names: Vec<Vec<u8>> = illumina_names(250)
+            .into_iter()
+            .flat_map(|n| {
+                let mut x = n.clone();
+                x.extend_from_slice(b" 2:N:0:ACGT");
+                let mut s = n;
+                s.extend_from_slice(b" 1:N:0:ACGT");
+                [s, x]
+            })
+            .collect();
+        let mut block = name_block(true, CodecPolicy::Fixed(Codec::NameTok));
+        assert_eq!(flush_names(&mut block, &names).0, Codec::NameTok);
+    }
+
+    #[test]
+    fn test_unshaped_names_fall_back_to_zstd() {
+        let ragged: Vec<Vec<u8>> = (0..200)
+            .map(|i| "x1:".repeat(1 + i % 7).into_bytes())
+            .collect();
+        for policy in [CodecPolicy::Auto, CodecPolicy::Fixed(Codec::NameTok)] {
+            let mut block = name_block(false, policy);
+            assert_eq!(
+                flush_names(&mut block, &ragged).0,
+                Codec::Zstd,
+                "{policy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_fixed_header_codecs() {
+        let names = illumina_names(300);
+        for codec in [Codec::NameTok, Codec::Zstd, Codec::Stored] {
+            let mut block = name_block(false, CodecPolicy::Fixed(codec));
+            assert_eq!(flush_names(&mut block, &names).0, codec);
+        }
+    }
+
+    #[test]
+    fn test_empty_names_never_tokenized() {
+        for policy in [CodecPolicy::Auto, CodecPolicy::Fixed(Codec::NameTok)] {
+            let mut block = name_block(false, policy);
+            assert_ne!(
+                flush_names(&mut block, &vec![Vec::new(); 50]).0,
+                Codec::NameTok
+            );
+        }
+    }
+
+    #[test]
+    fn test_name_tok_only_valid_for_headers() {
+        let mut block = name_block(false, CodecPolicy::Auto);
+        assert!(
+            block
+                .set_codec_policy(Attribute::Quality, CodecPolicy::Fixed(Codec::NameTok))
+                .is_err()
+        );
+        // a reader refuses a tokenized quality column
+        let (header, bh, mut buffer) = encoded_full_block();
+        let entry = bh.encoded_len() - 32;
+        assert_eq!(buffer[entry], Attribute::Quality as u8);
+        buffer[entry + 1] = Codec::NameTok as u8;
+        super::super::block_header::reseal(&mut buffer[..bh.encoded_len()]);
+        assert!(matches!(
+            decode(header, &buffer),
+            Err(Error::CbqError(CbqError::UnsupportedCodec {
+                attribute: Attribute::Quality,
+                codec: 3
+            }))
+        ));
+    }
+
+    #[test]
+    fn test_name_tok_raw_len_checked() {
+        let mut block = name_block(false, CodecPolicy::Fixed(Codec::NameTok));
+        let (_, mut buffer) = flush_names(&mut block, &illumina_names(100));
+        let bh = BlockHeader::from_bytes(&buffer).unwrap();
+        let col = *bh.get(Attribute::Headers).unwrap();
+        // the headers entry is last (no qualities); its raw_len is bytes 16..24 of the entry
+        let entry = bh.encoded_len() - 32;
+        assert_eq!(buffer[entry], Attribute::Headers as u8);
+        for raw_len in [col.raw_len - 1, col.raw_len + 1, 1 << 40] {
+            buffer[entry + 16..entry + 24].copy_from_slice(&raw_len.to_le_bytes());
+            super::super::block_header::reseal(&mut buffer[..bh.encoded_len()]);
+            assert!(decode(block.header, &buffer).is_err(), "{raw_len}");
+        }
     }
 }

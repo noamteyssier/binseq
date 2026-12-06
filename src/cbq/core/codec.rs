@@ -69,6 +69,10 @@ pub enum Codec {
     Zstd = 1,
     /// One self-describing [`phrase_codec`] buffer (phrase or trie method). `Quality` only.
     Phrase = 2,
+    /// Names split into typed columns, each coded on its own (see `header_codec`).
+    /// Stands in for the whole `Headers` raw layout: the lengths are implied by the
+    /// tokens. `Headers` only.
+    NameTok = 3,
 }
 
 impl Codec {
@@ -77,6 +81,7 @@ impl Codec {
             0 => Some(Self::Stored),
             1 => Some(Self::Zstd),
             2 => Some(Self::Phrase),
+            3 => Some(Self::NameTok),
             _ => None,
         }
     }
@@ -87,6 +92,7 @@ impl Codec {
         match self {
             Self::Stored | Self::Zstd => true,
             Self::Phrase => attribute == Attribute::Quality,
+            Self::NameTok => attribute == Attribute::Headers,
         }
     }
 }
@@ -98,13 +104,15 @@ impl Codec {
 pub enum CodecPolicy {
     /// Always this codec (still [`Codec::Stored`] in a block it would not shrink).
     /// `Fixed(Codec::Phrase)` lets the phrase codec pick its method on the first block.
+    /// `Fixed(Codec::NameTok)` falls back to zstd in a block whose names do not tokenize.
     Fixed(Codec),
     /// [`Codec::Phrase`] with a fixed method, e.g. [`PhraseMethod::Trie`] for its faster
     /// decode where it is slightly larger. `Quality` only.
     Phrase(PhraseMethod),
     /// The smallest of the codecs valid for the attribute, trialled on the writer's first
     /// block and kept for its later blocks. Only `Quality` has more than one candidate
-    /// (zstd and phrase); every other attribute uses zstd.
+    /// (zstd and phrase); every other attribute uses zstd. [`Codec::NameTok`] is opt-in
+    /// (`Fixed`) for now: it is smaller than zstd but slower to decode.
     #[default]
     Auto,
 }
@@ -233,8 +241,8 @@ pub(crate) fn phrase_decode_into(
     Ok(())
 }
 
-/// Decodes `src` into exactly `dst.len()` bytes. [`Codec::Phrase`] goes through
-/// [`phrase_decode_into`] instead, which decodes straight into a `Vec`.
+/// Decodes `src` into exactly `dst.len()` bytes. [`Codec::Phrase`] and
+/// [`Codec::NameTok`] decode straight into a `Vec` through their own paths.
 pub(crate) fn decode_into(
     attribute: Attribute,
     codec: Codec,
@@ -252,7 +260,7 @@ pub(crate) fn decode_into(
         Codec::Zstd => dctx
             .decompress(dst, src)
             .map_err(|e| io::Error::other(zstd_safe::get_error_name(e)))?,
-        Codec::Phrase => {
+        Codec::Phrase | Codec::NameTok => {
             return Err(CbqError::UnsupportedCodec {
                 attribute,
                 codec: codec as u8,

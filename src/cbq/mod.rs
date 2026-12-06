@@ -67,7 +67,8 @@
 //! does not store has no column. The codec is chosen per column per block, so a reader
 //! follows the directory and never needs writer settings; a writer picks codecs with a
 //! [`CodecPolicy`](crate::cbq::CodecPolicy) per attribute (by default zstd, and for quality
-//! scores whichever of zstd and the phrase codec is smaller on its first block). Attributes:
+//! scores whichever of zstd and the phrase codec is smaller on its first block; the header
+//! tokenizer is opt-in). Attributes:
 //!
 //! 1. `SeqLen` - sequence lengths
 //! 2. `Seq` - sequence data (2-bit encoded)

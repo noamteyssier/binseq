@@ -2,6 +2,7 @@ mod block;
 mod block_header;
 mod codec;
 mod header;
+mod header_codec;
 mod index;
 pub(crate) mod utils;
 
