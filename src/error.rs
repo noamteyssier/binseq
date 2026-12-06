@@ -279,10 +279,6 @@ pub enum CbqError {
     #[error("Unable to cast bytes to Index - likely an alignment error")]
     IndexCastingError,
 
-    /// A block names an attribute this library does not know
-    #[error("Unknown CBQ column attribute id {0}")]
-    UnknownAttribute(u8),
-
     /// A column uses a codec this library does not support
     #[error("Unsupported codec id {codec} for CBQ column {attribute:?}")]
     UnsupportedCodec {

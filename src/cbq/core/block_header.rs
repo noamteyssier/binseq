@@ -92,6 +92,10 @@ impl Column {
 ///
 /// Columns appear in ascending attribute id, at most once each, and their stored bytes
 /// follow the header in the same order. Absent columns are absent attributes.
+///
+/// Columns with attribute ids this library does not know are skipped: their bytes are
+/// stepped over and their ids are reported by [`unknown_attributes`](Self::unknown_attributes).
+/// New attributes are therefore additive only; anything else needs a new block version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockHeader {
     version: u8,
@@ -109,6 +113,12 @@ pub struct BlockHeader {
 
     /// Version 1 only: the separate zstd header-length column
     pub(crate) legacy_header_len: Option<Column>,
+
+    /// Bitset of skipped unknown attribute ids
+    unknown: [u64; 4],
+
+    /// Total stored size of the skipped columns
+    unknown_len: u64,
 
     /// Size of the serialized header in bytes
     encoded_len: usize,
@@ -133,6 +143,8 @@ impl BlockHeader {
             nuclen,
             columns: *columns,
             legacy_header_len: None,
+            unknown: [0; 4],
+            unknown_len: 0,
             encoded_len: PREFIX_LEN + n_cols * COLUMN_LEN,
         }
     }
@@ -168,6 +180,12 @@ impl BlockHeader {
             .filter_map(|(a, c)| c.as_ref().map(|c| (*a, c)))
     }
 
+    /// Attribute ids present in the block but unknown to this library, in ascending order.
+    /// Their columns were skipped, so a newer writer's data may be missing from the records.
+    pub fn unknown_attributes(&self) -> impl Iterator<Item = u8> + '_ {
+        (0..=u8::MAX).filter(|&id| self.unknown[id as usize / 64] >> (id % 64) & 1 == 1)
+    }
+
     /// Size of the serialized block header in bytes.
     #[must_use]
     pub fn encoded_len(&self) -> usize {
@@ -183,7 +201,7 @@ impl BlockHeader {
             .iter()
             .flatten()
             .chain(&self.legacy_header_len)
-            .fold(0u64, |acc, c| acc.saturating_add(c.z_len)) as usize
+            .fold(self.unknown_len, |acc, c| acc.saturating_add(c.z_len)) as usize
     }
 
     /// Total header length given its first [`PEEK_LEN`](Self::PEEK_LEN) bytes.
@@ -224,12 +242,12 @@ impl BlockHeader {
         }
 
         let mut columns = [None; Attribute::COUNT];
+        let mut unknown = [0u64; 4];
+        let mut unknown_len = 0u64;
         let mut offset = 0;
         let mut last: Option<u8> = None;
         for entry in bytes[PREFIX_LEN..].as_chunks::<COLUMN_LEN>().0 {
             let raw: RawColumn = bytemuck::pod_read_unaligned(entry);
-            let attribute = Attribute::from_u8(raw.attribute)
-                .ok_or(CbqError::UnknownAttribute(raw.attribute))?;
             if last.is_some_and(|l| l >= raw.attribute) {
                 return Err(CbqError::MalformedBlock("columns out of order").into());
             }
@@ -237,13 +255,19 @@ impl BlockHeader {
                 return Err(CbqError::MalformedBlock("nonzero reserved bytes").into());
             }
             last = Some(raw.attribute);
-            columns[attribute as usize] = Some(Column {
+            let column = Column {
                 codec: raw.codec,
                 offset,
                 z_len: raw.z_len,
                 raw_len: raw.raw_len,
                 checksum: Some(raw.checksum),
-            });
+            };
+            if let Some(attribute) = Attribute::from_u8(raw.attribute) {
+                columns[attribute as usize] = Some(column);
+            } else {
+                unknown[raw.attribute as usize / 64] |= 1 << (raw.attribute % 64);
+                unknown_len = unknown_len.saturating_add(raw.z_len);
+            }
             offset = usize::try_from(raw.z_len)
                 .ok()
                 .and_then(|z| offset.checked_add(z))
@@ -257,6 +281,8 @@ impl BlockHeader {
             nuclen: prefix.nuclen,
             columns,
             legacy_header_len: None,
+            unknown,
+            unknown_len,
             encoded_len: len,
         })
     }
@@ -305,11 +331,13 @@ impl BlockHeader {
             nuclen: h.nuclen,
             columns: [seq_len, seq, npos, flags, headers, qual],
             legacy_header_len: header_len,
+            unknown: [0; 4],
+            unknown_len: 0,
             encoded_len: size_of::<RawHeaderV1>(),
         }
     }
 
-    /// Serializes a version 2 header.
+    /// Serializes a version 2 header (without any skipped unknown columns).
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         debug_assert_eq!(self.version, 2, "only version 2 headers are written");

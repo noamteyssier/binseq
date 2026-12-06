@@ -1790,6 +1790,58 @@ mod tests {
     }
 
     #[test]
+    fn test_unknown_attribute_is_skipped() {
+        fn records(block: &ColumnarBlock, n: u64) -> Vec<(Option<u64>, Vec<Vec<u8>>)> {
+            block
+                .iter_records(BlockRange::new(0, n))
+                .map(|r| {
+                    let fields = [r.sseq(), r.xseq(), r.sheader(), r.xheader(), r.squal()];
+                    let fields = fields.into_iter().chain([r.xqual()]).map(<[u8]>::to_vec);
+                    (r.flag(), fields.collect())
+                })
+                .collect()
+        }
+
+        let (header, bh, buffer) = encoded_full_block();
+        let expected = records(&decode(header, &buffer).unwrap(), bh.num_records);
+
+        // forge a trailing column with attribute id 6 (unknown to this build)
+        let payload = b"from the future";
+        let mut entry = vec![6, 1, 0, 0, 0, 0, 0, 0];
+        entry.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        entry.extend_from_slice(&99u64.to_le_bytes());
+        entry.extend_from_slice(&xxh3_64(payload).to_le_bytes());
+        let mut forged = buffer[..bh.encoded_len()].to_vec();
+        forged[4] += 1;
+        forged.extend_from_slice(&entry);
+        super::super::block_header::reseal(&mut forged);
+        forged.extend_from_slice(&buffer[bh.encoded_len()..]);
+        forged.extend_from_slice(payload);
+
+        let fbh = BlockHeader::from_bytes(&forged).unwrap();
+        assert_eq!(fbh.unknown_attributes().collect::<Vec<_>>(), [6]);
+        assert_eq!(bh.unknown_attributes().count(), 0);
+        assert_eq!(forged.len(), fbh.encoded_len() + fbh.block_len());
+        assert_eq!(fbh.columns().count(), bh.columns().count());
+
+        let mut stream = ColumnarBlock::new(header);
+        stream
+            .read_from(&mut &forged[fbh.encoded_len()..], fbh)
+            .unwrap();
+        stream.decompress_columns().unwrap();
+        let mmap = decode(header, &forged).unwrap();
+        assert_eq!(records(&stream, fbh.num_records), expected);
+        assert_eq!(records(&mmap, fbh.num_records), expected);
+
+        // unknown ids still obey the ascending order rule
+        let mut bad = forged[..fbh.encoded_len()].to_vec();
+        let last = bad.len() - 32;
+        bad[last] = Attribute::Quality as u8;
+        super::super::block_header::reseal(&mut bad);
+        assert!(BlockHeader::from_bytes(&bad).is_err());
+    }
+
+    #[test]
     fn test_raw_len_mismatch_is_an_error() {
         let (header, bh, mut buffer) = encoded_full_block();
         // claim a longer quality column: decoding must refuse rather than allocate it
