@@ -451,7 +451,8 @@ impl ColumnarBlock {
                 }
                 Codec::Stored
             } else {
-                codec::encode_into(zbuf, parts, cctx)?
+                let min_saving = policies[attribute as usize].min_zstd_saving();
+                codec::encode_into(zbuf, parts, cctx, min_saving)?
             };
             let raw_len = parts.iter().map(|p| p.len()).sum();
             columns[attribute as usize] = Some(BlockHeader::column(
@@ -513,7 +514,8 @@ impl ColumnarBlock {
     fn encode_headers(&mut self, cctx: &mut zstd_safe::CCtx) -> Result<Codec> {
         let (zbuf, names) = (&mut self.zbuf, self.headers.as_slice());
         let parts = [cast_slice(&self.l_headers), names];
-        match self.policies[Attribute::Headers as usize] {
+        let policy = self.policies[Attribute::Headers as usize];
+        match policy {
             CodecPolicy::Fixed(Codec::Stored) => {
                 zbuf.extend_from_slice(parts[0]);
                 zbuf.extend_from_slice(names);
@@ -529,9 +531,9 @@ impl ColumnarBlock {
                     return Ok(Codec::NameTok);
                 }
                 zbuf.truncate(start);
-                codec::encode_into(zbuf, &parts, cctx)
+                codec::encode_into(zbuf, &parts, cctx, 0)
             }
-            _ => codec::encode_into(zbuf, &parts, cctx),
+            _ => codec::encode_into(zbuf, &parts, cctx, policy.min_zstd_saving()),
         }
     }
 
@@ -556,7 +558,7 @@ impl ColumnarBlock {
                 Codec::Stored
             }
             (CodecPolicy::Fixed(Codec::Zstd), _) | (CodecPolicy::Auto, Some(QualChoice::Zstd)) => {
-                codec::encode_into(zbuf, &[qual], cctx)?
+                codec::encode_into(zbuf, &[qual], cctx, 0)?
             }
             (_, Some(QualChoice::Phrase(mode))) => codec::phrase_encode_into(zbuf, qual, mode).0,
             (CodecPolicy::Fixed(_), _) => {
@@ -568,7 +570,7 @@ impl ColumnarBlock {
                 let start = zbuf.len();
                 let (codec, mode) = codec::phrase_encode_into(zbuf, qual, Mode::Auto);
                 let mut z = Vec::new();
-                let z_codec = codec::encode_into(&mut z, &[qual], cctx)?;
+                let z_codec = codec::encode_into(&mut z, &[qual], cctx, 0)?;
                 if z.len() < zbuf.len() - start {
                     zbuf.truncate(start);
                     zbuf.extend_from_slice(&z);

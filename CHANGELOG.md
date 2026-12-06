@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - the fixed seven-column block header is replaced by a column directory: each column records its `cbq::Attribute`, its `cbq::Codec`, stored and decoded sizes, and an xxh3-64 checksum of its stored bytes;
   - the codec is chosen per column per block, so new codecs can be added without another format change;
   - header lengths are part of the `Headers` column (no separate header-length column);
-  - columns that zstd does not shrink are written uncompressed (`Codec::Stored`).
+  - columns that zstd does not shrink are written uncompressed (`Codec::Stored`); under the default `CodecPolicy::Auto`, so are columns zstd shrinks by less than `cbq::AUTO_MIN_ZSTD_SAVING` (8%). In practice this is the packed sequence of short-read data whose bases barely compress: those files grow by up to ~4% and decode 10-22% faster.
 - **`cbq::BlockHeader` is no longer `Pod`**
   - it is variable-length on disk: use `encoded_len()`, not `size_of::<BlockHeader>()`;
   - `from_bytes` accepts a slice that may extend past the header;
