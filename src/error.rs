@@ -353,6 +353,10 @@ pub enum FormatError {
     /// The BINSEQ format could not be determined from a file's magic bytes
     #[error("Unable to determine BINSEQ format from magic bytes in file: {0}")]
     UnrecognizedMagicBytes(String),
+
+    /// The format can only be read from a file, not from a stream
+    #[error("{0:?} can't be read from a stream; only CBQ can (write the stream to a file first)")]
+    StreamUnsupported(crate::write::Format),
 }
 
 /// Trait for converting arbitrary errors into `Error`

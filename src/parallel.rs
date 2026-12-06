@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::Read as _;
+use std::io::{Cursor, Read};
 use std::ops::Range;
 use std::path::Path;
 
@@ -36,8 +36,36 @@ pub enum BinseqReader {
     Bq(bq::MmapReader),
     Vbq(vbq::MmapReader),
     Cbq(Box<cbq::MmapReader>),
+    /// A CBQ stream (see [`from_reader`](Self::from_reader)): its record count is unknown
+    /// until it has been read.
+    CbqStream(Box<cbq::Reader<Box<dyn Read + Send>>>),
 }
 impl BinseqReader {
+    /// Opens a stream (stdin, a pipe, a socket), detecting its format from its magic bytes.
+    ///
+    /// Only CBQ can be read from a stream; other formats return
+    /// [`FormatError::StreamUnsupported`]. Records are decoded in parallel as the stream
+    /// is read, but [`num_records`](Self::num_records) is `None`.
+    ///
+    /// ```no_run
+    /// # fn main() -> binseq::Result<()> {
+    /// let reader = binseq::BinseqReader::from_reader(std::io::stdin())?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn from_reader<R: Read + Send + 'static>(mut reader: R) -> Result<Self> {
+        let mut magic = [0u8; MAGIC_PEEK_LEN];
+        reader.read_exact(&mut magic)?;
+        match Format::sniff(&magic) {
+            Some(Format::Cbq) => {
+                let stream: Box<dyn Read + Send> = Box::new(Cursor::new(magic).chain(reader));
+                Ok(Self::CbqStream(Box::new(cbq::Reader::new(stream)?)))
+            }
+            Some(format) => Err(FormatError::StreamUnsupported(format).into()),
+            None => Err(FormatError::UnrecognizedMagicBytes("<stream>".to_string()).into()),
+        }
+    }
+
     pub fn new<P: AsRef<Path>>(path: P) -> Result<Self> {
         match sniff_format(&path)? {
             Format::Bq => Ok(Self::Bq(bq::MmapReader::new(path)?)),
@@ -51,7 +79,7 @@ impl BinseqReader {
     /// Note: This setting applies to VBQ readers only.
     pub fn set_decode_block(&mut self, decode_block: bool) {
         match self {
-            Self::Bq(_) | Self::Cbq(_) => {
+            Self::Bq(_) | Self::Cbq(_) | Self::CbqStream(_) => {
                 // no-op
             }
             Self::Vbq(reader) => reader.set_decode_block(decode_block),
@@ -67,6 +95,7 @@ impl BinseqReader {
                 // no-op
             }
             Self::Cbq(reader) => reader.set_decode(attributes),
+            Self::CbqStream(reader) => reader.set_decode(attributes),
         }
     }
 
@@ -75,6 +104,7 @@ impl BinseqReader {
             Self::Bq(reader) => reader.set_default_quality_score(score),
             Self::Vbq(reader) => reader.set_default_quality_score(score),
             Self::Cbq(reader) => reader.set_default_quality_score(score),
+            Self::CbqStream(reader) => reader.set_default_quality_score(score),
         }
     }
 
@@ -84,14 +114,18 @@ impl BinseqReader {
             Self::Bq(reader) => reader.is_paired(),
             Self::Vbq(reader) => reader.is_paired(),
             Self::Cbq(reader) => reader.is_paired(),
+            Self::CbqStream(reader) => reader.header().is_paired(),
         }
     }
 
-    pub fn num_records(&self) -> Result<usize> {
+    /// The number of records, or `None` for a stream, whose count is unknown until it
+    /// has been read.
+    pub fn num_records(&self) -> Result<Option<usize>> {
         match self {
-            Self::Bq(reader) => Ok(reader.num_records()),
-            Self::Vbq(reader) => reader.num_records(),
-            Self::Cbq(reader) => Ok(reader.num_records()),
+            Self::Bq(reader) => Ok(Some(reader.num_records())),
+            Self::Vbq(reader) => reader.num_records().map(Some),
+            Self::Cbq(reader) => Ok(Some(reader.num_records())),
+            Self::CbqStream(_) => Ok(None),
         }
     }
 
@@ -114,8 +148,12 @@ impl ParallelReader for BinseqReader {
         processor: P,
         num_threads: usize,
     ) -> Result<()> {
-        let num_records = self.num_records()?;
-        self.process_parallel_range(processor, num_threads, 0..num_records)
+        match self {
+            Self::Bq(reader) => reader.process_parallel(processor, num_threads),
+            Self::Vbq(reader) => reader.process_parallel(processor, num_threads),
+            Self::Cbq(reader) => reader.process_parallel(processor, num_threads),
+            Self::CbqStream(reader) => reader.process_parallel(processor, num_threads),
+        }
     }
 
     fn process_parallel_range<P: ParallelProcessor>(
@@ -128,6 +166,7 @@ impl ParallelReader for BinseqReader {
             Self::Bq(reader) => reader.process_parallel_range(processor, num_threads, range),
             Self::Vbq(reader) => reader.process_parallel_range(processor, num_threads, range),
             Self::Cbq(reader) => reader.process_parallel_range(processor, num_threads, range),
+            Self::CbqStream(reader) => reader.process_parallel_range(processor, num_threads, range),
         }
     }
 }
@@ -268,12 +307,53 @@ mod testing {
         }
     }
 
+    /// A CBQ stream reads like the file; other formats and junk are rejected.
+    #[test]
+    fn test_from_reader() {
+        let count = |reader: BinseqReader, range: Option<Range<usize>>| {
+            let processor = TestProcessor::default();
+            match range {
+                Some(r) => reader.process_parallel_range(processor.clone(), 3, r),
+                None => reader.process_parallel(processor.clone(), 3),
+            }
+            .unwrap();
+            *processor.n_records.lock()
+        };
+        let open = || BinseqReader::from_reader(File::open("./data/subset.cbq").unwrap()).unwrap();
+
+        let file = BinseqReader::new("./data/subset.cbq").unwrap();
+        let n = file.num_records().unwrap().unwrap();
+        let stream = open();
+        assert!(matches!(stream, BinseqReader::CbqStream(_)));
+        assert_eq!(stream.num_records().unwrap(), None);
+        assert_eq!(stream.is_paired(), file.is_paired());
+        assert_eq!(count(stream, None), n);
+        assert_eq!(count(open(), Some(10..n / 2)), n / 2 - 10);
+
+        for ext in ["bq", "vbq"] {
+            let f = File::open(format!("./data/subset.{ext}")).unwrap();
+            let err = BinseqReader::from_reader(f).err().unwrap();
+            assert!(
+                matches!(
+                    err,
+                    crate::Error::FormatError(FormatError::StreamUnsupported(_))
+                ),
+                "{ext}: {err}"
+            );
+        }
+        assert!(BinseqReader::from_reader(&b"not a binseq stream"[..]).is_err());
+        assert!(
+            BinseqReader::from_reader(&b"CBQ"[..]).is_err(),
+            "shorter than the magic"
+        );
+    }
+
     #[test]
     fn test_parallel_processor() {
         for ext in ["bq", "vbq", "cbq"] {
             eprintln!("Testing {ext}");
             let reader = BinseqReader::new(format!("./data/subset.{ext}")).unwrap();
-            let num_records = reader.num_records().unwrap();
+            let num_records = reader.num_records().unwrap().unwrap();
             let processor = TestProcessor::default();
             assert!(reader.process_parallel(processor.clone(), 0).is_ok());
             assert_eq!(*processor.n_records.lock(), num_records);
@@ -296,7 +376,7 @@ mod testing {
     fn test_parallel_processor_non_static() {
         for ext in ["bq", "vbq", "cbq"] {
             let reader = BinseqReader::new(format!("./data/subset.{ext}")).unwrap();
-            let num_records = reader.num_records().unwrap();
+            let num_records = reader.num_records().unwrap().unwrap();
             let n_records = AtomicUsize::new(0);
             let processor = BorrowingProcessor {
                 n_records: &n_records,
@@ -385,7 +465,7 @@ mod testing {
                 eprintln!("Testing {ext} - decode {opt}");
                 let mut reader = BinseqReader::new(format!("./data/subset.{ext}")).unwrap();
                 reader.set_decode_block(opt);
-                let num_records = reader.num_records().unwrap();
+                let num_records = reader.num_records().unwrap().unwrap();
                 let processor = TestProcessor::default();
                 assert!(reader.process_parallel(processor.clone(), 0).is_ok());
                 assert_eq!(*processor.n_records.lock(), num_records);
@@ -400,7 +480,7 @@ mod testing {
             eprintln!("Testing {ext} - default score: {default_score}");
             let mut reader = BinseqReader::new(format!("./data/subset.{ext}")).unwrap();
             reader.set_default_quality_score(default_score);
-            let num_records = reader.num_records().unwrap();
+            let num_records = reader.num_records().unwrap().unwrap();
             let processor = TestProcessor::default();
             assert!(reader.process_parallel(processor.clone(), 0).is_ok());
             assert_eq!(*processor.n_records.lock(), num_records);

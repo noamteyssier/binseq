@@ -88,7 +88,9 @@ fn main() -> Result<()> {
 
     // Create reader to get total record count
     let reader = BinseqReader::new(&args.path)?;
-    let total_records = reader.num_records()?;
+    let total_records = reader
+        .num_records()?
+        .expect("a file knows its record count");
 
     println!("File: {}", args.path.display());
     println!("Total records in file: {total_records}");
