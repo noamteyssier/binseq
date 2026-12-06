@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Phrase codec for CBQ quality scores** (`cbq::Codec::Phrase`, via the [`phrase-codec`](https://crates.io/crates/phrase-codec) crate, always compiled in). Valid for `Attribute::Quality` only (`Codec::is_valid_for`).
+- **`cbq::CodecPolicy { Fixed(Codec), Phrase(PhraseMethod), Auto }`**: per-attribute writer setting via `ColumnarBlockWriter::set_codec_policy` or `BinseqWriterBuilder::codec_policy`; never stored on disk; `Phrase(PhraseMethod::Trie)` / `Phrase(PhraseMethod::Phrase)` force a phrase-codec method. The default is `Auto`: for qualities each writer trials zstd and phrase (phrase and trie methods) on its first block and keeps the smallest; other attributes use zstd. Files with binned qualities are smaller and encode and decode faster by default; files written by 0.12 need a 0.12 reader.
 - Corruption checks on decode: block header and per-column checksums, decoded sizes checked against the block before allocating, and new `CbqError` variants (`UnknownAttribute`, `UnsupportedCodec`, `BlockHeaderChecksumMismatch`, `ColumnChecksumMismatch`, `ColumnLengthMismatch`, `MalformedBlock`).
 
 ### Fixed

@@ -152,6 +152,7 @@ pub struct BinseqWriterBuilder {
     bitsize: Option<BitSize>,
     pub(crate) slen: Option<u32>,
     pub(crate) xlen: Option<u32>,
+    codec_policies: Vec<(cbq::Attribute, cbq::CodecPolicy)>,
 }
 
 impl BinseqWriterBuilder {
@@ -172,7 +173,16 @@ impl BinseqWriterBuilder {
             bitsize: None,
             slen: None,
             xlen: None,
+            codec_policies: Vec::new(),
         }
+    }
+
+    /// Set how the codec of a CBQ attribute's column is chosen (CBQ only; ignored by
+    /// other formats). See [`cbq::ColumnarBlockWriter::set_codec_policy`].
+    #[must_use]
+    pub fn codec_policy(mut self, attribute: cbq::Attribute, policy: cbq::CodecPolicy) -> Self {
+        self.codec_policies.push((attribute, policy));
+        self
     }
 
     /// Set whether records are paired-end
@@ -431,11 +441,14 @@ impl BinseqWriterBuilder {
         }
         let header = header_builder.build();
 
-        let inner = if self.headless {
+        let mut inner = if self.headless {
             cbq::ColumnarBlockWriter::new_headless(writer, header)?
         } else {
             cbq::ColumnarBlockWriter::new(writer, header)?
         };
+        for (attribute, policy) in self.codec_policies {
+            inner.set_codec_policy(attribute, policy)?;
+        }
 
         Ok(BinseqWriter::Cbq(Box::new(inner)))
     }
@@ -584,7 +597,10 @@ impl<W: Write> BinseqWriter<W> {
                 Ok(BinseqWriter::Vbq(inner))
             }
             Self::Cbq(w) => {
-                let inner = cbq::ColumnarBlockWriter::new_headless(Vec::new(), w.header())?;
+                let mut inner = cbq::ColumnarBlockWriter::new_headless(Vec::new(), w.header())?;
+                for attribute in cbq::Attribute::ALL {
+                    inner.set_codec_policy(attribute, w.codec_policy(attribute))?;
+                }
                 Ok(BinseqWriter::Cbq(Box::new(inner)))
             }
         }
@@ -784,9 +800,11 @@ mod tests {
 
     #[test]
     fn test_new_headless_buffer_cbq() -> Result<()> {
+        let zstd = cbq::CodecPolicy::Fixed(cbq::Codec::Zstd);
         let global = BinseqWriterBuilder::new(Format::Cbq)
             .paired(false)
             .quality(true)
+            .codec_policy(cbq::Attribute::Quality, zstd)
             .build(Cursor::new(Vec::new()))?;
 
         let local = global.new_headless_buffer()?;
@@ -794,6 +812,11 @@ mod tests {
         assert_eq!(local.format(), Format::Cbq);
         assert!(!local.is_paired());
         assert!(local.has_quality());
+        let BinseqWriter::Cbq(w) = local else {
+            unreachable!()
+        };
+        assert_eq!(w.codec_policy(cbq::Attribute::Quality), zstd);
+        assert_eq!(w.codec_policy(cbq::Attribute::Seq), cbq::CodecPolicy::Auto);
         Ok(())
     }
 

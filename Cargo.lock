@@ -99,6 +99,7 @@ dependencies = [
  "memmap2",
  "paraseq",
  "parking_lot",
+ "phrase-codec",
  "rand",
  "sucds",
  "tempfile",
@@ -639,6 +640,12 @@ dependencies = [
  "smallvec",
  "windows-link",
 ]
+
+[[package]]
+name = "phrase-codec"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4766b88e3cfaa49e31cf532056740b5c93dd8521d2d43af43d49a1acf7bdda3b"
 
 [[package]]
 name = "pkg-config"

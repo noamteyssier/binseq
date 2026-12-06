@@ -67,6 +67,8 @@ pub enum Codec {
     Stored = 0,
     /// One or more concatenated zstd frames.
     Zstd = 1,
+    /// One self-describing [`phrase_codec`] buffer (phrase or trie method). `Quality` only.
+    Phrase = 2,
 }
 
 impl Codec {
@@ -74,7 +76,66 @@ impl Codec {
         match id {
             0 => Some(Self::Stored),
             1 => Some(Self::Zstd),
+            2 => Some(Self::Phrase),
             _ => None,
+        }
+    }
+
+    /// Whether this codec may store `attribute` (checked by writers and readers alike).
+    #[must_use]
+    pub fn is_valid_for(self, attribute: Attribute) -> bool {
+        match self {
+            Self::Stored | Self::Zstd => true,
+            Self::Phrase => attribute == Attribute::Quality,
+        }
+    }
+}
+
+/// How a writer chooses the codec of an attribute's column. Writer-only: never stored on
+/// disk, since every column records the codec it was written with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CodecPolicy {
+    /// Always this codec (still [`Codec::Stored`] in a block it would not shrink).
+    /// `Fixed(Codec::Phrase)` lets the phrase codec pick its method on the first block.
+    Fixed(Codec),
+    /// [`Codec::Phrase`] with a fixed method, e.g. [`PhraseMethod::Trie`] for its faster
+    /// decode where it is slightly larger. `Quality` only.
+    Phrase(PhraseMethod),
+    /// The smallest of the codecs valid for the attribute, trialled on the writer's first
+    /// block and kept for its later blocks. Only `Quality` has more than one candidate
+    /// (zstd and phrase); every other attribute uses zstd.
+    #[default]
+    Auto,
+}
+
+impl CodecPolicy {
+    /// The codec this policy always writes, if it fixes one.
+    pub(crate) fn fixed_codec(self) -> Option<Codec> {
+        match self {
+            Self::Fixed(codec) => Some(codec),
+            Self::Phrase(_) => Some(Codec::Phrase),
+            Self::Auto => None,
+        }
+    }
+}
+
+/// A method of the phrase codec ([`Codec::Phrase`]). The method is recorded in the
+/// column's own bytes, so it is a writer choice only and readers decode either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PhraseMethod {
+    /// The phrase method: fastest encoder, smallest output on binned qualities.
+    Phrase,
+    /// The trie method: fastest decoder; often smaller on full-resolution and long reads.
+    Trie,
+}
+
+impl From<PhraseMethod> for phrase_codec::Mode {
+    fn from(method: PhraseMethod) -> Self {
+        match method {
+            PhraseMethod::Phrase => Self::Phrase,
+            PhraseMethod::Trie => Self::Trie,
         }
     }
 }
@@ -111,7 +172,69 @@ pub(crate) fn encode_into(
     }
 }
 
-/// Decodes `src` into exactly `dst.len()` bytes.
+/// Appends `data` to `dst` as one phrase-codec buffer coded with `mode`, or stored if it
+/// does not shrink. Returns the codec and the method used ([`Mode::Phrase`] or
+/// [`Mode::Trie`]; `None` when stored).
+///
+/// [`Mode::Phrase`]: phrase_codec::Mode::Phrase
+/// [`Mode::Trie`]: phrase_codec::Mode::Trie
+pub(crate) fn phrase_encode_into(
+    dst: &mut Vec<u8>,
+    data: &[u8],
+    mode: phrase_codec::Mode,
+) -> (Codec, Option<phrase_codec::Mode>) {
+    let start = dst.len();
+    let opts = phrase_codec::Options {
+        mode,
+        ..Default::default()
+    };
+    phrase_codec::encode_with(data, &opts, dst);
+    // the buffer's first byte names its method (0 stored, 1 phrase, 2 trie)
+    let method = match dst[start] {
+        1 => phrase_codec::Mode::Phrase,
+        2 => phrase_codec::Mode::Trie,
+        _ => {
+            dst.truncate(start);
+            dst.extend_from_slice(data);
+            return (Codec::Stored, None);
+        }
+    };
+    if dst.len() - start < data.len() {
+        (Codec::Phrase, Some(method))
+    } else {
+        dst.truncate(start);
+        dst.extend_from_slice(data);
+        (Codec::Stored, None)
+    }
+}
+
+/// Decodes the phrase-codec buffer `src` into `dst`, replacing its contents with exactly
+/// `expected` bytes. The declared length is checked before anything is allocated.
+pub(crate) fn phrase_decode_into(
+    src: &[u8],
+    dst: &mut Vec<u8>,
+    expected: usize,
+    decoder: &mut phrase_codec::Decoder,
+) -> Result<()> {
+    let mismatch = |found: usize| CbqError::ColumnLengthMismatch {
+        attribute: Attribute::Quality,
+        expected: expected as u64,
+        found: found as u64,
+    };
+    let declared = phrase_codec::decoded_len(src).map_err(io::Error::other)?;
+    if declared != expected {
+        return Err(mismatch(declared).into());
+    }
+    dst.clear();
+    decoder.decode(src, dst).map_err(io::Error::other)?;
+    if dst.len() != expected {
+        return Err(mismatch(dst.len()).into());
+    }
+    Ok(())
+}
+
+/// Decodes `src` into exactly `dst.len()` bytes. [`Codec::Phrase`] goes through
+/// [`phrase_decode_into`] instead, which decodes straight into a `Vec`.
 pub(crate) fn decode_into(
     attribute: Attribute,
     codec: Codec,
@@ -129,6 +252,13 @@ pub(crate) fn decode_into(
         Codec::Zstd => dctx
             .decompress(dst, src)
             .map_err(|e| io::Error::other(zstd_safe::get_error_name(e)))?,
+        Codec::Phrase => {
+            return Err(CbqError::UnsupportedCodec {
+                attribute,
+                codec: codec as u8,
+            }
+            .into());
+        }
     };
     if written != dst.len() {
         return Err(CbqError::ColumnLengthMismatch {

@@ -4,7 +4,10 @@ use zstd::zstd_safe;
 
 use crate::{
     Result, SequencingRecord,
-    cbq::core::{BlockHeader, ColumnarBlock, FileHeader, Index, IndexFooter, IndexHeader},
+    cbq::core::{
+        Attribute, BlockHeader, CodecPolicy, ColumnarBlock, FileHeader, Index, IndexFooter,
+        IndexHeader,
+    },
 };
 
 /// Writer for CBQ files operating on generic writers (streaming).
@@ -80,6 +83,19 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
 
     pub fn header(&self) -> FileHeader {
         self.block.header
+    }
+
+    /// Sets how the codec of `attribute`'s column is chosen for blocks written from now on.
+    ///
+    /// The default is [`CodecPolicy::Auto`] for every attribute. Fails if a fixed codec is
+    /// not valid for the attribute (see [`Codec::is_valid_for`](crate::cbq::Codec::is_valid_for)).
+    pub fn set_codec_policy(&mut self, attribute: Attribute, policy: CodecPolicy) -> Result<()> {
+        self.block.set_codec_policy(attribute, policy)
+    }
+
+    /// The codec policy of `attribute`.
+    pub fn codec_policy(&self, attribute: Attribute) -> CodecPolicy {
+        self.block.policies[attribute as usize]
     }
 
     /// Push a record to the writer.

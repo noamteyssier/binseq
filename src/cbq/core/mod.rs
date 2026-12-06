@@ -7,7 +7,7 @@ pub(crate) mod utils;
 
 pub use block::{ColumnarBlock, RefRecord, RefRecordIter};
 pub use block_header::{BlockHeader, Column};
-pub use codec::{Attribute, Codec};
+pub use codec::{Attribute, Codec, CodecPolicy, PhraseMethod};
 pub use header::{FileHeader, FileHeaderBuilder};
 pub use index::{BlockRange, Index, IndexFooter, IndexHeader};
 

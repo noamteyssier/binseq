@@ -9,7 +9,9 @@ use zstd::zstd_safe;
 use crate::error::{CbqError, WriteError};
 use crate::{BinseqRecord, BitSize, DEFAULT_QUALITY_SCORE, IntoBinseqError, Result};
 
-use super::codec::{self, Attribute};
+#[cfg(test)]
+use super::codec::PhraseMethod;
+use super::codec::{self, Attribute, Codec, CodecPolicy};
 use super::utils::{calculate_offsets, extension_read, resize_uninit, span};
 use super::{BlockHeader, BlockRange, Column, FileHeader};
 use crate::SequencingRecord;
@@ -62,9 +64,33 @@ pub struct ColumnarBlock {
     qbuf: Vec<u8>,
     default_quality_score: u8,
 
+    /// Writer-only codec policy per attribute (indexed by attribute id)
+    pub(crate) policies: [CodecPolicy; Attribute::COUNT],
+    /// The quality codec settled on by this writer's first block under `Auto` / `Fixed(Phrase)`
+    qual_choice: Option<QualChoice>,
+    /// Phrase decoder (~84 KiB), created on first use
+    phrase: PhraseDecoder,
+
     /// The file header used for block configuration (not the `BlockHeader`)
     pub(crate) header: FileHeader,
 }
+/// A quality codec settled on by a writer's first block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QualChoice {
+    Zstd,
+    /// Phrase codec with the method ([`phrase_codec::Mode::Phrase`] or `Trie`) it picked
+    Phrase(phrase_codec::Mode),
+}
+
+/// Holds a [`phrase_codec::Decoder`] created on first use; clones start empty.
+#[derive(Default)]
+struct PhraseDecoder(Option<Box<phrase_codec::Decoder>>);
+impl Clone for PhraseDecoder {
+    fn clone(&self) -> Self {
+        Self(None)
+    }
+}
+
 impl ColumnarBlock {
     /// Create a new columnar block with the given block size
     #[must_use]
@@ -74,6 +100,28 @@ impl ColumnarBlock {
             default_quality_score: DEFAULT_QUALITY_SCORE,
             ..Default::default()
         }
+    }
+
+    /// Set the codec policy of `attribute` for blocks written from now on.
+    pub(crate) fn set_codec_policy(
+        &mut self,
+        attribute: Attribute,
+        policy: CodecPolicy,
+    ) -> Result<()> {
+        if let Some(codec) = policy.fixed_codec()
+            && !codec.is_valid_for(attribute)
+        {
+            return Err(CbqError::UnsupportedCodec {
+                attribute,
+                codec: codec as u8,
+            }
+            .into());
+        }
+        self.policies[attribute as usize] = policy;
+        if attribute == Attribute::Quality {
+            self.qual_choice = None;
+        }
+        Ok(())
     }
 
     /// Update the default quality score for this block
@@ -373,9 +421,17 @@ impl ColumnarBlock {
     fn compress_columns(&mut self, cctx: &mut zstd_safe::CCtx) -> Result<BlockHeader> {
         let mut columns = [None; Attribute::COUNT];
         let zbuf = &mut self.zbuf;
+        let policies = self.policies;
         let mut put = |attribute: Attribute, parts: &[&[u8]]| -> Result<()> {
             let offset = zbuf.len();
-            let codec = codec::encode_into(zbuf, parts, cctx)?;
+            let codec = if policies[attribute as usize] == CodecPolicy::Fixed(Codec::Stored) {
+                for p in parts {
+                    zbuf.extend_from_slice(p);
+                }
+                Codec::Stored
+            } else {
+                codec::encode_into(zbuf, parts, cctx)?
+            };
             let raw_len = parts.iter().map(|p| p.len()).sum();
             columns[attribute as usize] =
                 Some(BlockHeader::column(codec, offset, &zbuf[offset..], raw_len));
@@ -399,7 +455,14 @@ impl ColumnarBlock {
             )?;
         }
         if self.header.has_qualities() {
-            put(Attribute::Quality, &[&self.qual])?;
+            let offset = self.zbuf.len();
+            let codec = self.encode_quality(cctx)?;
+            columns[Attribute::Quality as usize] = Some(BlockHeader::column(
+                codec,
+                offset,
+                &self.zbuf[offset..],
+                self.qual.len(),
+            ));
         }
 
         Ok(BlockHeader::new(
@@ -408,6 +471,54 @@ impl ColumnarBlock {
             self.nuclen as u64,
             &columns,
         ))
+    }
+
+    /// Append the quality column to `zbuf` under the quality [`CodecPolicy`].
+    ///
+    /// `Auto` codes the writer's first block with zstd and with the phrase codec (which
+    /// itself tries its phrase and trie methods) and keeps the smallest for every later
+    /// block, so only that first block is coded more than once. `Fixed(Phrase)` likewise
+    /// keeps the method its first block picked.
+    // ponytail: the choice is never revisited, so a stream whose statistics change after
+    // its first block keeps the first block's codec; re-trial every N blocks if that bites.
+    fn encode_quality(&mut self, cctx: &mut zstd_safe::CCtx) -> Result<Codec> {
+        use phrase_codec::Mode;
+        let (zbuf, qual) = (&mut self.zbuf, self.qual.as_slice());
+        let policy = self.policies[Attribute::Quality as usize];
+        Ok(match (policy, self.qual_choice) {
+            (CodecPolicy::Phrase(method), _) => {
+                codec::phrase_encode_into(zbuf, qual, method.into()).0
+            }
+            (CodecPolicy::Fixed(Codec::Stored), _) => {
+                zbuf.extend_from_slice(qual);
+                Codec::Stored
+            }
+            (CodecPolicy::Fixed(Codec::Zstd), _) | (CodecPolicy::Auto, Some(QualChoice::Zstd)) => {
+                codec::encode_into(zbuf, &[qual], cctx)?
+            }
+            (_, Some(QualChoice::Phrase(mode))) => codec::phrase_encode_into(zbuf, qual, mode).0,
+            (CodecPolicy::Fixed(_), _) => {
+                let (codec, mode) = codec::phrase_encode_into(zbuf, qual, Mode::Auto);
+                self.qual_choice = mode.map(QualChoice::Phrase);
+                codec
+            }
+            (CodecPolicy::Auto, None) => {
+                let start = zbuf.len();
+                let (codec, mode) = codec::phrase_encode_into(zbuf, qual, Mode::Auto);
+                let mut z = Vec::new();
+                let z_codec = codec::encode_into(&mut z, &[qual], cctx)?;
+                if z.len() < zbuf.len() - start {
+                    zbuf.truncate(start);
+                    zbuf.extend_from_slice(&z);
+                    self.qual_choice = Some(QualChoice::Zstd);
+                    z_codec
+                } else {
+                    // stays undecided (re-trialled) if neither shrank the block
+                    self.qual_choice = mode.map(QualChoice::Phrase);
+                    codec
+                }
+            }
+        })
     }
 
     /// Decompress the block loaded by [`read_from`](Self::read_from).
@@ -474,11 +585,19 @@ impl ColumnarBlock {
         dst: &mut [u8],
         dctx: &mut zstd_safe::DCtx,
     ) -> Result<()> {
-        let codec = column
-            .codec()
-            .map_err(|codec| CbqError::UnsupportedCodec { attribute, codec })?;
+        let codec = Self::column_codec(attribute, column)?;
         let src = Self::column_bytes(bytes, attribute, column)?;
         codec::decode_into(attribute, codec, src, dst, dctx)
+    }
+
+    /// The codec of `column`, which must be known and valid for `attribute`.
+    fn column_codec(attribute: Attribute, column: &Column) -> Result<Codec> {
+        match column.codec() {
+            Ok(codec) if codec.is_valid_for(attribute) => Ok(codec),
+            Ok(codec) => Err(codec as u8),
+            Err(id) => Err(id),
+        }
+        .map_err(|codec| CbqError::UnsupportedCodec { attribute, codec }.into())
     }
 
     /// Check that a column's recorded raw length is the one the block requires
@@ -606,8 +725,14 @@ impl ColumnarBlock {
         if let Some(col) = Self::present(&header, Attribute::Quality, self.header.has_qualities())?
         {
             Self::expect_raw_len(Attribute::Quality, &col, self.nuclen)?;
-            resize_uninit(&mut self.qual, self.nuclen);
-            Self::decode_column(bytes, Attribute::Quality, &col, &mut self.qual, dctx)?;
+            if Self::column_codec(Attribute::Quality, &col)? == Codec::Phrase {
+                let src = Self::column_bytes(bytes, Attribute::Quality, &col)?;
+                let decoder = self.phrase.0.get_or_insert_with(Box::default);
+                codec::phrase_decode_into(src, &mut self.qual, self.nuclen, decoder)?;
+            } else {
+                resize_uninit(&mut self.qual, self.nuclen);
+                Self::decode_column(bytes, Attribute::Quality, &col, &mut self.qual, dctx)?;
+            }
         }
 
         calculate_offsets(&self.l_seq, &mut self.l_seq_offsets);
@@ -1656,5 +1781,186 @@ mod tests {
         let recs: Vec<_> = decoded.iter_records(BlockRange::new(0, 3)).collect();
         assert_eq!(recs.len(), 3);
         assert!(recs.iter().all(|r| r.sheader().is_empty()));
+    }
+
+    // ==================== Quality codec policy and phrase codec ====================
+
+    fn lcg(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *state >> 33
+    }
+
+    /// Skewed 3-symbol qualities, like binned Illumina data.
+    fn binned(state: &mut u64) -> u8 {
+        match lcg(state) % 100 {
+            0..=84 => b'F',
+            85..=94 => b':',
+            _ => b'#',
+        }
+    }
+
+    /// ~Uniform over 40 values: zstd beats the phrase codec here.
+    fn uniform(state: &mut u64) -> u8 {
+        b'!' + (lcg(state) % 40) as u8
+    }
+
+    /// Flushes 300 unpaired records with qualities from `qual` through `block`, checks
+    /// that they decode back on both read paths, and returns the quality codec used.
+    fn flush_quals(block: &mut ColumnarBlock, mut qual: impl FnMut() -> u8) -> (Codec, Vec<u8>) {
+        let seq = b"ACGTTGCAAC".repeat(15);
+        let mut quals = Vec::new();
+        for _ in 0..300 {
+            let q: Vec<u8> = (0..seq.len()).map(|_| qual()).collect();
+            block
+                .push(
+                    SequencingRecordBuilder::default()
+                        .s_seq(&seq)
+                        .s_qual(&q)
+                        .build()
+                        .unwrap(),
+                )
+                .unwrap();
+            quals.push(q);
+        }
+        let mut buffer = Vec::new();
+        let bh = block
+            .flush_to(&mut buffer, &mut zstd_safe::CCtx::create())
+            .unwrap()
+            .unwrap();
+
+        let header = block.header;
+        let mut stream = ColumnarBlock::new(header);
+        stream
+            .read_from(&mut &buffer[bh.encoded_len()..], bh)
+            .unwrap();
+        stream.decompress_columns().unwrap();
+        let mmap = decode(header, &buffer).unwrap();
+        for decoded in [&stream, &mmap] {
+            let recs = decoded.iter_records(BlockRange::new(0, bh.num_records));
+            for (rec, q) in recs.zip(&quals) {
+                assert_eq!(rec.squal(), q.as_slice());
+            }
+        }
+        let codec = bh.get(Attribute::Quality).unwrap().codec().unwrap();
+        (codec, buffer)
+    }
+
+    fn qual_block(policy: CodecPolicy) -> ColumnarBlock {
+        let header = FileHeaderBuilder::new()
+            .qualities(true)
+            .headers(false)
+            .build();
+        let mut block = ColumnarBlock::new(header);
+        block.set_codec_policy(Attribute::Quality, policy).unwrap();
+        block
+    }
+
+    #[test]
+    fn test_auto_quality_picks_phrase_on_binned_data() {
+        let mut block = qual_block(CodecPolicy::Auto);
+        let mut state = 11;
+        assert_eq!(
+            flush_quals(&mut block, || binned(&mut state)).0,
+            Codec::Phrase
+        );
+        assert_eq!(
+            flush_quals(&mut block, || binned(&mut state)).0,
+            Codec::Phrase
+        );
+    }
+
+    #[test]
+    fn test_auto_quality_first_block_decides() {
+        // block 1 is high-entropy -> zstd; block 2 would suit phrase but keeps zstd
+        let mut block = qual_block(CodecPolicy::Auto);
+        let mut state = 7;
+        assert_eq!(
+            flush_quals(&mut block, || uniform(&mut state)).0,
+            Codec::Zstd
+        );
+        assert_eq!(
+            flush_quals(&mut block, || binned(&mut state)).0,
+            Codec::Zstd
+        );
+    }
+
+    #[test]
+    fn test_fixed_quality_codecs() {
+        let mut state = 7;
+        for codec in [Codec::Phrase, Codec::Zstd, Codec::Stored] {
+            let mut block = qual_block(CodecPolicy::Fixed(codec));
+            assert_eq!(flush_quals(&mut block, || uniform(&mut state)).0, codec);
+        }
+    }
+
+    #[test]
+    fn test_forced_phrase_method_is_used() {
+        for (method, byte) in [(PhraseMethod::Phrase, 1), (PhraseMethod::Trie, 2)] {
+            let mut block = qual_block(CodecPolicy::Phrase(method));
+            let mut state = 5;
+            let (codec, buffer) = flush_quals(&mut block, || binned(&mut state));
+            assert_eq!(codec, Codec::Phrase);
+            // the phrase-codec buffer's first byte names its method
+            let bh = BlockHeader::from_bytes(&buffer).unwrap();
+            let col = bh.get(Attribute::Quality).unwrap();
+            assert_eq!(buffer[bh.encoded_len() + col.offset], byte, "{method:?}");
+        }
+    }
+
+    #[test]
+    fn test_phrase_only_valid_for_quality() {
+        let mut block = qual_block(CodecPolicy::Auto);
+        assert!(
+            block
+                .set_codec_policy(Attribute::Seq, CodecPolicy::Fixed(Codec::Phrase))
+                .is_err()
+        );
+        assert!(
+            block
+                .set_codec_policy(Attribute::Headers, CodecPolicy::Phrase(PhraseMethod::Trie))
+                .is_err()
+        );
+        block
+            .set_codec_policy(Attribute::Seq, CodecPolicy::Fixed(Codec::Stored))
+            .unwrap();
+
+        // a reader refuses a phrase-coded sequence column
+        let (header, bh, mut buffer) = encoded_full_block();
+        let entry = bh.encoded_len() - 32 * (bh.columns().count() - Attribute::Seq as usize);
+        assert_eq!(buffer[entry], Attribute::Seq as u8);
+        buffer[entry + 1] = Codec::Phrase as u8;
+        super::super::block_header::reseal(&mut buffer[..bh.encoded_len()]);
+        assert!(matches!(
+            decode(header, &buffer),
+            Err(Error::CbqError(CbqError::UnsupportedCodec {
+                attribute: Attribute::Seq,
+                codec: 2
+            }))
+        ));
+    }
+
+    #[test]
+    fn test_phrase_declared_length_checked() {
+        let mut block = qual_block(CodecPolicy::Fixed(Codec::Phrase));
+        let mut state = 3;
+        let (_, mut buffer) = flush_quals(&mut block, || binned(&mut state));
+        let bh = BlockHeader::from_bytes(&buffer).unwrap();
+        let col = *bh.get(Attribute::Quality).unwrap();
+        // bump the buffer's varint length (byte 1, after the method byte) and re-checksum
+        let start = bh.encoded_len() + col.offset;
+        buffer[start + 1] ^= 0x01;
+        let sum = xxh3_64(&buffer[start..start + col.z_len as usize]);
+        let entry = bh.encoded_len() - 32;
+        buffer[entry + 24..entry + 32].copy_from_slice(&sum.to_le_bytes());
+        super::super::block_header::reseal(&mut buffer[..bh.encoded_len()]);
+        assert!(matches!(
+            decode(block.header, &buffer),
+            Err(Error::CbqError(CbqError::ColumnLengthMismatch {
+                attribute: Attribute::Quality,
+                ..
+            }))
+        ));
     }
 }
