@@ -357,7 +357,7 @@ impl BlockHeader {
             num_records: h.num_records,
             num_sequences: h.num_sequences,
             nuclen: h.nuclen,
-            columns: [seq_len, seq, npos, flags, headers, qual],
+            columns: [seq_len, seq, npos, flags, headers, qual, None],
             legacy_header_len: header_len,
             unknown: [0; 4],
             unknown_len: 0,
@@ -488,11 +488,11 @@ mod tests {
         bytes[entry(1) + 1] = 200;
         reseal(&mut bytes);
         assert!(BlockHeader::from_bytes(&bytes).is_ok());
-        bytes[entry(1)] = 6;
+        bytes[entry(1)] = 7;
         bytes[entry(1) + 1] = Codec::Stored as u8;
         reseal(&mut bytes);
         let parsed = BlockHeader::from_bytes(&bytes).unwrap();
-        assert_eq!(parsed.unknown_attributes().collect::<Vec<_>>(), [6]);
+        assert_eq!(parsed.unknown_attributes().collect::<Vec<_>>(), [7]);
 
         // the trailing reserved bytes stay reserved for every column
         bytes[entry(1) + 6] = 1;

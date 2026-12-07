@@ -23,10 +23,11 @@ use crate::error::CbqError;
 /// |---|---|
 /// | `SeqLen` | `num_sequences` little-endian `u64` sequence lengths |
 /// | `Seq` | 2-bit packed nucleotides, zero-padded to whole 8-byte words |
-/// | `NPos` | serialized Elias-Fano set of `N` positions (column only present if there are any) |
+/// | `NPos` | serialized Elias-Fano set of non-`ACGT` positions (column only present if there are any) |
 /// | `Flags` | `num_records` little-endian `u64` flags |
 /// | `Headers` | `num_sequences` little-endian `u64` header lengths, then the concatenated headers |
 /// | `Quality` | concatenated quality scores (`nuclen` bytes) |
+/// | `NChar` | the original byte at each `NPos` position (column only present if any isn't `N`) |
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 #[non_exhaustive]
@@ -37,11 +38,12 @@ pub enum Attribute {
     Flags = 3,
     Headers = 4,
     Quality = 5,
+    NChar = 6,
 }
 
 impl Attribute {
     /// Number of attributes; also the bound on columns per block.
-    pub(crate) const COUNT: usize = 6;
+    pub(crate) const COUNT: usize = 7;
 
     /// All attributes in on-disk (ascending id) order.
     pub const ALL: [Self; Self::COUNT] = [
@@ -51,6 +53,7 @@ impl Attribute {
         Self::Flags,
         Self::Headers,
         Self::Quality,
+        Self::NChar,
     ];
 
     pub(crate) fn from_u8(id: u8) -> Option<Self> {
@@ -67,6 +70,7 @@ impl Attribute {
             Self::Flags => "flags",
             Self::Headers => "headers",
             Self::Quality => "quality",
+            Self::NChar => "nchar",
         }
     }
 }
@@ -85,7 +89,7 @@ impl std::fmt::Display for Attribute {
 ///
 /// - `SeqLen` is always decoded: every record's spans (and [`slen`](crate::BinseqRecord::slen))
 ///   come from it, and it validates the block's `nuclen`.
-/// - `Seq` pulls in `NPos`, so `N`s are restored.
+/// - `Seq` pulls in `NPos` and `NChar`, so non-`ACGT` bytes are restored.
 /// - `Headers` (any codec, including [`Codec::NameTok`]) and `Quality` need only the record
 ///   counts and `nuclen` of the block header and the paired flag of the file header, which are
 ///   always read.
@@ -123,7 +127,7 @@ impl AttributeSet {
     pub(crate) fn with_dependencies(self) -> Self {
         let mut bits = self.0 | 1 << Attribute::SeqLen as u8;
         if self.contains(Attribute::Seq) {
-            bits |= 1 << Attribute::NPos as u8;
+            bits |= 1 << Attribute::NPos as u8 | 1 << Attribute::NChar as u8;
         }
         Self(bits)
     }
@@ -401,7 +405,9 @@ mod tests {
         let attrs: Vec<String> = Attribute::ALL.iter().map(ToString::to_string).collect();
         assert_eq!(
             attrs,
-            ["seq_len", "seq", "npos", "flags", "headers", "quality"]
+            [
+                "seq_len", "seq", "npos", "flags", "headers", "quality", "nchar"
+            ]
         );
         let codecs: Vec<String> = (0..=3)
             .map(|id| Codec::from_u8(id).unwrap().to_string())
