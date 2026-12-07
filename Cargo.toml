@@ -28,10 +28,7 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 phrase-codec = "~0.1.0"
 
 [dev-dependencies]
-memchr = "2.8.3"
-anyhow = "1.0.104"
 parking_lot = "0.12.5"
-clap = { version = "4.6.7", features = ["derive"] }
 tempfile = "3.27.0"
 
 [features]
@@ -52,7 +49,7 @@ struct_excessive_bools = "allow"
 fn_params_excessive_bools = "allow"
 
 [[example]]
-name = "auto-write"
+name = "encode_fastx"
 required-features = ["paraseq"]
 
 [package.metadata.docs.rs]

@@ -35,7 +35,13 @@ binseq 0.12 reads both version 1 and version 2 files.
 This is a **library** for reading and writing BINSEQ files; for a **command-line interface** see [bqtools](https://github.com/noamteyssier/bqtools).
 
 To get started please refer to our [documentation](https://docs.rs/binseq/latest/binseq/).
-For example programs which make use of the library check out our [examples directory](https://github.com/noamteyssier/binseq/tree/main/examples).
+The [examples](https://github.com/noamteyssier/binseq/tree/main/examples) are short and run without arguments (`cargo run --example <name>`):
+
+- `write`: write a CBQ file with several segments per record and metadata
+- `read`: read any BINSEQ file in parallel, in full or over a range of records
+- `filter`: keep the records that contain a sequence, filtering and compressing on every core
+- `stream`: read CBQ from a pipe while it is still being written
+- `encode_fastx`: encode FASTQ files (one per segment) to CBQ (needs `-F paraseq`)
 
 For more information about the BINSEQ file family, please refer to our [preprint](https://www.biorxiv.org/content/10.1101/2025.04.08.647863v2).
 

@@ -1,134 +1,79 @@
-use std::fs::File;
-use std::io::{BufWriter, Write, stdout};
-use std::sync::Arc;
+//! Read any BINSEQ file (CBQ, VBQ or BQ) in parallel: count records and bases per
+//! segment, over the whole file and then over a range of records.
+//!
+//! ```sh
+//! cargo run --example read                       # data/subset.cbq
+//! cargo run --example read -- data/subset.vbq
+//! ```
 
-use anyhow::Result;
+use std::sync::{Arc, Mutex};
+
+use binseq::Result;
 use binseq::prelude::*;
-use clap::Parser;
 
-use parking_lot::Mutex;
-
-/// A struct for decoding BINSEQ data back to FASTQ format.
-#[derive(Clone)]
-pub struct Decoder {
-    /// local output buffer
-    local_writer: Vec<u8>,
-
-    /// global output buffer
-    global_writer: Arc<Mutex<Box<dyn Write + Send>>>,
-
-    /// Local count of records
-    local_count: usize,
-
-    /// global count of records
-    global_count: Arc<Mutex<usize>>,
+/// Each thread gets a clone: it counts into its own fields and adds them to the
+/// shared total after every batch.
+#[derive(Clone, Default)]
+struct Counter {
+    records: usize,
+    bases: Vec<usize>, // one entry per segment
+    total: Arc<Mutex<(usize, Vec<usize>)>>,
 }
 
-impl Decoder {
-    #[must_use]
-    pub fn new(writer: Box<dyn Write + Send>) -> Self {
-        let global_writer = Arc::new(Mutex::new(writer));
-        Decoder {
-            local_writer: Vec::new(),
-            local_count: 0,
-            global_writer,
-            global_count: Arc::new(Mutex::new(0)),
+impl ParallelProcessor for Counter {
+    fn process_record<R: BinseqRecord>(&mut self, record: R) -> Result<()> {
+        self.records += 1;
+        self.bases.resize(record.num_segments(), 0);
+        for segment in record.segments() {
+            self.bases[segment.index()] += segment.len();
         }
-    }
-
-    #[must_use]
-    pub fn num_records(&self) -> usize {
-        *self.global_count.lock()
-    }
-}
-impl ParallelProcessor for Decoder {
-    fn process_record<R: BinseqRecord>(&mut self, record: R) -> binseq::Result<()> {
-        // write primary fastq to local buffer
-        write_fastq_parts(
-            &mut self.local_writer,
-            record.seg_header(0),
-            record.seg_seq(0),
-            record.seg_qual(0),
-        )?;
-
-        // write extended fastq to local buffer
-        if record.num_segments() > 1 {
-            write_fastq_parts(
-                &mut self.local_writer,
-                record.seg_header(1),
-                record.seg_seq(1),
-                record.seg_qual(1),
-            )?;
-        }
-
-        self.local_count += 1;
         Ok(())
     }
 
-    fn on_batch_complete(&mut self) -> binseq::Result<()> {
-        // Lock the mutex to write to the global buffer
-        {
-            let mut lock = self.global_writer.lock();
-            lock.write_all(&self.local_writer)?;
-            lock.flush()?;
+    fn on_batch_complete(&mut self) -> Result<()> {
+        let mut total = self.total.lock().unwrap();
+        total.0 += self.records;
+        total.1.resize(self.bases.len(), 0);
+        for (sum, n) in total.1.iter_mut().zip(&self.bases) {
+            *sum += n;
         }
-        // Lock the mutex to update the number of records
-        {
-            let mut global_count = self.global_count.lock();
-            *global_count += self.local_count;
-        }
-
-        // Clear the local buffer and reset the local record count
-        self.local_writer.clear();
-        self.local_count = 0;
+        self.records = 0;
+        self.bases.fill(0);
         Ok(())
     }
-}
-
-pub fn write_fastq_parts<W: Write>(
-    writer: &mut W,
-    index: &[u8],
-    sequence: &[u8],
-    quality: &[u8],
-) -> Result<(), std::io::Error> {
-    writer.write_all(b"@")?;
-    writer.write_all(index)?;
-    writer.write_all(b"\n")?;
-    writer.write_all(sequence)?;
-    writer.write_all(b"\n+\n")?;
-    writer.write_all(quality)?;
-    writer.write_all(b"\n")?;
-    Ok(())
-}
-
-/// Handle output file path generically (stdout / path)
-fn match_output(path: Option<&str>) -> Result<Box<dyn Write + Send>> {
-    if let Some(path) = path {
-        let writer = File::create(path).map(BufWriter::new)?;
-        Ok(Box::new(writer))
-    } else {
-        let stdout = stdout();
-        Ok(Box::new(BufWriter::new(stdout)))
-    }
-}
-
-#[derive(Parser)]
-struct Args {
-    /// Input BINSEQ path to decode
-    #[clap(required = true)]
-    input: String,
-
-    /// Number of threads to use for decoding [0: auto]
-    #[clap(short = 'T', long, default_value_t = 0)]
-    threads: usize,
 }
 
 fn main() -> Result<()> {
-    let args = Args::parse();
-    let reader = BinseqReader::new(&args.input)?;
-    let writer = match_output(None)?;
-    let proc = Decoder::new(writer);
-    reader.process_parallel(proc.clone(), args.threads)?;
-    eprintln!("Read {} records", proc.num_records());
+    let path = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "data/subset.cbq".into());
+
+    let reader = BinseqReader::new(&path)?;
+    println!("{path}: {} segments per record", reader.num_segments());
+    // only CBQ stores metadata
+    if let Some(metadata) = reader.metadata() {
+        for (key, value) in metadata.iter() {
+            println!("metadata: {key} = {value}");
+        }
+    }
+
+    // every record, on all cores (0 threads = all available)
+    let counter = Counter::default();
+    reader.process_parallel(counter.clone(), 0)?;
+    let (records, bases) = &*counter.total.lock().unwrap();
+    println!("all records:   {records} records, bases per segment {bases:?}");
+
+    // the second half only; a reader is consumed by processing, so open it again
+    let reader = BinseqReader::new(&path)?;
+    let n = reader
+        .num_records()?
+        .expect("a file knows its record count");
+    let counter = Counter::default();
+    reader.process_parallel_range(counter.clone(), 0, n / 2..n)?;
+    let (records, bases) = &*counter.total.lock().unwrap();
+    println!(
+        "records {}..{n}: {records} records, bases per segment {bases:?}",
+        n / 2
+    );
     Ok(())
 }
