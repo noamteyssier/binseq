@@ -39,6 +39,7 @@ The [examples](https://github.com/noamteyssier/binseq/tree/main/examples) are sh
 
 - `write`: write a CBQ file with several segments per record and metadata
 - `read`: read any BINSEQ file in parallel, in full or over a range of records
+- `filter`: keep the records that contain a sequence, filtering and compressing on every core
 - `stream`: read CBQ from a pipe while it is still being written
 - `encode_fastx`: encode FASTQ files (one per segment) to CBQ (needs `-F paraseq`)
 

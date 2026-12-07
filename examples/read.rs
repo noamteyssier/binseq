@@ -63,10 +63,17 @@ fn main() -> Result<()> {
     let (records, bases) = &*counter.total.lock().unwrap();
     println!("all records:   {records} records, bases per segment {bases:?}");
 
-    // records 100..200 only; a reader is consumed by processing, so open it again
+    // the second half only; a reader is consumed by processing, so open it again
+    let reader = BinseqReader::new(&path)?;
+    let n = reader
+        .num_records()?
+        .expect("a file knows its record count");
     let counter = Counter::default();
-    BinseqReader::new(&path)?.process_parallel_range(counter.clone(), 0, 100..200)?;
+    reader.process_parallel_range(counter.clone(), 0, n / 2..n)?;
     let (records, bases) = &*counter.total.lock().unwrap();
-    println!("records 100..200: {records} records, bases per segment {bases:?}");
+    println!(
+        "records {}..{n}: {records} records, bases per segment {bases:?}",
+        n / 2
+    );
     Ok(())
 }
