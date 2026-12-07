@@ -11,7 +11,7 @@
 //!
 //! // Create a CBQ writer with quality scores and headers
 //! let mut writer = BinseqWriterBuilder::new(Format::Cbq)
-//!     .paired(false)
+//!     .segments(1)
 //!     .quality(true)
 //!     .headers(true)
 //!     .build(Cursor::new(Vec::new()))
@@ -35,7 +35,7 @@
 //!
 //! // Global writer (writes header)
 //! let mut global = BinseqWriterBuilder::new(Format::Cbq)
-//!     .paired(false)
+//!     .segments(1)
 //!     .build(File::create("output.cbq").unwrap())
 //!     .unwrap();
 //!
@@ -193,6 +193,7 @@ impl BinseqWriterBuilder {
     }
 
     /// Shorthand for `segments(2)` (paired-end) or `segments(1)`.
+    #[deprecated(since = "0.12.0", note = "use `segments(2)` (or `segments(1)`)")]
     #[must_use]
     pub fn paired(self, paired: bool) -> Self {
         self.segments(1 + u8::from(paired))
@@ -710,7 +711,7 @@ mod tests {
     fn test_build_bq_writer() -> Result<()> {
         let writer = BinseqWriterBuilder::new(Format::Bq)
             .slen(100)
-            .paired(false)
+            .segments(1)
             .build(Cursor::new(Vec::new()))?;
 
         assert_eq!(writer.format(), Format::Bq);
@@ -725,7 +726,7 @@ mod tests {
         let writer = BinseqWriterBuilder::new(Format::Bq)
             .slen(100)
             .xlen(150)
-            .paired(true)
+            .segments(2)
             .build(Cursor::new(Vec::new()))?;
 
         assert_eq!(writer.format(), Format::Bq);
@@ -736,7 +737,7 @@ mod tests {
     #[test]
     fn test_build_bq_missing_slen() {
         let result = BinseqWriterBuilder::new(Format::Bq)
-            .paired(false)
+            .segments(1)
             .build(Cursor::new(Vec::new()));
 
         assert!(result.is_err());
@@ -746,7 +747,7 @@ mod tests {
     fn test_build_bq_paired_missing_xlen() {
         let result = BinseqWriterBuilder::new(Format::Bq)
             .slen(100)
-            .paired(true)
+            .segments(2)
             .build(Cursor::new(Vec::new()));
 
         assert!(result.is_err());
@@ -755,7 +756,7 @@ mod tests {
     #[test]
     fn test_build_vbq_writer() -> Result<()> {
         let writer = BinseqWriterBuilder::new(Format::Vbq)
-            .paired(true)
+            .segments(2)
             .quality(true)
             .headers(true)
             .build(Cursor::new(Vec::new()))?;
@@ -770,7 +771,7 @@ mod tests {
     #[test]
     fn test_build_cbq_writer() -> Result<()> {
         let writer = BinseqWriterBuilder::new(Format::Cbq)
-            .paired(false)
+            .segments(1)
             .quality(true)
             .headers(true)
             .compression_level(3)
@@ -798,7 +799,7 @@ mod tests {
     #[test]
     fn test_push_and_finish_vbq() -> Result<()> {
         let mut writer = BinseqWriterBuilder::new(Format::Vbq)
-            .paired(false)
+            .segments(1)
             .quality(false)
             .headers(false)
             .build(Cursor::new(Vec::new()))?;
@@ -815,7 +816,7 @@ mod tests {
     #[test]
     fn test_push_and_finish_cbq() -> Result<()> {
         let mut writer = BinseqWriterBuilder::new(Format::Cbq)
-            .paired(false)
+            .segments(1)
             .quality(false)
             .headers(false)
             .build(Cursor::new(Vec::new()))?;
@@ -833,7 +834,7 @@ mod tests {
     fn test_push_and_finish_bq() -> Result<()> {
         let mut writer = BinseqWriterBuilder::new(Format::Bq)
             .slen(12)
-            .paired(false)
+            .segments(1)
             .build(Cursor::new(Vec::new()))?;
 
         let record = SequencingRecord::new().segment(SequencingSegment::new(b"ACGTACGTACGT"));
@@ -848,7 +849,7 @@ mod tests {
     #[test]
     fn test_new_headless_buffer_vbq() -> Result<()> {
         let global = BinseqWriterBuilder::new(Format::Vbq)
-            .paired(true)
+            .segments(2)
             .quality(true)
             .headers(true)
             .build(Cursor::new(Vec::new()))?;
@@ -866,7 +867,7 @@ mod tests {
     fn test_new_headless_buffer_cbq() -> Result<()> {
         let zstd = cbq::CodecPolicy::Fixed(cbq::Codec::Zstd);
         let global = BinseqWriterBuilder::new(Format::Cbq)
-            .paired(false)
+            .segments(1)
             .quality(true)
             .codec_policy(cbq::Attribute::Quality, zstd)
             .compression_level(5)
@@ -891,7 +892,7 @@ mod tests {
         let global = BinseqWriterBuilder::new(Format::Bq)
             .slen(100)
             .xlen(150)
-            .paired(true)
+            .segments(2)
             .build(Cursor::new(Vec::new()))?;
 
         let local = global.new_headless_buffer()?;
@@ -904,7 +905,7 @@ mod tests {
     #[test]
     fn test_ingest_vbq() -> Result<()> {
         let mut global = BinseqWriterBuilder::new(Format::Vbq)
-            .paired(false)
+            .segments(1)
             .quality(false)
             .headers(false)
             .build(Cursor::new(Vec::new()))?;
@@ -925,7 +926,7 @@ mod tests {
     #[test]
     fn test_ingest_cbq() -> Result<()> {
         let mut global = BinseqWriterBuilder::new(Format::Cbq)
-            .paired(false)
+            .segments(1)
             .quality(false)
             .headers(false)
             .build(Cursor::new(Vec::new()))?;
@@ -947,7 +948,7 @@ mod tests {
     fn test_ingest_bq() -> Result<()> {
         let mut global = BinseqWriterBuilder::new(Format::Bq)
             .slen(12)
-            .paired(false)
+            .segments(1)
             .build(Cursor::new(Vec::new()))?;
 
         let mut local = global.new_headless_buffer()?;
@@ -966,11 +967,11 @@ mod tests {
     #[test]
     fn test_ingest_format_mismatch() -> Result<()> {
         let mut global = BinseqWriterBuilder::new(Format::Vbq)
-            .paired(false)
+            .segments(1)
             .build(Cursor::new(Vec::new()))?;
 
         let mut local = BinseqWriterBuilder::new(Format::Cbq)
-            .paired(false)
+            .segments(1)
             .headless(true)
             .build(Vec::new())?;
 
@@ -1069,7 +1070,7 @@ mod tests {
 
         for &(format, paired, quality, headers, flags, record, expect_ok) in cases {
             let mut builder = BinseqWriterBuilder::new(format)
-                .paired(paired)
+                .segments(1 + u8::from(paired))
                 .quality(quality)
                 .headers(headers)
                 .flags(flags);
@@ -1244,7 +1245,7 @@ mod tests {
     fn test_vbq_multiple_records_mixed_specification() -> Result<()> {
         // Writer configured minimally, records over-specified
         let mut writer = BinseqWriterBuilder::new(Format::Vbq)
-            .paired(false)
+            .segments(1)
             .quality(false)
             .headers(false)
             .flags(false)
@@ -1265,7 +1266,7 @@ mod tests {
     fn test_cbq_multiple_records_mixed_specification() -> Result<()> {
         // Writer configured minimally, records over-specified
         let mut writer = BinseqWriterBuilder::new(Format::Cbq)
-            .paired(false)
+            .segments(1)
             .quality(false)
             .headers(false)
             .flags(false)
@@ -1287,7 +1288,7 @@ mod tests {
         // Writer configured minimally, records over-specified
         let mut writer = BinseqWriterBuilder::new(Format::Bq)
             .slen(32)
-            .paired(false)
+            .segments(1)
             .quality(false)
             .flags(false)
             .build(Cursor::new(Vec::new()))?;
