@@ -637,6 +637,26 @@ mod tests {
         Ok(())
     }
 
+    /// Non-`ACGT` bytes (IUPAC codes, `n`, `.`, `-`) survive a round trip through the
+    /// `NChar` column, which is only written when some exception isn't `N`.
+    #[test]
+    fn test_roundtrip_non_n_exceptions() -> Result<()> {
+        let mut writer = ColumnarBlockWriter::new(Vec::new(), header(256))?;
+        let seqs: Vec<Vec<u8>> = (0..64)
+            .map(|i| match i % 4 {
+                0 => b"ACGTRYSWKMBDHVNn.-".to_vec(),
+                1 => b"ACGTNNACGT".to_vec(),
+                _ => b"ACGTACGTAC".to_vec(),
+            })
+            .collect();
+        for seq in &seqs {
+            writer.push(record!(seq))?;
+        }
+        writer.finish()?;
+        assert_eq!(read_all_sequences(writer.inner), seqs);
+        Ok(())
+    }
+
     /// `ingest_completed` on a source with no completed blocks is a no-op for
     /// the global writer and preserves the source's incomplete block.
     #[test]

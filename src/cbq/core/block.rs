@@ -42,6 +42,8 @@ pub struct ColumnarBlock {
     pub(crate) l_headers: Vec<u64>,
     /// Position of all N's in the sequence
     pub(crate) npos: Vec<u64>,
+    /// Original byte at each `npos` entry; empty when every one is `N`
+    nchar: Vec<u8>,
 
     /// Reusable 2-bit encoding buffer, zero-padded to whole 8-byte words (legacy u64 on-disk layout)
     ebuf: Vec<u8>,
@@ -188,6 +190,7 @@ impl ColumnarBlock {
             self.headers.clear();
             self.qual.clear();
             self.npos.clear();
+            self.nchar.clear();
             self.ef = None;
         }
 
@@ -304,6 +307,11 @@ impl ColumnarBlock {
     /// Find all positions of 'N' in the sequence
     fn fill_npos(&mut self) -> Result<()> {
         bitnuc::ambiguous_bases(&self.seq, &mut self.npos);
+        // only pay for the `NChar` column when something other than `N` was seen
+        if self.npos.iter().any(|&i| self.seq[i as usize] != b'N') {
+            self.nchar
+                .extend(self.npos.iter().map(|&i| self.seq[i as usize]));
+        }
 
         // build Elias-Fano encoding for N positions
         if self.npos.is_empty() {
@@ -322,11 +330,11 @@ impl ColumnarBlock {
         }
     }
 
-    /// Convert all ambiguous bases back to N
+    /// Restore all non-`ACGT` bytes (as `N` when the block has no `NChar` column)
     fn backfill_npos(&mut self) {
-        for &idx in &self.npos {
+        for (k, &idx) in self.npos.iter().enumerate() {
             if let Some(base) = self.seq.get_mut(idx as usize) {
-                *base = b'N';
+                *base = self.nchar.get(k).copied().unwrap_or(b'N');
             }
         }
     }
@@ -365,6 +373,9 @@ impl ColumnarBlock {
             ef.serialize_into(&mut self.ef_bytes)
                 .map_err(IntoBinseqError::into_binseq_error)?;
             put(Attribute::NPos, &[&self.ef_bytes])?;
+        }
+        if !self.nchar.is_empty() {
+            put(Attribute::NChar, &[&self.nchar])?;
         }
         if self.header.has_flags() {
             put(Attribute::Flags, &[cast_slice(&self.flags)])?;
@@ -623,6 +634,34 @@ impl ColumnarBlock {
             .ok_or(CbqError::MalformedBlock("missing column").into())
     }
 
+    /// Decode the `NPos` column, and the `NChar` column alongside it.
+    fn decode_npos(
+        &mut self,
+        bytes: &[u8],
+        header: &BlockHeader,
+        dctx: &mut zstd_safe::DCtx,
+    ) -> Result<()> {
+        if let Some(col) = header.get(Attribute::NPos)
+            && self.decode.contains(Attribute::NPos)
+        {
+            // the Elias-Fano encoding of at most `nuclen` positions below `nuclen` is about
+            // `nuclen / 3` bytes plus a small constant
+            if col.raw_len > header.nuclen.saturating_add(4096) {
+                return Err(CbqError::MalformedBlock("N positions exceed the block").into());
+            }
+            resize_uninit(&mut self.ef_bytes, col.raw_len as usize);
+            Self::decode_column(bytes, Attribute::NPos, col, &mut self.ef_bytes, dctx)?;
+            npos::decode(&self.ef_bytes, header.nuclen, &mut self.npos)?;
+            // original bytes at those positions (a block without the column restores `N`s)
+            if let Some(col) = header.get(Attribute::NChar) {
+                Self::expect_raw_len(Attribute::NChar, col, self.npos.len())?;
+                resize_uninit(&mut self.nchar, self.npos.len());
+                Self::decode_column(bytes, Attribute::NChar, col, &mut self.nchar, dctx)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Decode a block from its column bytes (everything after the block header).
     pub fn decompress_from_bytes(
         &mut self,
@@ -687,19 +726,7 @@ impl ColumnarBlock {
             }
         }
 
-        // N positions
-        if let Some(col) = header.get(Attribute::NPos)
-            && self.decode.contains(Attribute::NPos)
-        {
-            // the Elias-Fano encoding of at most `nuclen` positions below `nuclen` is about
-            // `nuclen / 3` bytes plus a small constant
-            if col.raw_len > header.nuclen.saturating_add(4096) {
-                return Err(CbqError::MalformedBlock("N positions exceed the block").into());
-            }
-            resize_uninit(&mut self.ef_bytes, col.raw_len as usize);
-            Self::decode_column(bytes, Attribute::NPos, col, &mut self.ef_bytes, dctx)?;
-            npos::decode(&self.ef_bytes, header.nuclen, &mut self.npos)?;
-        }
+        self.decode_npos(bytes, &header, dctx)?;
 
         // sequence
         if self.decode.contains(Attribute::Seq) {
@@ -1574,9 +1601,9 @@ mod tests {
         let (header, bh, buffer) = encoded_full_block();
         let expected = records(&decode(header, &buffer).unwrap(), bh.num_records);
 
-        // forge a trailing column with attribute id 6 (unknown to this build)
+        // forge a trailing column with attribute id 7 (unknown to this build)
         let payload = b"from the future";
-        let mut entry = vec![6, 1, 0, 0, 0, 0, 0, 0];
+        let mut entry = vec![7, 1, 0, 0, 0, 0, 0, 0];
         entry.extend_from_slice(&(payload.len() as u64).to_le_bytes());
         entry.extend_from_slice(&99u64.to_le_bytes());
         entry.extend_from_slice(&xxh3_64(payload).to_le_bytes());
@@ -1588,7 +1615,7 @@ mod tests {
         forged.extend_from_slice(payload);
 
         let fbh = BlockHeader::from_bytes(&forged).unwrap();
-        assert_eq!(fbh.unknown_attributes().collect::<Vec<_>>(), [6]);
+        assert_eq!(fbh.unknown_attributes().collect::<Vec<_>>(), [7]);
         assert_eq!(bh.unknown_attributes().count(), 0);
         assert_eq!(forged.len(), fbh.encoded_len() + fbh.block_len());
         assert_eq!(fbh.columns().count(), bh.columns().count());
