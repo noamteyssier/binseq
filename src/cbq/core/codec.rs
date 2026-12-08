@@ -209,9 +209,9 @@ pub enum CodecPolicy {
     Phrase(PhraseMethod),
     /// The smallest of the codecs valid for the attribute, trialled on the writer's first
     /// block and kept for its later blocks. Only `Quality` has more than one candidate
-    /// (zstd and phrase); every other attribute uses zstd, stored instead in a block that
-    /// zstd shrinks by less than [`AUTO_MIN_ZSTD_SAVING`] percent. [`Codec::NameTok`] is
-    /// opt-in (`Fixed`) for now: it is smaller than zstd but slower to decode.
+    /// (zstd and phrase); `Headers` uses [`Codec::NameTok`] where names tokenize; every
+    /// other attribute uses zstd, stored instead in a block that zstd shrinks by less than
+    /// [`AUTO_MIN_ZSTD_SAVING`] percent.
     #[default]
     Auto,
 }

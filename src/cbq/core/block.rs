@@ -449,9 +449,8 @@ impl ColumnarBlock {
 
     /// Append the headers column to `zbuf` under the headers [`CodecPolicy`].
     ///
-    /// The tokenizer is opt-in (`Fixed(NameTok)`): it decodes slower than zstd, so `Auto`
-    /// writes zstd. A block whose names do not tokenize, or that the tokenizer would not
-    /// shrink, falls back to zstd.
+    /// `Auto` and `Fixed(NameTok)` tokenize. A block whose names do not tokenize, or that
+    /// the tokenizer would not shrink, falls back to zstd (or stored, under `Auto`).
     fn encode_headers(&mut self, cctx: &mut zstd_safe::CCtx) -> Result<Codec> {
         let (zbuf, names) = (&mut self.zbuf, self.headers.as_slice());
         let parts = [cast_slice(&self.l_headers), names];
@@ -463,7 +462,7 @@ impl ColumnarBlock {
                 Ok(Codec::Stored)
             }
             // an all-empty-name block has nothing to tokenize
-            CodecPolicy::Fixed(Codec::NameTok) if !names.is_empty() => {
+            CodecPolicy::Fixed(Codec::NameTok) | CodecPolicy::Auto if !names.is_empty() => {
                 let start = zbuf.len();
                 // ponytail: the tokenizer's lanes cover 1 or 2 segments; more falls back to zstd
                 let stride = self.header.num_segments();
@@ -474,7 +473,7 @@ impl ColumnarBlock {
                     return Ok(Codec::NameTok);
                 }
                 zbuf.truncate(start);
-                codec::encode_into(zbuf, &parts, cctx, 0)
+                codec::encode_into(zbuf, &parts, cctx, policy.min_zstd_saving())
             }
             _ => codec::encode_into(zbuf, &parts, cctx, policy.min_zstd_saving()),
         }
@@ -1966,10 +1965,10 @@ mod tests {
     }
 
     #[test]
-    fn test_name_tok_is_opt_in() {
+    fn test_name_tok_is_default() {
         let names = illumina_names(500);
         let mut block = name_block(1, CodecPolicy::Auto);
-        assert_eq!(flush_names(&mut block, &names).0, Codec::Zstd);
+        assert_eq!(flush_names(&mut block, &names).0, Codec::NameTok);
         let mut block = name_block(1, CodecPolicy::Fixed(Codec::NameTok));
         assert_eq!(flush_names(&mut block, &names).0, Codec::NameTok);
         assert_eq!(flush_names(&mut block, &names).0, Codec::NameTok);
