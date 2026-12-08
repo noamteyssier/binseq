@@ -657,6 +657,61 @@ mod tests {
         Ok(())
     }
 
+    /// A block with an `NChar` column plus flags, headers and qualities: every column
+    /// is located by directory (attribute id) order, so `NChar` must be written last.
+    /// Lowercase `acgt` reads back uppercase; other bytes (here `n`) are kept as written.
+    #[test]
+    fn test_roundtrip_non_n_exceptions_with_all_columns() -> Result<()> {
+        // (as written, as read back)
+        const SEQS: [(&[u8], &[u8]); 3] = [
+            (b"ACGTRYSWKMNacgtn", b"ACGTRYSWKMNACGTn"),
+            (b"ACGTNNACGTACGTAC", b"ACGTNNACGTACGTAC"),
+            (b"ACGTACGTACGTACGT", b"ACGTACGTACGTACGT"),
+        ];
+        let qual = |i: usize, s: usize| vec![b'!' + ((i + s) % 40) as u8; 16];
+        let name = |i: usize, s: usize| format!("read{i}/{s}").into_bytes();
+        for segments in 1..=2usize {
+            let header = FileHeaderBuilder::new()
+                .segments(segments as u8)
+                .headers(true)
+                .qualities(true)
+                .flags(true)
+                .block_size(256)
+                .build();
+            let mut writer = ColumnarBlockWriter::new(Vec::new(), header)?;
+            for i in 0..64 {
+                let (quals, names): (Vec<_>, Vec<_>) =
+                    (0..segments).map(|s| (qual(i, s), name(i, s))).unzip();
+                let segs: Vec<_> = (0..segments)
+                    .map(|s| {
+                        SequencingSegment::new(SEQS[(i + s) % 3].0)
+                            .qual(&quals[s])
+                            .header(&names[s])
+                    })
+                    .collect();
+                writer.push(SequencingRecord::from_segments(&segs, Some(i as u64)))?;
+            }
+            writer.finish()?;
+
+            let mut reader = Reader::new(Cursor::new(writer.inner))?;
+            let mut i = 0;
+            while let Some(block) = reader.next_block()? {
+                for rec in block.records() {
+                    assert_eq!(rec.flag(), Some(i as u64), "{segments} seg, record {i}");
+                    for s in 0..segments {
+                        let ctx = format!("{segments} seg, record {i}, segment {s}");
+                        assert_eq!(rec.seg_seq(s), SEQS[(i + s) % 3].1, "{ctx}");
+                        assert_eq!(rec.seg_qual(s), qual(i, s), "{ctx}");
+                        assert_eq!(rec.seg_header(s), name(i, s), "{ctx}");
+                    }
+                    i += 1;
+                }
+            }
+            assert_eq!(i, 64);
+        }
+        Ok(())
+    }
+
     /// `ingest_completed` on a source with no completed blocks is a no-op for
     /// the global writer and preserves the source's incomplete block.
     #[test]

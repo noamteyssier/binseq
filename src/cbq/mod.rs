@@ -78,10 +78,11 @@
 //!
 //! 1. `SeqLen` - sequence lengths
 //! 2. `Seq` - sequence data (2-bit encoded)
-//! 3. `NPos` - Elias-Fano encoded positions of N's (only if the block has any)
+//! 3. `NPos` - Elias-Fano encoded positions of non-`ACGT` bytes such as N's (only if the block has any)
 //! 4. `Flags` - flags (optional)
 //! 5. `Headers` - header lengths followed by the headers (optional)
 //! 6. `Quality` - quality scores (optional)
+//! 7. `NChar` - the original byte at each `NPos` position (only if any of them isn't `N`)
 //!
 //! Each record has the same number of segments (a read, its mate, index reads), set in the
 //! file header ([`FileHeader::num_segments`](crate::cbq::FileHeader::num_segments)). The
