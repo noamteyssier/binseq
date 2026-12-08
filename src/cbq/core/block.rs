@@ -342,10 +342,16 @@ impl ColumnarBlock {
     /// Encode all columns into `zbuf` and return the block header describing them.
     fn compress_columns(&mut self, cctx: &mut zstd_safe::CCtx) -> Result<BlockHeader> {
         let mut columns = [None; Attribute::COUNT];
-        let zbuf = &mut self.zbuf;
         let policies = self.policies;
         let level = self.level;
-        let mut put = |attribute: Attribute, parts: &[&[u8]]| -> Result<()> {
+        // columns must be written in ascending attribute id order: the reader derives each
+        // column's offset from the directory, which is sorted by id
+        let put = |columns: &mut [Option<Column>; Attribute::COUNT],
+                   zbuf: &mut Vec<u8>,
+                   cctx: &mut zstd_safe::CCtx,
+                   attribute: Attribute,
+                   parts: &[&[u8]]|
+         -> Result<()> {
             let offset = zbuf.len();
             let codec = if policies[attribute as usize] == CodecPolicy::Fixed(Codec::Stored) {
                 for p in parts {
@@ -367,18 +373,39 @@ impl ColumnarBlock {
             Ok(())
         };
 
-        put(Attribute::SeqLen, &[cast_slice(&self.l_seq)])?;
-        put(Attribute::Seq, &[&self.ebuf])?;
+        put(
+            &mut columns,
+            &mut self.zbuf,
+            cctx,
+            Attribute::SeqLen,
+            &[cast_slice(&self.l_seq)],
+        )?;
+        put(
+            &mut columns,
+            &mut self.zbuf,
+            cctx,
+            Attribute::Seq,
+            &[&self.ebuf],
+        )?;
         if let Some(ef) = self.ef.as_ref() {
             ef.serialize_into(&mut self.ef_bytes)
                 .map_err(IntoBinseqError::into_binseq_error)?;
-            put(Attribute::NPos, &[&self.ef_bytes])?;
-        }
-        if !self.nchar.is_empty() {
-            put(Attribute::NChar, &[&self.nchar])?;
+            put(
+                &mut columns,
+                &mut self.zbuf,
+                cctx,
+                Attribute::NPos,
+                &[&self.ef_bytes],
+            )?;
         }
         if self.header.has_flags() {
-            put(Attribute::Flags, &[cast_slice(&self.flags)])?;
+            put(
+                &mut columns,
+                &mut self.zbuf,
+                cctx,
+                Attribute::Flags,
+                &[cast_slice(&self.flags)],
+            )?;
         }
         if self.header.has_headers() {
             let offset = self.zbuf.len();
@@ -401,6 +428,15 @@ impl ColumnarBlock {
                 &self.zbuf[offset..],
                 self.qual.len(),
             ));
+        }
+        if !self.nchar.is_empty() {
+            put(
+                &mut columns,
+                &mut self.zbuf,
+                cctx,
+                Attribute::NChar,
+                &[&self.nchar],
+            )?;
         }
 
         Ok(BlockHeader::new(

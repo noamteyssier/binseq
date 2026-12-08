@@ -81,6 +81,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Ordered parallel ingest (CBQ and VBQ) wrote a thread's completed blocks ahead of the global writer's pending partial block, reordering records whenever a batch spanned blocks.
 - Crafted or corrupt CBQ files could panic or allocate without bound: NPos positions are now parsed and validated by binseq instead of `sucds` deserialization (same on-disk layout), and loading the index of a truncated file returns an error instead of underflowing.
 - A CBQ file with headers enabled in which every header in a block was empty could not be read back (panic).
+- A CBQ block with an `NChar` column and any of flags, headers or qualities failed with `ColumnChecksumMismatch(NChar)` on read: the writer put `NChar` before those columns, but the directory (and so the reader) puts it last.
 
 ## [0.11.0] 
 
