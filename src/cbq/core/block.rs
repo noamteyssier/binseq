@@ -8,11 +8,12 @@ use zstd::zstd_safe;
 
 use crate::error::{CbqError, WriteError};
 use crate::record::segment_out_of_range;
-use crate::{BinseqRecord, DEFAULT_QUALITY_SCORE, IntoBinseqError, Result};
+use crate::{BinseqRecord, DEFAULT_QUALITY_SCORE, IntoBinseqError, Result, Tags};
 
 use super::codec::{self, Attribute, AttributeSet, Codec, CodecPolicy};
 use super::header_codec;
 use super::npos;
+use super::tag_codec;
 use super::utils::{calculate_offsets, extension_read, resize_uninit, span};
 use super::{
     BlockHeader, BlockRange, Column, DEFAULT_COMPRESSION_LEVEL, DEFAULT_MAX_BLOCK_SIZE, FileHeader,
@@ -44,6 +45,11 @@ pub struct ColumnarBlock {
     pub(crate) npos: Vec<u64>,
     /// Original byte at each `npos` entry; empty when every one is `N`
     nchar: Vec<u8>,
+    /// Concatenated tag (aux) bytes of every record
+    tags: Vec<u8>,
+    /// Length of each record's tags (empty after decoding a block without tags)
+    l_tags: Vec<u64>,
+    l_tag_offsets: Vec<u64>,
 
     /// Reusable 2-bit encoding buffer, zero-padded to whole 8-byte words (legacy u64 on-disk layout)
     ebuf: Vec<u8>,
@@ -181,6 +187,8 @@ impl ColumnarBlock {
             self.l_headers.clear();
             self.l_seq_offsets.clear();
             self.l_header_offsets.clear();
+            self.l_tags.clear();
+            self.l_tag_offsets.clear();
         }
 
         // clear vectors
@@ -191,6 +199,7 @@ impl ColumnarBlock {
             self.qual.clear();
             self.npos.clear();
             self.nchar.clear();
+            self.tags.clear();
             self.ef = None;
         }
 
@@ -223,6 +232,8 @@ impl ColumnarBlock {
         if self.header.has_flags() {
             self.flags.push(record.flag.unwrap_or_default());
         }
+        self.l_tags.push(record.tags.len() as u64);
+        self.tags.extend_from_slice(record.tags);
         // keep the sequence size up to date
         self.nuclen = self.seq.len();
     }
@@ -279,6 +290,7 @@ impl ColumnarBlock {
             self.header.has_headers(),
             self.header.has_qualities(),
         )?;
+        Tags::parse(record.tags)?;
         Ok(())
     }
 
@@ -340,6 +352,7 @@ impl ColumnarBlock {
     }
 
     /// Encode all columns into `zbuf` and return the block header describing them.
+    #[allow(clippy::too_many_lines)]
     fn compress_columns(&mut self, cctx: &mut zstd_safe::CCtx) -> Result<BlockHeader> {
         let mut columns = [None; Attribute::COUNT];
         let policies = self.policies;
@@ -438,6 +451,17 @@ impl ColumnarBlock {
                 &[&self.nchar],
             )?;
         }
+        if !self.tags.is_empty() {
+            let offset = self.zbuf.len();
+            let codec = self.encode_tags(cctx)?;
+            columns[Attribute::Tags as usize] = Some(BlockHeader::column(
+                codec,
+                self.level,
+                offset,
+                &self.zbuf[offset..],
+                self.l_tags.len() * 8 + self.tags.len(),
+            ));
+        }
 
         Ok(BlockHeader::new(
             self.num_records as u64,
@@ -476,6 +500,36 @@ impl ColumnarBlock {
                 codec::encode_into(zbuf, &parts, cctx, policy.min_zstd_saving())
             }
             _ => codec::encode_into(zbuf, &parts, cctx, policy.min_zstd_saving()),
+        }
+    }
+
+    /// Append the tags column to `zbuf` under the tags [`CodecPolicy`]: `Auto` and
+    /// `Fixed(TagCols)` split tags into streams, falling back to zstd (or stored) in a
+    /// block where that is not smaller than the raw column.
+    // ponytail: Auto never trials zstd against TagCols (zstd won in no corpus measured);
+    // trial both if a tag mix appears where whole-column zstd wins.
+    fn encode_tags(&mut self, cctx: &mut zstd_safe::CCtx) -> Result<Codec> {
+        let (zbuf, tags) = (&mut self.zbuf, self.tags.as_slice());
+        let parts = [cast_slice(&self.l_tags), tags];
+        let policy = self.policies[Attribute::Tags as usize];
+        let min_saving = policy.min_zstd_saving();
+        match policy {
+            CodecPolicy::Fixed(Codec::Stored) => {
+                zbuf.extend_from_slice(parts[0]);
+                zbuf.extend_from_slice(tags);
+                Ok(Codec::Stored)
+            }
+            CodecPolicy::Fixed(Codec::TagCols) | CodecPolicy::Auto => {
+                let start = zbuf.len();
+                if tag_codec::encode(tags, &self.l_tags, cctx, min_saving, zbuf)?
+                    && zbuf.len() - start < parts[0].len() + tags.len()
+                {
+                    return Ok(Codec::TagCols);
+                }
+                zbuf.truncate(start);
+                codec::encode_into(zbuf, &parts, cctx, min_saving)
+            }
+            _ => codec::encode_into(zbuf, &parts, cctx, min_saving),
         }
     }
 
@@ -814,8 +868,66 @@ impl ColumnarBlock {
             }
         }
 
+        // tags (a block without the column has none)
+        if let Some(col) = header.get(Attribute::Tags)
+            && self.decode.contains(Attribute::Tags)
+        {
+            self.decode_tags(bytes, col, dctx)?;
+        }
+
         calculate_offsets(&self.l_seq, &mut self.l_seq_offsets);
         calculate_offsets(&self.l_headers, &mut self.l_header_offsets);
+        calculate_offsets(&self.l_tags, &mut self.l_tag_offsets);
+        Ok(())
+    }
+
+    /// Decode the tags column into `l_tags` and `tags`, checking every record's tags.
+    fn decode_tags(
+        &mut self,
+        bytes: &[u8],
+        col: &Column,
+        dctx: &mut zstd_safe::DCtx,
+    ) -> Result<()> {
+        let n = self.num_records;
+        let lens_len = n * 8;
+        let tags_len = col
+            .raw_len
+            .checked_sub(lens_len as u64)
+            .filter(|&t| t <= self.header.block_size)
+            .ok_or(CbqError::ColumnLengthMismatch {
+                attribute: Attribute::Tags,
+                expected: lens_len as u64,
+                found: col.raw_len,
+            })? as usize;
+        if Self::column_codec(Attribute::Tags, col)? == Codec::TagCols {
+            let src = Self::column_bytes(bytes, Attribute::Tags, col)?;
+            tag_codec::decode(
+                src,
+                n,
+                tags_len,
+                dctx,
+                &mut self.phrase.0,
+                &mut self.tags,
+                &mut self.l_tags,
+            )?;
+        } else {
+            resize_uninit(&mut self.tags, col.raw_len as usize);
+            Self::decode_column(bytes, Attribute::Tags, col, &mut self.tags, dctx)?;
+            resize_uninit(&mut self.l_tags, n);
+            cast_slice_mut(&mut self.l_tags).copy_from_slice(&self.tags[..lens_len]);
+            self.tags.copy_within(lens_len.., 0);
+            self.tags.truncate(tags_len);
+            if checked_sum(&self.l_tags) != Some(tags_len as u64) {
+                return Err(CbqError::MalformedBlock("tag lengths do not match tag bytes").into());
+            }
+        }
+        // checked once here, so reading a record's tags never fails
+        let mut rest = self.tags.as_slice();
+        for &len in &self.l_tags {
+            let (rec, tail) = rest.split_at(len as usize);
+            Tags::parse(rec)?;
+            rest = tail;
+        }
         Ok(())
     }
 
@@ -931,6 +1043,8 @@ impl ColumnarBlock {
             self.qual.extend_from_slice(&other.qual);
             self.l_seq.extend_from_slice(&other.l_seq);
             self.l_headers.extend_from_slice(&other.l_headers);
+            self.tags.extend_from_slice(&other.tags);
+            self.l_tags.extend_from_slice(&other.l_tags);
         }
 
         {
@@ -1132,6 +1246,16 @@ impl BinseqRecord for RefRecord<'_> {
 
     fn has_quality(&self) -> bool {
         self.block.header.has_qualities()
+    }
+
+    fn tags(&self) -> Tags<'_> {
+        match self.block.l_tags.get(self.index) {
+            Some(&len) => {
+                let span = span(self.block.l_tag_offsets[self.index], len);
+                Tags::new_unchecked(&self.block.tags[span])
+            }
+            None => Tags::EMPTY,
+        }
     }
 }
 
@@ -1641,9 +1765,9 @@ mod tests {
         let (header, bh, buffer) = encoded_full_block();
         let expected = records(&decode(header, &buffer).unwrap(), bh.num_records);
 
-        // forge a trailing column with attribute id 7 (unknown to this build)
+        // forge a trailing column with attribute id 8 (unknown to this build)
         let payload = b"from the future";
-        let mut entry = vec![7, 1, 0, 0, 0, 0, 0, 0];
+        let mut entry = vec![8, 1, 0, 0, 0, 0, 0, 0];
         entry.extend_from_slice(&(payload.len() as u64).to_le_bytes());
         entry.extend_from_slice(&99u64.to_le_bytes());
         entry.extend_from_slice(&xxh3_64(payload).to_le_bytes());
@@ -1655,7 +1779,7 @@ mod tests {
         forged.extend_from_slice(payload);
 
         let fbh = BlockHeader::from_bytes(&forged).unwrap();
-        assert_eq!(fbh.unknown_attributes().collect::<Vec<_>>(), [7]);
+        assert_eq!(fbh.unknown_attributes().collect::<Vec<_>>(), [8]);
         assert_eq!(bh.unknown_attributes().count(), 0);
         assert_eq!(forged.len(), fbh.encoded_len() + fbh.block_len());
         assert_eq!(fbh.columns().count(), bh.columns().count());

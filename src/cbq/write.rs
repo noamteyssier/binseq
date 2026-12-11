@@ -712,6 +712,75 @@ mod tests {
         Ok(())
     }
 
+    /// Tags round-trip under every tags codec, through a merged local writer, with
+    /// blocks that hold no tags at all, and when only tags are decoded.
+    #[test]
+    fn test_tags_roundtrip() -> Result<()> {
+        use crate::cbq::{AttributeSet, Codec, CodecPolicy};
+        use crate::{TagBuf, TagValue};
+        let tags = |i: usize| {
+            let mut b = TagBuf::new();
+            // records 100..200 have none, so some blocks carry no tags column
+            if !(100..200).contains(&i) {
+                b.push_str(b"CB", format!("AAAC{}", i % 13).as_bytes())
+                    .push_int(b"NM", i64::try_from(i).unwrap() * 7);
+                if i.is_multiple_of(4) {
+                    b.push_array(b"ML", &[i as u8; 5]);
+                }
+            }
+            b
+        };
+        let policies = [
+            CodecPolicy::Auto,
+            CodecPolicy::Fixed(Codec::TagCols),
+            CodecPolicy::Fixed(Codec::Zstd),
+            CodecPolicy::Fixed(Codec::Stored),
+        ];
+        for policy in policies {
+            let mut writer = ColumnarBlockWriter::new(Vec::new(), header(1024))?;
+            writer.set_codec_policy(Attribute::Tags, policy)?;
+            let mut local = ColumnarBlockWriter::new_headless(Vec::new(), header(1024))?;
+            for i in 0..300 {
+                let t = tags(i);
+                let seq = b"ACGTACGT";
+                let rec = record!(seq).tags(t.as_bytes());
+                if i < 150 {
+                    writer.push(rec)?
+                } else {
+                    local.push(rec)?
+                };
+            }
+            writer.ingest(&mut local)?;
+            writer.finish()?;
+
+            for only_tags in [false, true] {
+                let mut reader = Reader::new(Cursor::new(writer.inner.clone()))?;
+                if only_tags {
+                    reader.set_decode(AttributeSet::new(&[Attribute::Tags]));
+                }
+                let mut i = 0;
+                while let Some(block) = reader.next_block()? {
+                    for rec in block.records() {
+                        assert_eq!(rec.tags().as_bytes(), tags(i).as_bytes(), "{policy:?} {i}");
+                        i += 1;
+                    }
+                }
+                assert_eq!(i, 300);
+            }
+            let mut reader = Reader::new(Cursor::new(writer.inner))?;
+            let block = reader.next_block()?.unwrap();
+            let rec = block.records().nth(3).unwrap();
+            assert_eq!(rec.tags().get(b"NM"), Some(TagValue::Int(21)));
+        }
+
+        // malformed tags are refused at push and leave the writer usable
+        let mut writer = ColumnarBlockWriter::new(Vec::new(), header(1024))?;
+        assert!(writer.push(record!(b"ACGT").tags(b"CBZno-nul")).is_err());
+        writer.push(record!(b"ACGT"))?;
+        writer.finish()?;
+        Ok(())
+    }
+
     /// `ingest_completed` on a source with no completed blocks is a no-op for
     /// the global writer and preserves the source's incomplete block.
     #[test]

@@ -41,6 +41,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **CBQ per-record tags** in the SAM/BAM aux encoding (`key[2] type value`, types `AcCsSiIfZHB`), so tags from a BAM or unaligned CRAM record are written as-is and read back byte for byte. Write them with `SequencingRecord::tags(bytes)` (build bytes with `TagBuf`, or pass a BAM record's aux bytes); read them with `BinseqRecord::tags()`, which returns `Tags` (`iter()`, `get(b"CB")`, `as_bytes()`; values are `TagValue`/`TagArray`). Tags are checked when pushed (`Error::MalformedTags`) and when a block is decoded, so reading them never fails. Other formats ignore tags and read none.
+  - New attribute `cbq::Attribute::Tags` (id 7), written only in blocks where some record has tags; no file header change, and earlier 0.12 readers skip the column. `AttributeSet` decodes tags alone, e.g. to filter on a barcode without decoding sequence.
+  - New codec `cbq::Codec::TagCols` (id 4, the `Auto` default for tags): tags split CRAM-style into one stream per key and type plus a per-record tag line, each stream coded with the smallest of zstd, byte planes or deltas (numbers), the phrase codec, or the name tokenizer (strings). On 10x, Kinnex single-cell and Revio HiFi BAM prefixes, tags take 27%, 33% and 7% less than zstd over the row-wise bytes.
+
 - `Segment`, a view of one segment of a record (`seq`, `qual`, `header`, `len`, `index`), from `BinseqRecord::segment(i)` and `segments()`.
 - `WriteError::TooManySegments`: a record built with `segment` holds at most 8 segments (use `from_segments` for more).
 - `WriteError::QualityLength`: a segment's qualities must be as long as its sequence. Writers used not to check this.
