@@ -547,6 +547,11 @@ impl ColumnarBlock {
                     CodecPolicy::Phrase(PhraseMethod::Trie)
                 }
                 (_, Some(QualChoice::Phrase(_))) => CodecPolicy::Phrase(PhraseMethod::Phrase),
+                // the phrase codec did not shrink the sample: fix a method anyway, so later
+                // writers do not each pick one on their own first block
+                (CodecPolicy::Fixed(Codec::Phrase), None) => {
+                    CodecPolicy::Phrase(PhraseMethod::Phrase)
+                }
                 (policy, None) => policy,
             };
         }
