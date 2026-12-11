@@ -699,25 +699,27 @@ fn varint_len(v: u64) -> usize {
     (bits_for(v).max(1) as usize).div_ceil(7)
 }
 
-/// Sorted distinct values of `vals`, plus a `value -> index` lookup into them.
+/// The distinct values of `vals`: counted up front, listed (with a `value -> index`
+/// lookup) only by [`Distinct::values`], so an unpromising dictionary costs no more.
 enum Distinct {
     /// `vals` is non-decreasing: the index is a running count.
     Sorted,
-    /// Small range: occupancy bitmap over `v - lo` with per-word rank prefix.
+    /// Small range: occupancy bitmap over `v - lo` with per-word rank prefix (filled by
+    /// [`Distinct::values`]).
     Bitmap {
         lo: u64,
         words: Vec<u64>,
         rank: Vec<u32>,
     },
-    /// Anything else: binary search.
-    Search,
+    /// Anything else: binary search in the sorted distinct values.
+    Search(Vec<u64>),
 }
 
-fn distinct(vals: &[u64], lo: u64, hi: u64, sorted: bool) -> (Vec<u64>, Distinct) {
+/// Distinct-value count of `vals` and the lookup to build its dictionary from.
+fn distinct(vals: &[u64], lo: u64, hi: u64, sorted: bool) -> (usize, Distinct) {
     if sorted {
-        let mut u = vals.to_vec();
-        u.dedup();
-        return (u, Distinct::Sorted);
+        let changes = vals.windows(2).filter(|p| p[0] != p[1]).count();
+        return (changes + 1, Distinct::Sorted);
     }
     // ponytail: bitmap when it is at most ~4 words per value; wider ranges sort instead
     let nw = ((hi - lo) / 64) as usize + 1;
@@ -727,24 +729,43 @@ fn distinct(vals: &[u64], lo: u64, hi: u64, sorted: bool) -> (Vec<u64>, Distinct
             let o = v - lo;
             words[(o / 64) as usize] |= 1 << (o % 64);
         }
-        let mut rank = Vec::with_capacity(nw);
-        let mut u = Vec::new();
-        let mut acc = 0u32;
-        for (i, &w) in words.iter().enumerate() {
-            rank.push(acc);
-            acc += w.count_ones();
-            let mut b = w;
-            while b != 0 {
-                u.push(lo + i as u64 * 64 + u64::from(b.trailing_zeros()));
-                b &= b - 1;
-            }
-        }
-        return (u, Distinct::Bitmap { lo, words, rank });
+        let count = words.iter().map(|w| w.count_ones() as usize).sum();
+        let rank = Vec::new();
+        return (count, Distinct::Bitmap { lo, words, rank });
     }
     let mut u = vals.to_vec();
     u.sort_unstable();
     u.dedup();
-    (u, Distinct::Search)
+    (u.len(), Distinct::Search(u))
+}
+
+impl Distinct {
+    /// The sorted distinct values of `vals` (and the bitmap's rank prefix).
+    fn values(&mut self, vals: &[u64]) -> Vec<u64> {
+        match self {
+            Distinct::Sorted => {
+                let mut u = vals.to_vec();
+                u.dedup();
+                u
+            }
+            Distinct::Bitmap { lo, words, rank } => {
+                let mut u = Vec::new();
+                let mut acc = 0u32;
+                rank.reserve(words.len());
+                for (i, &w) in words.iter().enumerate() {
+                    rank.push(acc);
+                    acc += w.count_ones();
+                    let mut b = w;
+                    while b != 0 {
+                        u.push(*lo + i as u64 * 64 + u64::from(b.trailing_zeros()));
+                        b &= b - 1;
+                    }
+                }
+                u
+            }
+            Distinct::Search(u) => u.clone(),
+        }
+    }
 }
 
 /// Rice payload of zigzag deltas `zz` with parameter `k`, as two back-to-back bit streams
@@ -819,7 +840,7 @@ fn dict_index(vals: &[u64], u: &[u64], lookup: &Distinct, bits: u32) -> Vec<u8> 
                 bw.put(u64::from(r), bits);
             }
         }
-        Distinct::Search => {
+        Distinct::Search(_) => {
             for v in vals {
                 bw.put(u.binary_search(v).unwrap() as u64, bits);
             }
@@ -889,12 +910,13 @@ fn encode_num(vals: &[u64], width: u8, cctx: &mut zstd_safe::CCtx) -> Result<Vec
 
     // dictionary of the block's distinct values (sorted, delta coded) + bit-packed index
     {
-        let (u, lookup) = distinct(vals, lo, hi, sorted);
+        let (nu, mut lookup) = distinct(vals, lo, hi, sorted);
         // price the dictionary before building it: index bits + gap bits per distinct value
-        let est = (n as u64 * u64::from(bits_for(u.len() as u64 - 1))
-            + u.len() as u64 * u64::from(bits_for((hi - lo) / u.len() as u64) + 1))
+        let est = (n as u64 * u64::from(bits_for(nu as u64 - 1))
+            + nu as u64 * u64::from(bits_for((hi - lo) / nu as u64) + 1))
             / 8;
-        if u.len() < n && (est as f64) < best_len as f64 * 1.15 {
+        if nu < n && (est as f64) < best_len as f64 * 1.15 {
+            let u = lookup.values(vals);
             let du: Vec<u64> = std::iter::once(u[0])
                 .chain(u.windows(2).map(|p| p[1] - p[0]))
                 .collect();
@@ -1256,7 +1278,8 @@ enum Col {
 /// One column of the row assembly, with the longest token it can write.
 enum Op<'c> {
     Const(&'c [u8]),
-    Num(&'c [u64], usize, usize),
+    /// Values, their written lengths, and the longest.
+    Num(&'c [u64], Vec<u8>, usize),
     Str(&'c [u8], &'c [usize], usize),
     Fixed(&'c [u8], usize),
 }
@@ -1301,8 +1324,10 @@ pub(crate) fn decode(
             let op = match c {
                 Col::Const(t) => Op::Const(t),
                 Col::Num(v, w) => {
-                    let hi = v.iter().copied().max().unwrap_or(0);
-                    Op::Num(v, *w, digits(hi).max(*w))
+                    // lengths up front, off the row loop's serial chain of positions
+                    let lens: Vec<u8> = v.iter().map(|&x| digits(x).max(*w) as u8).collect();
+                    let hi = lens.iter().copied().max().unwrap_or(1);
+                    Op::Num(v, lens, usize::from(hi))
                 }
                 Col::Str(raw, offs) => {
                     let hi = offs.windows(2).map(|o| o[1] - o[0] - 1).max().unwrap_or(0);
@@ -1349,10 +1374,9 @@ pub(crate) fn decode(
                         copy_small(out, pos, t);
                         pos += t.len();
                     }
-                    Op::Num(v, w, _) => {
-                        let x = v[p];
-                        let len = digits(x).max(*w);
-                        write_num(out, pos, len, x);
+                    Op::Num(v, lens, _) => {
+                        let len = usize::from(lens[p]);
+                        write_num(out, pos, len, v[p]);
                         pos += len;
                     }
                     Op::Str(raw, offs, _) => {
