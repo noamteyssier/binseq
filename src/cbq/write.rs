@@ -736,4 +736,30 @@ mod tests {
 
         Ok(())
     }
+
+    /// Names made only of letters tokenize to one string column; the file reads back.
+    #[test]
+    fn test_letter_only_names_roundtrip() -> Result<()> {
+        let header = FileHeaderBuilder::new()
+            .headers(true)
+            .qualities(false)
+            .build();
+        let mut writer = ColumnarBlockWriter::new(Vec::new(), header)?;
+        let names: Vec<Vec<u8>> = (0..100u8)
+            .map(|i| vec![b'a' + i % 26, b'q', b'a' + i / 26 % 26])
+            .collect();
+        for name in &names {
+            writer.push(
+                SequencingRecord::new().segment(SequencingSegment::new(b"ACGT").header(name)),
+            )?;
+        }
+        writer.finish()?;
+        let mut reader = Reader::new(Cursor::new(writer.inner))?;
+        let mut read = Vec::new();
+        while let Some(block) = reader.next_block()? {
+            read.extend(block.records().map(|r| r.seg_header(0).to_vec()));
+        }
+        assert_eq!(read, names);
+        Ok(())
+    }
 }

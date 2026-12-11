@@ -1391,8 +1391,8 @@ fn decode_cols(
                 let zlen = b.len()?;
                 let z = b.take(zlen)?;
                 let raw_len = b.len()?;
-                // m tokens are separated by m - 1 NULs
-                if raw_len > max_bytes || raw_len + 1 < m {
+                // m tokens are separated by m - 1 NULs, which `max_bytes` does not count
+                if raw_len > max_bytes.saturating_add(m) || raw_len + 1 < m {
                     return Err(bad());
                 }
                 let raw = unzstd(dctx, z, raw_len)?;
@@ -1516,7 +1516,7 @@ mod tests {
         decode(
             &out,
             names.len(),
-            1 << 30,
+            headers.len().max(names.len()), // the bound a block passes
             &mut zstd_safe::DCtx::create(),
             &mut h,
             &mut l,
@@ -1554,6 +1554,19 @@ mod tests {
             }
         }
         v
+    }
+
+    /// Names that are one string token each: the string column holds the names and a
+    /// NUL between each, more than the names' own bytes the decoder is bounded by.
+    #[test]
+    fn single_string_column_within_bound() {
+        for names in [
+            vec![&b"abcdefgh"[..], b"zzzzqqqq", b"mmmmnnnn", b"pqrstuvw"],
+            vec![&b"abc"[..], b"zzzzqqqq", b"m", b"pqrstuvwxyz"],
+        ] {
+            let names: Vec<Vec<u8>> = names.into_iter().map(<[u8]>::to_vec).collect();
+            assert!(roundtrip(&names).is_some());
+        }
     }
 
     #[test]
