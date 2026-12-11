@@ -29,9 +29,13 @@
 
 // bit-level coding reads best with the short names of its formulas
 #![allow(clippy::many_single_char_names)]
+// fearless_simd: generic SIMD code only gets the dispatched level's target features when it
+// is inlined into the `dispatch!` call
+#![allow(clippy::inline_always)]
 
 use std::io;
 
+use fearless_simd::{Level, dispatch, prelude::*, u8x64};
 use zstd::zstd_safe;
 
 use super::utils::resize_uninit;
@@ -287,8 +291,36 @@ fn get_zstd(cur: &mut Cur, dctx: &mut zstd_safe::DCtx, expect: usize) -> Result<
 
 // ---------- tokenizing ----------
 
-/// Digit and ASCII-letter bitmasks of `chunk` (<= 64 bytes, bit i = byte i).
-fn class_bits(chunk: &[u8]) -> (u64, u64) {
+/// Digit and ASCII-letter bitmasks of `h[p..p + len]` (`len <= 64`, bit i = byte p + i),
+/// with `S`'s vectors when the 64 bytes at `p` are in the block. Bits past `len` are
+/// garbage: callers mask them.
+#[inline(always)]
+fn class_bits<S: Simd>(simd: S, h: &[u8], p: usize, len: usize) -> (u64, u64) {
+    let Some(w) = h.get(p..p + 64) else {
+        return class_bits_scalar(&h[p..p + len]);
+    };
+    let x = u8x64::from_slice(simd, w);
+    let splat = |b: u8| u8x64::splat(simd, b);
+    // unsigned `b - lo < n` with a wrapping subtract; letters folded to lowercase
+    let d = (x - splat(b'0')).simd_lt(splat(10));
+    let a = ((x | splat(0x20)) - splat(b'a')).simd_lt(splat(26));
+    (d.to_bitmask(), a.to_bitmask())
+}
+
+/// Bitmask of the bytes of `h[p..p + len]` (`len <= 64`) equal to `x`; bits past `len`
+/// are garbage.
+#[inline(always)]
+fn eq_bits<S: Simd>(simd: S, h: &[u8], p: usize, len: usize, x: u8) -> u64 {
+    match h.get(p..p + 64) {
+        Some(w) => u8x64::from_slice(simd, w)
+            .simd_eq(u8x64::splat(simd, x))
+            .to_bitmask(),
+        None => eq_bits_scalar(&h[p..p + len], x),
+    }
+}
+
+/// Scalar [`class_bits`] of a whole chunk.
+fn class_bits_scalar(chunk: &[u8]) -> (u64, u64) {
     let (mut d, mut a) = (0u64, 0u64);
     for (i, &b) in chunk.iter().enumerate() {
         d |= u64::from(b.is_ascii_digit()) << i;
@@ -297,8 +329,8 @@ fn class_bits(chunk: &[u8]) -> (u64, u64) {
     (d, a)
 }
 
-/// Bitmask of the bytes of `chunk` (<= 64 bytes) equal to `x`.
-fn eq_bits(chunk: &[u8], x: u8) -> u64 {
+/// Scalar [`eq_bits`] of a whole chunk.
+fn eq_bits_scalar(chunk: &[u8], x: u8) -> u64 {
     let mut m = 0u64;
     for (i, &b) in chunk.iter().enumerate() {
         m |= u64::from(b == x) << i;
@@ -334,28 +366,18 @@ fn delimiter(name: &[u8]) -> Option<u8> {
         .max_by_key(|&b| n[usize::from(b)])
 }
 
-/// Token boundaries of a block: token `c` of row `r` spans
-/// `starts[r * ncols + c] .. starts[r * ncols + c + 1]` (rows are contiguous, so the last
-/// token of a row ends where the next row's first begins; one sentinel closes the block).
+/// One column of a block's tokens (ranges into the block's names).
+enum TokCol {
+    /// Every row repeats row 0's token `s..e`.
+    Const(u32, u32),
+    /// Each row's token.
+    Data(Vec<(u32, u32)>),
+}
+
+/// A block's tokens, column by column.
 struct Tokens<'a> {
     headers: &'a [u8],
-    starts: Vec<u32>,
-    ncols: usize,
-    /// Per column: every row repeats row 0's token.
-    same: Vec<bool>,
-}
-impl Tokens<'_> {
-    fn rows(&self) -> usize {
-        (self.starts.len() - 1) / self.ncols
-    }
-    /// Token ranges of column `c` for rows `first, first + step, ...`.
-    fn ranges(&self, c: usize, first: usize, step: usize) -> Vec<(u32, u32)> {
-        let nc = self.ncols;
-        (first..self.rows())
-            .step_by(step)
-            .map(|r| (self.starts[r * nc + c], self.starts[r * nc + c + 1]))
-            .collect()
-    }
+    cols: Vec<TokCol>,
 }
 
 /// Maximal runs `[c0, c1)` of columns still equal to row 0.
@@ -376,26 +398,36 @@ fn same_runs(same: &[bool]) -> Vec<(usize, usize)> {
     runs
 }
 
-/// Appends the token starts of `name` (at offset `off` in the block) under `mode`
-/// (`delim` is the delimiter byte of mode 3). An empty name has no tokens.
-fn push_starts(name: &[u8], off: usize, mode: usize, delim: u8, starts: &mut Vec<u32>) {
+/// Appends the token starts of the name `h[s..e]` under `mode` (`delim` is the delimiter
+/// byte of mode 3). An empty name has no tokens.
+#[inline(always)]
+fn push_starts<S: Simd>(
+    simd: S,
+    h: &[u8],
+    s: usize,
+    e: usize,
+    mode: usize,
+    delim: u8,
+    starts: &mut Vec<u32>,
+) {
     // class bitmasks per 64-byte chunk, walked with trailing_zeros
     let mut carry = (0u64, 0u64);
-    for (ci, chunk) in name.chunks(64).enumerate() {
+    for p in (s..e).step_by(64) {
+        let len = (e - p).min(64);
         let (d, a) = if mode == 3 {
-            (eq_bits(chunk, delim), 0)
+            (eq_bits(simd, h, p, len, delim), 0)
         } else {
-            class_bits(chunk)
+            class_bits(simd, h, p, len)
         };
-        let valid = mask(chunk.len() as u32);
+        let valid = mask(len as u32);
         let (d, a) = (d & valid, a & valid);
         let mut m = starts_mask(mode, d, a, carry) & valid;
-        if ci == 0 {
+        if p == s {
             m |= 1; // the name start opens the first token
         }
         carry = (d >> 63, a >> 63);
         while m != 0 {
-            starts.push((off + ci * 64 + m.trailing_zeros() as usize) as u32);
+            starts.push((p + m.trailing_zeros() as usize) as u32);
             m &= m - 1;
         }
     }
@@ -404,92 +436,67 @@ fn push_starts(name: &[u8], off: usize, mode: usize, delim: u8, starts: &mut Vec
 /// Splits each varying field of delimiter-mode tokens by the first class mode (0..3) that
 /// gives every row the same token count, so a field like `130 2` still yields numeric
 /// columns; a field whose shape varies (`0.93` vs `0`) stays one column.
-fn refine(tk: Tokens<'_>) -> Tokens<'_> {
-    let (h, nc, rows) = (tk.headers, tk.ncols, tk.rows());
-    let tok = |r: usize, c: usize| {
-        let i = r * nc + c;
-        (tk.starts[i] as usize, tk.starts[i + 1] as usize)
-    };
-    // per split column: every row's sub-token starts (k per row) and k
-    let mut subs: Vec<Option<(Vec<u32>, usize)>> = vec![None; nc];
-    let mut total = nc;
-    let mut v = Vec::new();
-    for c in (0..nc).filter(|&c| !tk.same[c]) {
+#[inline(always)]
+fn refine<S: Simd>(simd: S, tk: Tokens<'_>) -> Tokens<'_> {
+    let h = tk.headers;
+    let mut total = tk.cols.len();
+    let mut cols = Vec::with_capacity(total);
+    let mut v = Vec::new(); // every row's sub-token starts, k per row
+    for col in tk.cols {
+        let TokCol::Data(rs) = &col else {
+            cols.push(col);
+            continue;
+        };
         // a mode qualifies if every row splits into the same k > 1 tokens
-        for m in 0..3 {
+        let split = (0..3).find_map(|m| {
             v.clear();
             let mut k0 = 0;
-            let ok = (0..rows).all(|r| {
-                let (s, e) = tok(r, c);
+            let ok = rs.iter().enumerate().all(|(r, &(s, e))| {
                 let n = v.len();
-                push_starts(&h[s..e], s, m, 0, &mut v);
+                push_starts(simd, h, s as usize, e as usize, m, 0, &mut v);
                 if r == 0 {
                     k0 = v.len();
                     return k0 > 1 && total + k0 - 1 <= MAX_COLS;
                 }
                 v.len() - n == k0
             });
-            if ok {
-                total += k0 - 1;
-                subs[c] = Some((std::mem::take(&mut v), k0));
-                break;
-            }
-        }
-    }
-    if total == nc {
-        return tk;
-    }
-    // per row: runs of unsplit columns are copied as one slice, split columns from `subs`
-    let mut segs: Vec<(usize, usize)> = Vec::new(); // (c0, c1) run, or (c, c) for split c
-    for (c, sub) in subs.iter().enumerate() {
-        match (sub, segs.last_mut()) {
-            (Some(_), _) => segs.push((c, c)),
-            (None, Some((c0, c1))) if c0 != c1 && *c1 == c => *c1 += 1,
-            (None, _) => segs.push((c, c + 1)),
-        }
-    }
-    let mut starts = Vec::with_capacity(rows * total + 1);
-    for r in 0..rows {
-        let row = &tk.starts[r * nc..];
-        for &(c0, c1) in &segs {
-            if c0 == c1 {
-                let (v, k) = subs[c0].as_ref().unwrap();
-                starts.extend_from_slice(&v[r * k..(r + 1) * k]);
-            } else {
-                starts.extend_from_slice(&row[c0..c1]);
-            }
-        }
-    }
-    starts.push(*tk.starts.last().unwrap());
-    // constancy: unsplit columns keep theirs; split columns were varying, so check their parts
-    let mut same = Vec::with_capacity(total);
-    for (c, sub) in subs.iter().enumerate() {
-        let Some((v, k)) = sub else {
-            same.push(tk.same[c]);
+            ok.then_some(k0)
+        });
+        let Some(k) = split else {
+            cols.push(col);
             continue;
         };
-        let part = |r: usize, j: usize| {
-            let e = if j + 1 < *k {
-                v[r * k + j + 1] as usize
+        total += k - 1;
+        let tok = |&(s, e): &(u32, u32)| &h[s as usize..e as usize];
+        for j in 0..k {
+            let part: Vec<(u32, u32)> = rs
+                .iter()
+                .enumerate()
+                .map(|(r, &(_, e))| {
+                    let end = if j + 1 < k { v[r * k + j + 1] } else { e };
+                    (v[r * k + j], end)
+                })
+                .collect();
+            cols.push(if part.iter().all(|p| tok(p) == tok(&part[0])) {
+                TokCol::Const(part[0].0, part[0].1)
             } else {
-                tok(r, c).1
-            };
-            &h[v[r * k + j] as usize..e]
-        };
-        same.extend((0..*k).map(|j| (1..rows).all(|r| part(r, j) == part(0, j))));
+                TokCol::Data(part)
+            });
+        }
     }
-    Tokens {
-        headers: h,
-        starts,
-        ncols: total,
-        same,
-    }
+    Tokens { headers: h, cols }
 }
 
 /// Tokens of every name, or `None` if the names do not all have the same token count.
 /// Tries digit/alpha/punct runs, then digit/non-digit, then alnum/delimiter (UUIDs, hex IDs),
 /// then fields of one delimiter byte (fields whose shape varies, e.g. `0.93` vs `0`).
 fn tokenize<'a>(headers: &'a [u8], lens: &[u64]) -> Option<Tokens<'a>> {
+    // the CPU's best vector level (detected once and cached), for the byte scans
+    dispatch!(Level::new(), simd => tokenize_with(simd, headers, lens))
+}
+
+#[inline(always)]
+fn tokenize_with<'a, S: Simd>(simd: S, headers: &'a [u8], lens: &[u64]) -> Option<Tokens<'a>> {
     // ponytail: u32 offsets; a multi-GiB header block just falls back to zstd
     u32::try_from(headers.len()).ok()?;
     let delim = delimiter(headers.get(..*lens.first()? as usize)?);
@@ -506,7 +513,15 @@ fn tokenize<'a>(headers: &'a [u8], lens: &[u64]) -> Option<Tokens<'a>> {
         for (row, &len) in lens.iter().enumerate() {
             let name = headers.get(off..off + len as usize)?;
             let row0 = starts.len();
-            push_starts(name, off, mode, delim.unwrap_or(0), &mut starts);
+            push_starts(
+                simd,
+                headers,
+                off,
+                off + name.len(),
+                mode,
+                delim.unwrap_or(0),
+                &mut starts,
+            );
             let nt = starts.len() - row0;
             let row_end = off + name.len();
             off = row_end;
@@ -546,13 +561,18 @@ fn tokenize<'a>(headers: &'a [u8], lens: &[u64]) -> Option<Tokens<'a>> {
         }
         if nt0 > 0 {
             starts.push(off as u32);
-            let tk = Tokens {
-                headers,
-                starts,
-                ncols: nt0,
-                same,
-            };
-            return Some(if mode == 3 { refine(tk) } else { tk });
+            let cols = (0..nt0)
+                .map(|c| {
+                    if same[c] {
+                        TokCol::Const(starts[c], starts[c + 1])
+                    } else {
+                        let tok = |r: usize| (starts[r * nt0 + c], starts[r * nt0 + c + 1]);
+                        TokCol::Data((0..lens.len()).map(tok).collect())
+                    }
+                })
+                .collect();
+            let tk = Tokens { headers, cols };
+            return Some(if mode == 3 { refine(simd, tk) } else { tk });
         }
     }
     None
@@ -624,25 +644,27 @@ fn varint_len(v: u64) -> usize {
     (bits_for(v).max(1) as usize).div_ceil(7)
 }
 
-/// Sorted distinct values of `vals`, plus a `value -> index` lookup into them.
+/// The distinct values of `vals`: counted up front, listed (with a `value -> index`
+/// lookup) only by [`Distinct::values`], so an unpromising dictionary costs no more.
 enum Distinct {
     /// `vals` is non-decreasing: the index is a running count.
     Sorted,
-    /// Small range: occupancy bitmap over `v - lo` with per-word rank prefix.
+    /// Small range: occupancy bitmap over `v - lo` with per-word rank prefix (filled by
+    /// [`Distinct::values`]).
     Bitmap {
         lo: u64,
         words: Vec<u64>,
         rank: Vec<u32>,
     },
-    /// Anything else: binary search.
-    Search,
+    /// Anything else: binary search in the sorted distinct values.
+    Search(Vec<u64>),
 }
 
-fn distinct(vals: &[u64], lo: u64, hi: u64, sorted: bool) -> (Vec<u64>, Distinct) {
+/// Distinct-value count of `vals` and the lookup to build its dictionary from.
+fn distinct(vals: &[u64], lo: u64, hi: u64, sorted: bool) -> (usize, Distinct) {
     if sorted {
-        let mut u = vals.to_vec();
-        u.dedup();
-        return (u, Distinct::Sorted);
+        let changes = vals.windows(2).filter(|p| p[0] != p[1]).count();
+        return (changes + 1, Distinct::Sorted);
     }
     // ponytail: bitmap when it is at most ~4 words per value; wider ranges sort instead
     let nw = ((hi - lo) / 64) as usize + 1;
@@ -652,24 +674,43 @@ fn distinct(vals: &[u64], lo: u64, hi: u64, sorted: bool) -> (Vec<u64>, Distinct
             let o = v - lo;
             words[(o / 64) as usize] |= 1 << (o % 64);
         }
-        let mut rank = Vec::with_capacity(nw);
-        let mut u = Vec::new();
-        let mut acc = 0u32;
-        for (i, &w) in words.iter().enumerate() {
-            rank.push(acc);
-            acc += w.count_ones();
-            let mut b = w;
-            while b != 0 {
-                u.push(lo + i as u64 * 64 + u64::from(b.trailing_zeros()));
-                b &= b - 1;
-            }
-        }
-        return (u, Distinct::Bitmap { lo, words, rank });
+        let count = words.iter().map(|w| w.count_ones() as usize).sum();
+        let rank = Vec::new();
+        return (count, Distinct::Bitmap { lo, words, rank });
     }
     let mut u = vals.to_vec();
     u.sort_unstable();
     u.dedup();
-    (u, Distinct::Search)
+    (u.len(), Distinct::Search(u))
+}
+
+impl Distinct {
+    /// The sorted distinct values of `vals` (and the bitmap's rank prefix).
+    fn values(&mut self, vals: &[u64]) -> Vec<u64> {
+        match self {
+            Distinct::Sorted => {
+                let mut u = vals.to_vec();
+                u.dedup();
+                u
+            }
+            Distinct::Bitmap { lo, words, rank } => {
+                let mut u = Vec::new();
+                let mut acc = 0u32;
+                rank.reserve(words.len());
+                for (i, &w) in words.iter().enumerate() {
+                    rank.push(acc);
+                    acc += w.count_ones();
+                    let mut b = w;
+                    while b != 0 {
+                        u.push(*lo + i as u64 * 64 + u64::from(b.trailing_zeros()));
+                        b &= b - 1;
+                    }
+                }
+                u
+            }
+            Distinct::Search(u) => u.clone(),
+        }
+    }
 }
 
 /// Rice payload of zigzag deltas `zz` with parameter `k`, as two back-to-back bit streams
@@ -744,7 +785,7 @@ fn dict_index(vals: &[u64], u: &[u64], lookup: &Distinct, bits: u32) -> Vec<u8> 
                 bw.put(u64::from(r), bits);
             }
         }
-        Distinct::Search => {
+        Distinct::Search(_) => {
             for v in vals {
                 bw.put(u.binary_search(v).unwrap() as u64, bits);
             }
@@ -814,12 +855,13 @@ fn encode_num(vals: &[u64], width: u8, cctx: &mut zstd_safe::CCtx) -> Result<Vec
 
     // dictionary of the block's distinct values (sorted, delta coded) + bit-packed index
     {
-        let (u, lookup) = distinct(vals, lo, hi, sorted);
+        let (nu, mut lookup) = distinct(vals, lo, hi, sorted);
         // price the dictionary before building it: index bits + gap bits per distinct value
-        let est = (n as u64 * u64::from(bits_for(u.len() as u64 - 1))
-            + u.len() as u64 * u64::from(bits_for((hi - lo) / u.len() as u64) + 1))
+        let est = (n as u64 * u64::from(bits_for(nu as u64 - 1))
+            + nu as u64 * u64::from(bits_for((hi - lo) / nu as u64) + 1))
             / 8;
-        if u.len() < n && (est as f64) < best_len as f64 * 1.15 {
+        if nu < n && (est as f64) < best_len as f64 * 1.15 {
+            let u = lookup.values(vals);
             let du: Vec<u64> = std::iter::once(u[0])
                 .chain(u.windows(2).map(|p| p[1] - p[0]))
                 .collect();
@@ -970,37 +1012,42 @@ fn push_const(items: &mut Vec<Item>, lane: u8, t: &[u8]) {
 /// Splits the tokenized columns into lane items. Unpaired blocks are one lane; paired
 /// blocks keep a column once when both mates agree on every row, and otherwise code each
 /// mate's tokens separately (a mate that is itself constant, like `/1`, costs only bytes).
-fn lane_items(tk: &Tokens, stride: usize) -> Vec<Item> {
+fn lane_items(tk: Tokens, stride: usize) -> Vec<Item> {
     let h = tk.headers;
     let mut items: Vec<Item> = Vec::new();
-    for c in 0..tk.ncols {
-        if tk.same[c] {
-            let s = tk.starts[c] as usize..tk.starts[c + 1] as usize;
-            push_const(&mut items, LANE_BOTH, &h[s]);
-        } else if stride == 1 {
-            items.push(Item {
-                lane: LANE_BOTH,
-                content: Content::Data(tk.ranges(c, 0, 1)),
-            });
-        } else {
-            let (ev, od) = (tk.ranges(c, 0, 2), tk.ranges(c, 1, 2));
-            if same_tokens(h, &ev, &od) {
-                items.push(Item {
-                    lane: LANE_BOTH,
-                    content: Content::Data(ev),
-                });
+    for col in tk.cols {
+        let rs = match col {
+            TokCol::Const(s, e) => {
+                push_const(&mut items, LANE_BOTH, &h[s as usize..e as usize]);
                 continue;
             }
-            for (lane, v) in [(1u8, ev), (2u8, od)] {
-                let t0 = &h[v[0].0 as usize..v[0].1 as usize];
-                if v.iter().all(|&(s, e)| &h[s as usize..e as usize] == t0) {
-                    push_const(&mut items, lane, t0);
-                } else {
-                    items.push(Item {
-                        lane,
-                        content: Content::Data(v),
-                    });
-                }
+            TokCol::Data(rs) => rs,
+        };
+        if stride == 1 {
+            items.push(Item {
+                lane: LANE_BOTH,
+                content: Content::Data(rs),
+            });
+            continue;
+        }
+        let ev: Vec<(u32, u32)> = rs.iter().step_by(2).copied().collect();
+        let od: Vec<(u32, u32)> = rs.iter().skip(1).step_by(2).copied().collect();
+        if same_tokens(h, &ev, &od) {
+            items.push(Item {
+                lane: LANE_BOTH,
+                content: Content::Data(ev),
+            });
+            continue;
+        }
+        for (lane, v) in [(1u8, ev), (2u8, od)] {
+            let t0 = &h[v[0].0 as usize..v[0].1 as usize];
+            if v.iter().all(|&(s, e)| &h[s as usize..e as usize] == t0) {
+                push_const(&mut items, lane, t0);
+            } else {
+                items.push(Item {
+                    lane,
+                    content: Content::Data(v),
+                });
             }
         }
     }
@@ -1024,7 +1071,7 @@ pub(crate) fn encode(
     let Some(tk) = tokenize(headers, lens) else {
         return Ok(false);
     };
-    let items = lane_items(&tk, stride);
+    let items = lane_items(tk, stride);
     let mut buf = vec![stride as u8];
     put_varint(&mut buf, items.len() as u64);
     // earlier data columns, for `dup` detection: (emitted index, token ranges)
@@ -1045,14 +1092,22 @@ pub(crate) fn encode(
                         .iter()
                         .map(|&(s, e)| &headers[s as usize..e as usize])
                         .collect();
-                    let joined = toks.join(&0u8);
-                    let mut b = Vec::new();
-                    put_zstd(&mut b, &joined, cctx)?;
-                    put_varint(&mut b, joined.len() as u64);
                     match pack_str(&toks, cctx)? {
-                        // ponytail: a marginal win is not worth the slower decode
-                        Some(p) if p.len() * 10 < b.len() * 9 => (K_PACK, p),
-                        _ => (K_STR, b),
+                        // the text can only beat the packing on repeats zstd cannot see in
+                        // packed bytes that it could not shrink, or whose tokens straddle
+                        // byte boundaries; otherwise skip pricing the str coding
+                        Some((p, false)) => (K_PACK, p),
+                        pack => {
+                            let joined = toks.join(&0u8);
+                            let mut b = Vec::new();
+                            put_zstd(&mut b, &joined, cctx)?;
+                            put_varint(&mut b, joined.len() as u64);
+                            match pack {
+                                // ponytail: a marginal win is not worth the slower decode
+                                Some((p, _)) if p.len() * 10 < b.len() * 9 => (K_PACK, p),
+                                _ => (K_STR, b),
+                            }
+                        }
                     }
                 };
                 data.push((idx, rs));
@@ -1069,43 +1124,59 @@ pub(crate) fn encode(
 
 /// Bit-packs a column of equal-width tokens over `ACGT` (via `bitnuc`) or lowercase hex.
 /// Body: `[alphabet u8][width varint][flag u8][payload]`, the payload raw (flag 0) or one
-/// zstd frame (flag 1), whichever is smaller. `None` if the column does not fit.
-fn pack_str(toks: &[&[u8]], cctx: &mut zstd_safe::CCtx) -> Result<Option<Vec<u8>>> {
+/// zstd frame (flag 1), whichever is smaller, and whether a str coding could still be
+/// smaller: only if zstd shrank the packing and tokens are not byte-aligned in it.
+/// `None` if the column does not fit.
+fn pack_str(toks: &[&[u8]], cctx: &mut zstd_safe::CCtx) -> Result<Option<(Vec<u8>, bool)>> {
     let w = toks[0].len();
     if w == 0 || toks.iter().any(|t| t.len() != w) {
         return Ok(None);
     }
     let all = |f: fn(u8) -> bool| toks.iter().all(|t| t.iter().all(|&b| f(b)));
     let text = toks.concat();
-    let (alphabet, packed) = if all(|b| matches!(b, b'A' | b'C' | b'G' | b'T')) {
+    let (alphabet, packed, aligned) = if all(|b| matches!(b, b'A' | b'C' | b'G' | b'T')) {
         let mut packed = Vec::new();
         bitnuc::encode_resize(&text, &mut packed);
-        (ALPHA_ACGT, packed)
-    } else if all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-        let nib = |b: u8| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
+        (ALPHA_ACGT, packed, w.is_multiple_of(4))
+    } else {
+        // lowercase hex: nibble value, or 0x10 for any other byte, checked once at the end
+        static NIB: [u8; 256] = {
+            let mut t = [0x10u8; 256];
+            let mut i = 0;
+            while i < 16 {
+                t[b"0123456789abcdef"[i] as usize] = i as u8;
+                i += 1;
+            }
+            t
+        };
+        let mut bad = 0u8;
         let packed = text
             .chunks(2)
-            .map(|c| nib(c[0]) | c.get(1).map_or(0, |&b| nib(b) << 4))
+            .map(|c| {
+                let (lo, hi) = (
+                    NIB[usize::from(c[0])],
+                    c.get(1).map_or(0, |&b| NIB[usize::from(b)]),
+                );
+                bad |= lo | hi;
+                lo | hi << 4
+            })
             .collect();
-        (ALPHA_HEX, packed)
-    } else {
-        return Ok(None);
+        if bad & 0x10 != 0 {
+            return Ok(None);
+        }
+        (ALPHA_HEX, packed, w.is_multiple_of(2))
     };
     let mut z = Vec::new();
     sized_compress(&mut z, &packed, cctx)?;
     let mut body = vec![alphabet];
     put_varint(&mut body, w as u64);
-    if z.len() < packed.len() {
-        body.push(1);
-        body.extend_from_slice(&z);
-    } else {
-        body.push(0);
-        body.extend_from_slice(&packed);
-    }
-    Ok(Some(body))
+    let zstd = z.len() < packed.len();
+    body.push(u8::from(zstd));
+    body.extend_from_slice(if zstd { &z } else { &packed });
+    Ok(Some((body, zstd && !aligned)))
 }
 
-/// Inverse of [`pack_str`] for `m` tokens: a NUL-terminated [`Col::Str`] (`offs[i] = i * (w + 1)`).
+/// Inverse of [`pack_str`] for `m` tokens: a [`Col::Fixed`] of width `w`.
 fn unpack_str(body: &[u8], m: usize, max_bytes: usize, dctx: &mut zstd_safe::DCtx) -> Result<Col> {
     let mut b = Cur(body);
     let alphabet = b.u8()?;
@@ -1129,20 +1200,21 @@ fn unpack_str(body: &[u8], m: usize, max_bytes: usize, dctx: &mut zstd_safe::DCt
     if alphabet == ALPHA_ACGT {
         bitnuc::decode_resize(&packed, total, &mut text).map_err(|_| bad())?;
     } else {
-        text.extend(
-            packed
-                .iter()
-                .flat_map(|&p| [p & 15, p >> 4])
-                .take(total)
-                .map(|n| if n < 10 { b'0' + n } else { b'a' + n - 10 }),
-        );
+        // each packed byte is two hex digits, low nibble first
+        static PAIRS: [[u8; 2]; 256] = {
+            let hex = b"0123456789abcdef";
+            let mut t = [[0u8; 2]; 256];
+            let mut i = 0;
+            while i < 256 {
+                t[i] = [hex[i & 15], hex[i >> 4]];
+                i += 1;
+            }
+            t
+        };
+        text = packed.iter().flat_map(|&p| PAIRS[usize::from(p)]).collect();
+        text.truncate(total);
     }
-    let mut raw = vec![0u8; m * (w + 1)];
-    for (dst, t) in raw.chunks_exact_mut(w + 1).zip(text.chunks_exact(w)) {
-        dst[..w].copy_from_slice(t);
-    }
-    let offs = (0..=m).map(|i| i * (w + 1)).collect();
-    Ok(Col::Str(raw, offs))
+    Ok(Col::Fixed(text, w))
 }
 
 enum Col {
@@ -1150,19 +1222,22 @@ enum Col {
     Dup(usize),
     Num(Vec<u64>, usize),
     Str(Vec<u8>, Vec<usize>), // joined tokens, start offsets + sentinel
+    Fixed(Vec<u8>, usize),    // concatenated tokens of one width
 }
 
 /// One column of the row assembly, with the longest token it can write.
 enum Op<'c> {
     Const(&'c [u8]),
-    Num(&'c [u64], usize, usize),
+    /// Values, their written lengths, and the longest.
+    Num(&'c [u64], Vec<u8>, usize),
     Str(&'c [u8], &'c [usize], usize),
+    Fixed(&'c [u8], usize),
 }
 impl Op<'_> {
     fn max_len(&self) -> usize {
         match self {
             Op::Const(t) => t.len(),
-            Op::Num(_, _, l) | Op::Str(_, _, l) => *l,
+            Op::Num(_, _, l) | Op::Str(_, _, l) | Op::Fixed(_, l) => *l,
         }
     }
 }
@@ -1199,13 +1274,16 @@ pub(crate) fn decode(
             let op = match c {
                 Col::Const(t) => Op::Const(t),
                 Col::Num(v, w) => {
-                    let hi = v.iter().copied().max().unwrap_or(0);
-                    Op::Num(v, *w, digits(hi).max(*w))
+                    // lengths up front, off the row loop's serial chain of positions
+                    let lens: Vec<u8> = v.iter().map(|&x| digits(x).max(*w) as u8).collect();
+                    let hi = lens.iter().copied().max().unwrap_or(1);
+                    Op::Num(v, lens, usize::from(hi))
                 }
                 Col::Str(raw, offs) => {
                     let hi = offs.windows(2).map(|o| o[1] - o[0] - 1).max().unwrap_or(0);
                     Op::Str(raw, offs, hi)
                 }
+                Col::Fixed(t, w) => Op::Fixed(t, *w),
                 Col::Dup(_) => unreachable!(),
             };
             (op, *lane)
@@ -1227,14 +1305,15 @@ pub(crate) fn decode(
         .map(|l| l.iter().map(|o| o.max_len()).sum())
         .collect();
     let start = headers.len();
-    let hint = (m * bounds.iter().sum::<usize>()).min(max_bytes);
+    // 8 bytes of slack past every row bound for `write_num`'s whole-word writes
+    let hint = (m * bounds.iter().sum::<usize>()).min(max_bytes) + 8;
     headers.resize(start + hint, 0);
     lens.reserve(n);
     let mut pos = start;
     for p in 0..m {
         for (mate, list) in lists.iter().enumerate() {
-            if pos + bounds[mate] > headers.len() {
-                let want = (2 * (headers.len() - start)).max(pos - start + bounds[mate]);
+            if pos + bounds[mate] + 8 > headers.len() {
+                let want = (2 * (headers.len() - start)).max(pos - start + bounds[mate] + 8);
                 headers.resize(start + want, 0);
             }
             let out = &mut headers[..];
@@ -1245,16 +1324,19 @@ pub(crate) fn decode(
                         copy_small(out, pos, t);
                         pos += t.len();
                     }
-                    Op::Num(v, w, _) => {
-                        let x = v[p];
-                        let len = digits(x).max(*w);
-                        write_digits(&mut out[pos..pos + len], x);
+                    Op::Num(v, lens, _) => {
+                        let len = usize::from(lens[p]);
+                        write_num(out, pos, len, v[p]);
                         pos += len;
                     }
                     Op::Str(raw, offs, _) => {
                         let t = &raw[offs[p]..offs[p + 1] - 1];
                         copy_small(out, pos, t);
                         pos += t.len();
+                    }
+                    Op::Fixed(t, w) => {
+                        copy_small(out, pos, &t[p * w..(p + 1) * w]);
+                        pos += w;
                     }
                 }
             }
@@ -1372,6 +1454,30 @@ static DIGIT_PAIRS: [u8; 200] = {
     }
     t
 };
+
+/// The 8 zero-padded decimal digits of `x < 10^8` as ASCII, most significant in the low
+/// byte (memory order), by splitting into 4-, 2- and 1-digit lanes with multiply-shifts.
+#[inline]
+fn ascii8(x: u64) -> u64 {
+    let v = (x / 10_000) | ((x % 10_000) << 32); // two lanes < 10^4
+    let hi = ((v * 5243) >> 19) & 0x0000_007f_0000_007f; // lane / 100, exact below 43699
+    let v = hi | ((v - hi * 100) << 16); // four 16-bit lanes < 100
+    let hi = ((v * 103) >> 10) & 0x000f_000f_000f_000f; // lane / 10, exact below 1029
+    (hi | ((v - hi * 10) << 8)) + 0x3030_3030_3030_3030
+}
+
+/// Writes `x` right-aligned into `out[p..p + len]`, zero-padded; up to 8 bytes past it
+/// may be overwritten (callers leave that slack and write over it next).
+#[inline]
+fn write_num(out: &mut [u8], p: usize, len: usize, x: u64) {
+    if len <= 8 {
+        // the len low digits, shifted down to the first bytes
+        let w = ascii8(x) >> (8 * (8 - len));
+        out[p..p + 8].copy_from_slice(&w.to_le_bytes());
+    } else {
+        write_digits(&mut out[p..p + len], x);
+    }
+}
 
 /// Writes `x` right-aligned into `buf`, zero-padding the left.
 #[inline]
@@ -1702,6 +1808,85 @@ mod tests {
         assert!(roundtrip(&wide(300)).is_none());
     }
 
+    /// Real names from each sequencer / archive format we've met (`data/headers`, the first
+    /// 512 names of public runs): each must tokenize into the expected column count,
+    /// round-trip, and beat a minimum compression ratio, single-end and as mate pairs.
+    #[test]
+    fn real_header_corpus() {
+        // (fixture, columns, min raw/encoded ratio: ~80% of the ratio when added)
+        let cases = [
+            ("sra_numbered", 8, 160.0),
+            ("sra_illumina", 25, 20.0),
+            ("sra_ont", 15, 2.6),
+            ("illumina_novaseq6000", 16, 18.0),
+            ("illumina_novaseqx", 18, 22.0),
+            ("illumina_comment_r1", 26, 18.0),
+            ("ont_promethion", 9, 1.8),
+            ("pacbio_revio", 13, 9.0),
+            ("ultima_10x", 35, 8.5),
+        ];
+        let load = |name: &str| -> Vec<Vec<u8>> {
+            let p = format!("{}/data/headers/{name}.txt", env!("CARGO_MANIFEST_DIR"));
+            std::fs::read(p)
+                .unwrap()
+                .split(|&b| b == b'\n')
+                .filter(|l| !l.is_empty())
+                .map(<[u8]>::to_vec)
+                .collect()
+        };
+        for (name, ncols, ratio) in cases {
+            let names = load(name);
+            let headers = names.concat();
+            let lens: Vec<u64> = names.iter().map(|n| n.len() as u64).collect();
+            let tk = tokenize(&headers, &lens).unwrap_or_else(|| panic!("{name}: no tokens"));
+            let size = roundtrip(&names).unwrap();
+            let r = headers.len() as f64 / size as f64;
+            eprintln!("{name}: {} cols, {size} B, {r:.1}x", tk.cols.len());
+            assert_eq!(tk.cols.len(), ncols, "{name}");
+            assert!(r >= ratio, "{name}: {r:.1}x < {ratio}x");
+        }
+        // mates interleaved (stride 2)
+        let (r1, r2) = (load("illumina_comment_r1"), load("illumina_comment_r2"));
+        let pairs: Vec<Vec<u8>> = r1.into_iter().zip(r2).flat_map(|(a, b)| [a, b]).collect();
+        assert!(roundtrip_stride(&pairs, 2).is_some());
+        for name in cases.map(|c| c.0) {
+            let names = load(name);
+            let pairs: Vec<Vec<u8>> = names.iter().flat_map(|n| [n.clone(), n.clone()]).collect();
+            assert!(roundtrip_stride(&pairs, 2).is_some(), "{name} paired");
+        }
+    }
+
+    #[test]
+    fn class_bits_match_scalar() {
+        // every byte value at every alignment, through the SIMD path and the buffer end
+        let all: Vec<u8> = (0..=255u8).chain(0..=255u8).collect();
+        dispatch!(Level::new(), simd => for p in 0..all.len() {
+            let len = (all.len() - p).min(64);
+            let (d, a) = class_bits(simd, &all, p, len);
+            for (i, &b) in all[p..p + len].iter().enumerate() {
+                assert_eq!(d >> i & 1 == 1, b.is_ascii_digit(), "{b}");
+                assert_eq!(a >> i & 1 == 1, b.is_ascii_alphabetic(), "{b}");
+                for x in [b':', b'_', 0xff] {
+                    assert_eq!(eq_bits(simd, &all, p, len, x) >> i & 1 == 1, b == x, "{b} {x}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn write_num_matches_format() {
+        let mut out = [0u8; 32];
+        for x in (0..100_000)
+            .chain((0..99_999_999).step_by(9973))
+            .chain([99_999_999, 123_456_789])
+        {
+            for len in digits(x)..=10 {
+                write_num(&mut out, 3, len, x);
+                assert_eq!(&out[3..3 + len], format!("{x:0len$}").as_bytes());
+            }
+        }
+    }
+
     #[test]
     fn edge_cases() {
         // varying width, big values, leading zeros (fixed width), mixed signs of delta
@@ -1738,7 +1923,7 @@ mod tests {
         // the shape-varying `1.5` / `2` field stays one column
         let h = b"a:1.5:130 2a:2:131 7";
         let tk = tokenize(h, &[11, 9]).unwrap();
-        assert_eq!(tk.ncols, 7);
+        assert_eq!(tk.cols.len(), 7);
         assert!(roundtrip(&[h[..11].to_vec(), h[11..].to_vec()]).is_some());
         assert!(roundtrip(&[b"a\x001".to_vec(), b"a\x002".to_vec()]).is_none());
     }
@@ -1882,11 +2067,11 @@ mod tests {
             let h = c.concat();
             let l: Vec<u64> = c.iter().map(|n| n.len() as u64).collect();
             let tk = tokenize(&h, &l).unwrap();
-            for ci in 0..tk.ncols {
-                if tk.same[ci] {
+            for (ci, col) in tk.cols.iter().enumerate() {
+                let TokCol::Data(rs) = col else {
                     continue;
-                }
-                let Some((vals, w)) = parse_num(&h, &tk.ranges(ci, 0, 1)) else {
+                };
+                let Some((vals, w)) = parse_num(&h, rs) else {
                     continue;
                 };
                 let t = Instant::now();
