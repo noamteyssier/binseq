@@ -401,28 +401,18 @@ fn delimiter(name: &[u8]) -> Option<u8> {
         .max_by_key(|&b| n[usize::from(b)])
 }
 
-/// Token boundaries of a block: token `c` of row `r` spans
-/// `starts[r * ncols + c] .. starts[r * ncols + c + 1]` (rows are contiguous, so the last
-/// token of a row ends where the next row's first begins; one sentinel closes the block).
+/// One column of a block's tokens (ranges into the block's names).
+enum TokCol {
+    /// Every row repeats row 0's token `s..e`.
+    Const(u32, u32),
+    /// Each row's token.
+    Data(Vec<(u32, u32)>),
+}
+
+/// A block's tokens, column by column.
 struct Tokens<'a> {
     headers: &'a [u8],
-    starts: Vec<u32>,
-    ncols: usize,
-    /// Per column: every row repeats row 0's token.
-    same: Vec<bool>,
-}
-impl Tokens<'_> {
-    fn rows(&self) -> usize {
-        (self.starts.len() - 1) / self.ncols
-    }
-    /// Token ranges of column `c` for rows `first, first + step, ...`.
-    fn ranges(&self, c: usize, first: usize, step: usize) -> Vec<(u32, u32)> {
-        let nc = self.ncols;
-        (first..self.rows())
-            .step_by(step)
-            .map(|r| (self.starts[r * nc + c], self.starts[r * nc + c + 1]))
-            .collect()
-    }
+    cols: Vec<TokCol>,
 }
 
 /// Maximal runs `[c0, c1)` of columns still equal to row 0.
@@ -473,85 +463,53 @@ fn push_starts(h: &[u8], s: usize, e: usize, mode: usize, delim: u8, starts: &mu
 /// gives every row the same token count, so a field like `130 2` still yields numeric
 /// columns; a field whose shape varies (`0.93` vs `0`) stays one column.
 fn refine(tk: Tokens<'_>) -> Tokens<'_> {
-    let (h, nc, rows) = (tk.headers, tk.ncols, tk.rows());
-    let tok = |r: usize, c: usize| {
-        let i = r * nc + c;
-        (tk.starts[i] as usize, tk.starts[i + 1] as usize)
-    };
-    // per split column: every row's sub-token starts (k per row) and k
-    let mut subs: Vec<Option<(Vec<u32>, usize)>> = vec![None; nc];
-    let mut total = nc;
-    let mut v = Vec::new();
-    for c in (0..nc).filter(|&c| !tk.same[c]) {
+    let h = tk.headers;
+    let mut total = tk.cols.len();
+    let mut cols = Vec::with_capacity(total);
+    let mut v = Vec::new(); // every row's sub-token starts, k per row
+    for col in tk.cols {
+        let TokCol::Data(rs) = &col else {
+            cols.push(col);
+            continue;
+        };
         // a mode qualifies if every row splits into the same k > 1 tokens
-        for m in 0..3 {
+        let split = (0..3).find_map(|m| {
             v.clear();
             let mut k0 = 0;
-            let ok = (0..rows).all(|r| {
-                let (s, e) = tok(r, c);
+            let ok = rs.iter().enumerate().all(|(r, &(s, e))| {
                 let n = v.len();
-                push_starts(h, s, e, m, 0, &mut v);
+                push_starts(h, s as usize, e as usize, m, 0, &mut v);
                 if r == 0 {
                     k0 = v.len();
                     return k0 > 1 && total + k0 - 1 <= MAX_COLS;
                 }
                 v.len() - n == k0
             });
-            if ok {
-                total += k0 - 1;
-                subs[c] = Some((std::mem::take(&mut v), k0));
-                break;
-            }
-        }
-    }
-    if total == nc {
-        return tk;
-    }
-    // per row: runs of unsplit columns are copied as one slice, split columns from `subs`
-    let mut segs: Vec<(usize, usize)> = Vec::new(); // (c0, c1) run, or (c, c) for split c
-    for (c, sub) in subs.iter().enumerate() {
-        match (sub, segs.last_mut()) {
-            (Some(_), _) => segs.push((c, c)),
-            (None, Some((c0, c1))) if c0 != c1 && *c1 == c => *c1 += 1,
-            (None, _) => segs.push((c, c + 1)),
-        }
-    }
-    let mut starts = Vec::with_capacity(rows * total + 1);
-    for r in 0..rows {
-        let row = &tk.starts[r * nc..];
-        for &(c0, c1) in &segs {
-            if c0 == c1 {
-                let (v, k) = subs[c0].as_ref().unwrap();
-                starts.extend_from_slice(&v[r * k..(r + 1) * k]);
-            } else {
-                starts.extend_from_slice(&row[c0..c1]);
-            }
-        }
-    }
-    starts.push(*tk.starts.last().unwrap());
-    // constancy: unsplit columns keep theirs; split columns were varying, so check their parts
-    let mut same = Vec::with_capacity(total);
-    for (c, sub) in subs.iter().enumerate() {
-        let Some((v, k)) = sub else {
-            same.push(tk.same[c]);
+            ok.then_some(k0)
+        });
+        let Some(k) = split else {
+            cols.push(col);
             continue;
         };
-        let part = |r: usize, j: usize| {
-            let e = if j + 1 < *k {
-                v[r * k + j + 1] as usize
+        total += k - 1;
+        let tok = |&(s, e): &(u32, u32)| &h[s as usize..e as usize];
+        for j in 0..k {
+            let part: Vec<(u32, u32)> = rs
+                .iter()
+                .enumerate()
+                .map(|(r, &(_, e))| {
+                    let end = if j + 1 < k { v[r * k + j + 1] } else { e };
+                    (v[r * k + j], end)
+                })
+                .collect();
+            cols.push(if part.iter().all(|p| tok(p) == tok(&part[0])) {
+                TokCol::Const(part[0].0, part[0].1)
             } else {
-                tok(r, c).1
-            };
-            &h[v[r * k + j] as usize..e]
-        };
-        same.extend((0..*k).map(|j| (1..rows).all(|r| part(r, j) == part(0, j))));
+                TokCol::Data(part)
+            });
+        }
     }
-    Tokens {
-        headers: h,
-        starts,
-        ncols: total,
-        same,
-    }
+    Tokens { headers: h, cols }
 }
 
 /// Tokens of every name, or `None` if the names do not all have the same token count.
@@ -621,12 +579,17 @@ fn tokenize<'a>(headers: &'a [u8], lens: &[u64]) -> Option<Tokens<'a>> {
         }
         if nt0 > 0 {
             starts.push(off as u32);
-            let tk = Tokens {
-                headers,
-                starts,
-                ncols: nt0,
-                same,
-            };
+            let cols = (0..nt0)
+                .map(|c| {
+                    if same[c] {
+                        TokCol::Const(starts[c], starts[c + 1])
+                    } else {
+                        let tok = |r: usize| (starts[r * nt0 + c], starts[r * nt0 + c + 1]);
+                        TokCol::Data((0..lens.len()).map(tok).collect())
+                    }
+                })
+                .collect();
+            let tk = Tokens { headers, cols };
             return Some(if mode == 3 { refine(tk) } else { tk });
         }
     }
@@ -1067,37 +1030,42 @@ fn push_const(items: &mut Vec<Item>, lane: u8, t: &[u8]) {
 /// Splits the tokenized columns into lane items. Unpaired blocks are one lane; paired
 /// blocks keep a column once when both mates agree on every row, and otherwise code each
 /// mate's tokens separately (a mate that is itself constant, like `/1`, costs only bytes).
-fn lane_items(tk: &Tokens, stride: usize) -> Vec<Item> {
+fn lane_items(tk: Tokens, stride: usize) -> Vec<Item> {
     let h = tk.headers;
     let mut items: Vec<Item> = Vec::new();
-    for c in 0..tk.ncols {
-        if tk.same[c] {
-            let s = tk.starts[c] as usize..tk.starts[c + 1] as usize;
-            push_const(&mut items, LANE_BOTH, &h[s]);
-        } else if stride == 1 {
-            items.push(Item {
-                lane: LANE_BOTH,
-                content: Content::Data(tk.ranges(c, 0, 1)),
-            });
-        } else {
-            let (ev, od) = (tk.ranges(c, 0, 2), tk.ranges(c, 1, 2));
-            if same_tokens(h, &ev, &od) {
-                items.push(Item {
-                    lane: LANE_BOTH,
-                    content: Content::Data(ev),
-                });
+    for col in tk.cols {
+        let rs = match col {
+            TokCol::Const(s, e) => {
+                push_const(&mut items, LANE_BOTH, &h[s as usize..e as usize]);
                 continue;
             }
-            for (lane, v) in [(1u8, ev), (2u8, od)] {
-                let t0 = &h[v[0].0 as usize..v[0].1 as usize];
-                if v.iter().all(|&(s, e)| &h[s as usize..e as usize] == t0) {
-                    push_const(&mut items, lane, t0);
-                } else {
-                    items.push(Item {
-                        lane,
-                        content: Content::Data(v),
-                    });
-                }
+            TokCol::Data(rs) => rs,
+        };
+        if stride == 1 {
+            items.push(Item {
+                lane: LANE_BOTH,
+                content: Content::Data(rs),
+            });
+            continue;
+        }
+        let ev: Vec<(u32, u32)> = rs.iter().step_by(2).copied().collect();
+        let od: Vec<(u32, u32)> = rs.iter().skip(1).step_by(2).copied().collect();
+        if same_tokens(h, &ev, &od) {
+            items.push(Item {
+                lane: LANE_BOTH,
+                content: Content::Data(ev),
+            });
+            continue;
+        }
+        for (lane, v) in [(1u8, ev), (2u8, od)] {
+            let t0 = &h[v[0].0 as usize..v[0].1 as usize];
+            if v.iter().all(|&(s, e)| &h[s as usize..e as usize] == t0) {
+                push_const(&mut items, lane, t0);
+            } else {
+                items.push(Item {
+                    lane,
+                    content: Content::Data(v),
+                });
             }
         }
     }
@@ -1121,7 +1089,7 @@ pub(crate) fn encode(
     let Some(tk) = tokenize(headers, lens) else {
         return Ok(false);
     };
-    let items = lane_items(&tk, stride);
+    let items = lane_items(tk, stride);
     let mut buf = vec![stride as u8];
     put_varint(&mut buf, items.len() as u64);
     // earlier data columns, for `dup` detection: (emitted index, token ranges)
@@ -1891,8 +1859,8 @@ mod tests {
             let tk = tokenize(&headers, &lens).unwrap_or_else(|| panic!("{name}: no tokens"));
             let size = roundtrip(&names).unwrap();
             let r = headers.len() as f64 / size as f64;
-            eprintln!("{name}: {} cols, {size} B, {r:.1}x", tk.ncols);
-            assert_eq!(tk.ncols, ncols, "{name}");
+            eprintln!("{name}: {} cols, {size} B, {r:.1}x", tk.cols.len());
+            assert_eq!(tk.cols.len(), ncols, "{name}");
             assert!(r >= ratio, "{name}: {r:.1}x < {ratio}x");
         }
         // mates interleaved (stride 2)
@@ -1973,7 +1941,7 @@ mod tests {
         // the shape-varying `1.5` / `2` field stays one column
         let h = b"a:1.5:130 2a:2:131 7";
         let tk = tokenize(h, &[11, 9]).unwrap();
-        assert_eq!(tk.ncols, 7);
+        assert_eq!(tk.cols.len(), 7);
         assert!(roundtrip(&[h[..11].to_vec(), h[11..].to_vec()]).is_some());
         assert!(roundtrip(&[b"a\x001".to_vec(), b"a\x002".to_vec()]).is_none());
     }
@@ -2117,11 +2085,11 @@ mod tests {
             let h = c.concat();
             let l: Vec<u64> = c.iter().map(|n| n.len() as u64).collect();
             let tk = tokenize(&h, &l).unwrap();
-            for ci in 0..tk.ncols {
-                if tk.same[ci] {
+            for (ci, col) in tk.cols.iter().enumerate() {
+                let TokCol::Data(rs) = col else {
                     continue;
-                }
-                let Some((vals, w)) = parse_num(&h, &tk.ranges(ci, 0, 1)) else {
+                };
+                let Some((vals, w)) = parse_num(&h, rs) else {
                     continue;
                 };
                 let t = Instant::now();
