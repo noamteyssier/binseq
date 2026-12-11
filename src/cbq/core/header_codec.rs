@@ -1702,6 +1702,54 @@ mod tests {
         assert!(roundtrip(&wide(300)).is_none());
     }
 
+    /// Real names from each sequencer / archive format we've met (`data/headers`, the first
+    /// 512 names of public runs): each must tokenize into the expected column count,
+    /// round-trip, and beat a minimum compression ratio, single-end and as mate pairs.
+    #[test]
+    fn real_header_corpus() {
+        // (fixture, columns, min raw/encoded ratio: ~80% of the ratio when added)
+        let cases = [
+            ("sra_numbered", 8, 160.0),
+            ("sra_illumina", 25, 20.0),
+            ("sra_ont", 15, 2.6),
+            ("illumina_novaseq6000", 16, 18.0),
+            ("illumina_novaseqx", 18, 22.0),
+            ("illumina_comment_r1", 26, 18.0),
+            ("ont_promethion", 9, 1.8),
+            ("pacbio_revio", 13, 9.0),
+            ("ultima_10x", 35, 8.5),
+        ];
+        let load = |name: &str| -> Vec<Vec<u8>> {
+            let p = format!("{}/data/headers/{name}.txt", env!("CARGO_MANIFEST_DIR"));
+            std::fs::read(p)
+                .unwrap()
+                .split(|&b| b == b'\n')
+                .filter(|l| !l.is_empty())
+                .map(<[u8]>::to_vec)
+                .collect()
+        };
+        for (name, ncols, ratio) in cases {
+            let names = load(name);
+            let headers = names.concat();
+            let lens: Vec<u64> = names.iter().map(|n| n.len() as u64).collect();
+            let tk = tokenize(&headers, &lens).unwrap_or_else(|| panic!("{name}: no tokens"));
+            let size = roundtrip(&names).unwrap();
+            let r = headers.len() as f64 / size as f64;
+            eprintln!("{name}: {} cols, {size} B, {r:.1}x", tk.ncols);
+            assert_eq!(tk.ncols, ncols, "{name}");
+            assert!(r >= ratio, "{name}: {r:.1}x < {ratio}x");
+        }
+        // mates interleaved (stride 2)
+        let (r1, r2) = (load("illumina_comment_r1"), load("illumina_comment_r2"));
+        let pairs: Vec<Vec<u8>> = r1.into_iter().zip(r2).flat_map(|(a, b)| [a, b]).collect();
+        assert!(roundtrip_stride(&pairs, 2).is_some());
+        for name in cases.map(|c| c.0) {
+            let names = load(name);
+            let pairs: Vec<Vec<u8>> = names.iter().flat_map(|n| [n.clone(), n.clone()]).collect();
+            assert!(roundtrip_stride(&pairs, 2).is_some(), "{name} paired");
+        }
+    }
+
     #[test]
     fn edge_cases() {
         // varying width, big values, leading zeros (fixed width), mixed signs of delta
