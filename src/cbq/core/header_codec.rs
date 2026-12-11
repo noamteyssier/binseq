@@ -410,49 +410,74 @@ fn refine(tk: Tokens<'_>) -> Tokens<'_> {
         let i = r * nc + c;
         (tk.starts[i] as usize, tk.starts[i + 1] as usize)
     };
-    // per column: the class mode to split it by, if any
-    let mut split: Vec<Option<usize>> = vec![None; nc];
+    // per split column: every row's sub-token starts (k per row) and k
+    let mut subs: Vec<Option<(Vec<u32>, usize)>> = vec![None; nc];
     let mut total = nc;
-    let mut scratch = Vec::new();
+    let mut v = Vec::new();
     for c in (0..nc).filter(|&c| !tk.same[c]) {
         // a mode qualifies if every row splits into the same k > 1 tokens
-        split[c] = (0..3).find(|&m| {
+        for m in 0..3 {
+            v.clear();
             let mut k0 = 0;
-            (0..rows).all(|r| {
+            let ok = (0..rows).all(|r| {
                 let (s, e) = tok(r, c);
-                scratch.clear();
-                push_starts(&h[s..e], s, m, 0, &mut scratch);
+                let n = v.len();
+                push_starts(&h[s..e], s, m, 0, &mut v);
                 if r == 0 {
-                    k0 = scratch.len();
+                    k0 = v.len();
+                    return k0 > 1 && total + k0 - 1 <= MAX_COLS;
                 }
-                scratch.len() == k0 && k0 > 1 && total + k0 - 1 <= MAX_COLS
-            })
-        });
-        if split[c].is_some() {
-            total += scratch.len() - 1; // scratch holds the last row's (= every row's) k
+                v.len() - n == k0
+            });
+            if ok {
+                total += k0 - 1;
+                subs[c] = Some((std::mem::take(&mut v), k0));
+                break;
+            }
         }
     }
     if total == nc {
         return tk;
     }
+    // per row: runs of unsplit columns are copied as one slice, split columns from `subs`
+    let mut segs: Vec<(usize, usize)> = Vec::new(); // (c0, c1) run, or (c, c) for split c
+    for (c, sub) in subs.iter().enumerate() {
+        match (sub, segs.last_mut()) {
+            (Some(_), _) => segs.push((c, c)),
+            (None, Some((c0, c1))) if c0 != c1 && *c1 == c => *c1 += 1,
+            (None, _) => segs.push((c, c + 1)),
+        }
+    }
     let mut starts = Vec::with_capacity(rows * total + 1);
     for r in 0..rows {
-        for (c, m) in split.iter().enumerate() {
-            let (s, e) = tok(r, c);
-            match *m {
-                Some(m) => push_starts(&h[s..e], s, m, 0, &mut starts),
-                None => starts.push(s as u32),
+        let row = &tk.starts[r * nc..];
+        for &(c0, c1) in &segs {
+            if c0 == c1 {
+                let (v, k) = subs[c0].as_ref().unwrap();
+                starts.extend_from_slice(&v[r * k..(r + 1) * k]);
+            } else {
+                starts.extend_from_slice(&row[c0..c1]);
             }
         }
     }
     starts.push(*tk.starts.last().unwrap());
-    let same = (0..total)
-        .map(|c| {
-            let t =
-                |r: usize| &h[starts[r * total + c] as usize..starts[r * total + c + 1] as usize];
-            (1..rows).all(|r| t(r) == t(0))
-        })
-        .collect();
+    // constancy: unsplit columns keep theirs; split columns were varying, so check their parts
+    let mut same = Vec::with_capacity(total);
+    for (c, sub) in subs.iter().enumerate() {
+        let Some((v, k)) = sub else {
+            same.push(tk.same[c]);
+            continue;
+        };
+        let part = |r: usize, j: usize| {
+            let e = if j + 1 < *k {
+                v[r * k + j + 1] as usize
+            } else {
+                tok(r, c).1
+            };
+            &h[v[r * k + j] as usize..e]
+        };
+        same.extend((0..*k).map(|j| (1..rows).all(|r| part(r, j) == part(0, j))));
+    }
     Tokens {
         headers: h,
         starts,
