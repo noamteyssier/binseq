@@ -287,8 +287,75 @@ fn get_zstd(cur: &mut Cur, dctx: &mut zstd_safe::DCtx, expect: usize) -> Result<
 
 // ---------- tokenizing ----------
 
-/// Digit and ASCII-letter bitmasks of `chunk` (<= 64 bytes, bit i = byte i).
-fn class_bits(chunk: &[u8]) -> (u64, u64) {
+/// Digit and ASCII-letter bitmasks of `h[p..p + len]` (`len <= 64`, bit i = byte p + i).
+/// Bits past `len` are garbage: callers mask them.
+#[inline]
+fn class_bits(h: &[u8], p: usize, len: usize) -> (u64, u64) {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(w) = h.get(p..p + 64) {
+        // SAFETY: SSE2 is part of the x86_64 baseline
+        return unsafe { sse2::class_bits(w.try_into().unwrap()) };
+    }
+    class_bits_scalar(&h[p..p + len])
+}
+
+/// Bitmask of the bytes of `h[p..p + len]` (`len <= 64`) equal to `x`; bits past `len`
+/// are garbage.
+#[inline]
+fn eq_bits(h: &[u8], p: usize, len: usize, x: u8) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(w) = h.get(p..p + 64) {
+        // SAFETY: SSE2 is part of the x86_64 baseline
+        return unsafe { sse2::eq_bits(w.try_into().unwrap(), x) };
+    }
+    eq_bits_scalar(&h[p..p + len], x)
+}
+
+/// 16-byte-at-a-time kernels of [`class_bits`] and [`eq_bits`] over a full 64-byte chunk.
+#[cfg(target_arch = "x86_64")]
+mod sse2 {
+    use std::arch::x86_64::{
+        __m128i, _mm_add_epi8, _mm_cmpeq_epi8, _mm_cmplt_epi8, _mm_loadu_si128, _mm_movemask_epi8,
+        _mm_or_si128, _mm_set1_epi8,
+    };
+
+    #[target_feature(enable = "sse2")]
+    fn load(w: &[u8; 64], i: usize) -> __m128i {
+        // SAFETY: bytes 16i..16i + 16 of a 64-byte array, i < 4
+        unsafe { _mm_loadu_si128(w.as_ptr().add(16 * i).cast()) }
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub(super) fn class_bits(w: &[u8; 64]) -> (u64, u64) {
+        // unsigned `b - lo < n` as a signed compare: shift the range to start at -128
+        let (d_bias, d_lim) = (_mm_set1_epi8(0x50), _mm_set1_epi8(-128 + 10)); // '0' -> -128
+        let (a_bias, a_lim) = (_mm_set1_epi8(0x1f), _mm_set1_epi8(-128 + 26)); // 'a' -> -128
+        let fold = _mm_set1_epi8(0x20); // letters to lowercase
+        let (mut d, mut a) = (0u64, 0u64);
+        for i in 0..4 {
+            let x = load(w, i);
+            let dm = _mm_cmplt_epi8(_mm_add_epi8(x, d_bias), d_lim);
+            let am = _mm_cmplt_epi8(_mm_add_epi8(_mm_or_si128(x, fold), a_bias), a_lim);
+            d |= u64::from(_mm_movemask_epi8(dm).cast_unsigned()) << (16 * i);
+            a |= u64::from(_mm_movemask_epi8(am).cast_unsigned()) << (16 * i);
+        }
+        (d, a)
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub(super) fn eq_bits(w: &[u8; 64], x: u8) -> u64 {
+        let v = _mm_set1_epi8(x.cast_signed());
+        let mut m = 0u64;
+        for i in 0..4 {
+            m |= u64::from(_mm_movemask_epi8(_mm_cmpeq_epi8(load(w, i), v)).cast_unsigned())
+                << (16 * i);
+        }
+        m
+    }
+}
+
+/// Scalar [`class_bits`] of a whole chunk.
+fn class_bits_scalar(chunk: &[u8]) -> (u64, u64) {
     let (mut d, mut a) = (0u64, 0u64);
     for (i, &b) in chunk.iter().enumerate() {
         d |= u64::from(b.is_ascii_digit()) << i;
@@ -297,8 +364,8 @@ fn class_bits(chunk: &[u8]) -> (u64, u64) {
     (d, a)
 }
 
-/// Bitmask of the bytes of `chunk` (<= 64 bytes) equal to `x`.
-fn eq_bits(chunk: &[u8], x: u8) -> u64 {
+/// Scalar [`eq_bits`] of a whole chunk.
+fn eq_bits_scalar(chunk: &[u8], x: u8) -> u64 {
     let mut m = 0u64;
     for (i, &b) in chunk.iter().enumerate() {
         m |= u64::from(b == x) << i;
@@ -376,26 +443,27 @@ fn same_runs(same: &[bool]) -> Vec<(usize, usize)> {
     runs
 }
 
-/// Appends the token starts of `name` (at offset `off` in the block) under `mode`
-/// (`delim` is the delimiter byte of mode 3). An empty name has no tokens.
-fn push_starts(name: &[u8], off: usize, mode: usize, delim: u8, starts: &mut Vec<u32>) {
+/// Appends the token starts of the name `h[s..e]` under `mode` (`delim` is the delimiter
+/// byte of mode 3). An empty name has no tokens.
+fn push_starts(h: &[u8], s: usize, e: usize, mode: usize, delim: u8, starts: &mut Vec<u32>) {
     // class bitmasks per 64-byte chunk, walked with trailing_zeros
     let mut carry = (0u64, 0u64);
-    for (ci, chunk) in name.chunks(64).enumerate() {
+    for p in (s..e).step_by(64) {
+        let len = (e - p).min(64);
         let (d, a) = if mode == 3 {
-            (eq_bits(chunk, delim), 0)
+            (eq_bits(h, p, len, delim), 0)
         } else {
-            class_bits(chunk)
+            class_bits(h, p, len)
         };
-        let valid = mask(chunk.len() as u32);
+        let valid = mask(len as u32);
         let (d, a) = (d & valid, a & valid);
         let mut m = starts_mask(mode, d, a, carry) & valid;
-        if ci == 0 {
+        if p == s {
             m |= 1; // the name start opens the first token
         }
         carry = (d >> 63, a >> 63);
         while m != 0 {
-            starts.push((off + ci * 64 + m.trailing_zeros() as usize) as u32);
+            starts.push((p + m.trailing_zeros() as usize) as u32);
             m &= m - 1;
         }
     }
@@ -422,7 +490,7 @@ fn refine(tk: Tokens<'_>) -> Tokens<'_> {
             let ok = (0..rows).all(|r| {
                 let (s, e) = tok(r, c);
                 let n = v.len();
-                push_starts(&h[s..e], s, m, 0, &mut v);
+                push_starts(h, s, e, m, 0, &mut v);
                 if r == 0 {
                     k0 = v.len();
                     return k0 > 1 && total + k0 - 1 <= MAX_COLS;
@@ -506,7 +574,14 @@ fn tokenize<'a>(headers: &'a [u8], lens: &[u64]) -> Option<Tokens<'a>> {
         for (row, &len) in lens.iter().enumerate() {
             let name = headers.get(off..off + len as usize)?;
             let row0 = starts.len();
-            push_starts(name, off, mode, delim.unwrap_or(0), &mut starts);
+            push_starts(
+                headers,
+                off,
+                off + name.len(),
+                mode,
+                delim.unwrap_or(0),
+                &mut starts,
+            );
             let nt = starts.len() - row0;
             let row_end = off + name.len();
             off = row_end;
@@ -1045,14 +1120,21 @@ pub(crate) fn encode(
                         .iter()
                         .map(|&(s, e)| &headers[s as usize..e as usize])
                         .collect();
-                    let joined = toks.join(&0u8);
-                    let mut b = Vec::new();
-                    put_zstd(&mut b, &joined, cctx)?;
-                    put_varint(&mut b, joined.len() as u64);
                     match pack_str(&toks, cctx)? {
-                        // ponytail: a marginal win is not worth the slower decode
-                        Some(p) if p.len() * 10 < b.len() * 9 => (K_PACK, p),
-                        _ => (K_STR, b),
+                        // packed bytes zstd could not shrink are near entropy: the
+                        // text cannot do better, so skip pricing the str coding
+                        Some((p, false)) => (K_PACK, p),
+                        pack => {
+                            let joined = toks.join(&0u8);
+                            let mut b = Vec::new();
+                            put_zstd(&mut b, &joined, cctx)?;
+                            put_varint(&mut b, joined.len() as u64);
+                            match pack {
+                                // ponytail: a marginal win is not worth the slower decode
+                                Some((p, _)) if p.len() * 10 < b.len() * 9 => (K_PACK, p),
+                                _ => (K_STR, b),
+                            }
+                        }
                     }
                 };
                 data.push((idx, rs));
@@ -1069,8 +1151,9 @@ pub(crate) fn encode(
 
 /// Bit-packs a column of equal-width tokens over `ACGT` (via `bitnuc`) or lowercase hex.
 /// Body: `[alphabet u8][width varint][flag u8][payload]`, the payload raw (flag 0) or one
-/// zstd frame (flag 1), whichever is smaller. `None` if the column does not fit.
-fn pack_str(toks: &[&[u8]], cctx: &mut zstd_safe::CCtx) -> Result<Option<Vec<u8>>> {
+/// zstd frame (flag 1), whichever is smaller, and whether zstd won. `None` if the column
+/// does not fit.
+fn pack_str(toks: &[&[u8]], cctx: &mut zstd_safe::CCtx) -> Result<Option<(Vec<u8>, bool)>> {
     let w = toks[0].len();
     if w == 0 || toks.iter().any(|t| t.len() != w) {
         return Ok(None);
@@ -1095,14 +1178,10 @@ fn pack_str(toks: &[&[u8]], cctx: &mut zstd_safe::CCtx) -> Result<Option<Vec<u8>
     sized_compress(&mut z, &packed, cctx)?;
     let mut body = vec![alphabet];
     put_varint(&mut body, w as u64);
-    if z.len() < packed.len() {
-        body.push(1);
-        body.extend_from_slice(&z);
-    } else {
-        body.push(0);
-        body.extend_from_slice(&packed);
-    }
-    Ok(Some(body))
+    let zstd = z.len() < packed.len();
+    body.push(u8::from(zstd));
+    body.extend_from_slice(if zstd { &z } else { &packed });
+    Ok(Some((body, zstd)))
 }
 
 /// Inverse of [`pack_str`] for `m` tokens: a NUL-terminated [`Col::Str`] (`offs[i] = i * (w + 1)`).
@@ -1747,6 +1826,23 @@ mod tests {
             let names = load(name);
             let pairs: Vec<Vec<u8>> = names.iter().flat_map(|n| [n.clone(), n.clone()]).collect();
             assert!(roundtrip_stride(&pairs, 2).is_some(), "{name} paired");
+        }
+    }
+
+    #[test]
+    fn class_bits_match_scalar() {
+        // every byte value at every alignment, through the SIMD path and the buffer end
+        let all: Vec<u8> = (0..=255u8).chain(0..=255u8).collect();
+        for p in 0..all.len() {
+            let len = (all.len() - p).min(64);
+            let (d, a) = class_bits(&all, p, len);
+            for (i, &b) in all[p..p + len].iter().enumerate() {
+                assert_eq!(d >> i & 1 == 1, b.is_ascii_digit(), "{b}");
+                assert_eq!(a >> i & 1 == 1, b.is_ascii_alphabetic(), "{b}");
+                for x in [b':', b'_', 0xff] {
+                    assert_eq!(eq_bits(&all, p, len, x) >> i & 1 == 1, b == x, "{b} {x}");
+                }
+            }
         }
     }
 
