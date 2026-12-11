@@ -663,6 +663,53 @@ mod tests {
         assert_eq!(decode_all(&enc, tags.len(), 3).unwrap(), (tags, lens));
     }
 
+    /// Every type, and a record without tags (the empty line).
+    #[test]
+    fn golden_bytes_every_type() {
+        let mut b = TagBuf::new();
+        b.push_char(b"XA", b'q')
+            .push_int(b"c0", -1)
+            .push_int(b"C0", 200)
+            .push_int(b"s0", -300)
+            .push_int(b"S0", 60_000)
+            .push_int(b"i0", -70_000)
+            .push_int(b"I0", 4_000_000_000)
+            .push_float(b"rq", 1.0)
+            .push_str(b"CB", b"A")
+            .push_array(b"fi", &[7u8]);
+        let mut tags = b.as_bytes().to_vec();
+        tags.extend_from_slice(b"hxH0F\0"); // H, not built by TagBuf
+        let lens = [tags.len() as u64, 0];
+        let mut cctx = zstd_safe::CCtx::create();
+        let mut enc = Vec::new();
+        encode(&tags, &lens, &mut cctx, 100, &mut enc).unwrap();
+        #[rustfmt::skip]
+        let want: &[u8] = &[
+            11, // series: every type, 'fi' with array subtype C
+            b'X', b'A', b'A', 0, b'c', b'0', b'c', 0, b'C', b'0', b'C', 0, b's', b'0', b's', 0,
+            b'S', b'0', b'S', 0, b'i', b'0', b'i', 0, b'I', b'0', b'I', 0, b'r', b'q', b'f', 0,
+            b'C', b'B', b'Z', 0, b'f', b'i', b'B', b'C', b'h', b'x', b'H', 0,
+            2, 11, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, // lines: all eleven, then empty
+            0, 0, 8, 8, 0, 0, 0, 0, 1, 0, 0, 0,         // line ids
+            0, 0, 1, 1, b'q',                           // A
+            0, 0, 1, 1, 255,                            // c -1
+            0, 0, 1, 1, 200,                            // C
+            0, 0, 2, 2, 212, 254,                       // s -300
+            0, 0, 2, 2, 96, 234,                        // S 60000
+            0, 0, 4, 4, 144, 238, 254, 255,             // i -70000
+            0, 0, 4, 4, 0, 40, 107, 238,                // I 4e9
+            0, 0, 4, 4, 0, 0, 128, 63,                  // f 1.0
+            0, 0, 2, 2, b'A', 0,                        // Z
+            0, 0, 5, 5, 1, 0, 0, 0, 7,                  // B: count, element
+            0, 0, 3, 3, b'0', b'F', 0,                  // H
+        ];
+        assert_eq!(enc, want);
+        assert_eq!(
+            decode_all(&enc, tags.len(), 2).unwrap(),
+            (tags, lens.to_vec())
+        );
+    }
+
     /// One line: no line-id stream; values only.
     #[test]
     fn single_line_has_no_line_ids() {
