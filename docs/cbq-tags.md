@@ -1,10 +1,8 @@
 # CBQ per-record tags
 
 Status: draft for binseq 0.12.0. This document is normative for the `Tags` attribute and
-the `TagCols` codec. Sections marked *(changes in PR T2)* describe the frozen layout; the
-code on `feat/cbq-tags` still writes the earlier draft, summarized in
-[Appendix A](#appendix-a-differences-from-the-draft-on-featcbq-tags). The rest of the CBQ format
-is described in the `cbq` module docs.
+the `TagCols` codec. Items marked with a PR (T3, T4) are not implemented yet. The rest of the
+CBQ format is described in the `cbq` module docs.
 
 The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 
@@ -84,7 +82,7 @@ CRAM's layout for aux fields, with a codec chosen per stream. A block's tags are
 the block. Each record keeps only the id of its **tag line**: the ordered list of series it
 carries.
 
-### 4.1 Payload *(changes in PR T2)*
+### 4.1 Payload
 
 Integers in the framing below are unsigned LEB128 varints (`varint`). Stream contents are
 not varints; they are described in 4.3.
@@ -114,7 +112,7 @@ A varint is at most 10 bytes and MUST fit in a `u64`. Writers MUST use the short
 encoding, and readers MUST reject longer ones (a final byte of zero after the first byte),
 so every payload has exactly one encoding.
 
-### 4.2 Stream framing *(changes in PR T2)*
+### 4.2 Stream framing
 
 ```text
 codec u8 | transform u8 | raw_len varint | z_len varint | z_len bytes
@@ -216,14 +214,3 @@ records are then checked as in section 2, like tags read from any other codec.
 - Read: `BinseqRecord::tags() -> Tags` (`iter`, `get(b"CB")`, `as_bytes`). It is empty for
   BQ and VBQ.
 - Tags-only decoding: `set_decode(AttributeSet::new(&[Attribute::Tags]))`.
-
-## Appendix A: differences from the draft on `feat/cbq-tags`
-
-| field | draft | frozen (T2) |
-|---|---|---|
-| `n_series`, `n_lines` | `u32` | varint |
-| line length | `u8` (at most 255 tags per record; otherwise the block falls back to zstd) | varint, no limit |
-| series id | `u16` (at most 65,536 series; same fallback) | varint, no limit |
-| line-id stream | always present | absent when `n_lines == 1` |
-| stream `raw_len`, `z_len` | `u64` each | varint each |
-| duplicate keys | accepted | rejected on write and read (T3) |
