@@ -297,17 +297,41 @@ fn class_bits(chunk: &[u8]) -> (u64, u64) {
     (d, a)
 }
 
+/// Bitmask of the bytes of `chunk` (<= 64 bytes) equal to `x`.
+fn eq_bits(chunk: &[u8], x: u8) -> u64 {
+    let mut m = 0u64;
+    for (i, &b) in chunk.iter().enumerate() {
+        m |= u64::from(b == x) << i;
+    }
+    m
+}
+
 /// Token starts of a byte-class bitmask chunk: where the class differs from the byte
 /// before (`carry` = that byte's class bits; the name start always opens a token).
-/// Mode 0 splits digit / alpha / other runs, 1 digit / non-digit, 2 alnum / delimiter.
+/// Mode 0 splits digit / alpha / other runs, 1 digit / non-digit, 2 alnum / delimiter,
+/// 3 on a single delimiter byte (`d` = delimiter mask): each delimiter and each field
+/// between two delimiters is a token, whatever the field's contents.
 #[inline]
 fn starts_mask(mode: usize, d: u64, a: u64, carry: (u64, u64)) -> u64 {
     let edge = |m: u64, c: u64| m ^ ((m << 1) | c);
     match mode {
         0 => edge(d, carry.0) | edge(a, carry.1),
         1 => edge(d, carry.0),
-        _ => edge(d | a, carry.0 | carry.1),
+        2 => edge(d | a, carry.0 | carry.1),
+        _ => d | (d << 1) | carry.0,
     }
+}
+
+/// The most frequent punctuation byte of `name` (the delimiter for mode 3).
+// ponytail: chosen from the first name only; a block whose names disagree just fails mode 3
+fn delimiter(name: &[u8]) -> Option<u8> {
+    let mut n = [0u32; 256];
+    for &b in name.iter().filter(|b| b.is_ascii_punctuation()) {
+        n[usize::from(b)] += 1;
+    }
+    (0..=255u8)
+        .filter(|&b| n[usize::from(b)] > 0)
+        .max_by_key(|&b| n[usize::from(b)])
 }
 
 /// Token boundaries of a block: token `c` of row `r` spans
@@ -352,12 +376,102 @@ fn same_runs(same: &[bool]) -> Vec<(usize, usize)> {
     runs
 }
 
+/// Appends the token starts of `name` (at offset `off` in the block) under `mode`
+/// (`delim` is the delimiter byte of mode 3). An empty name has no tokens.
+fn push_starts(name: &[u8], off: usize, mode: usize, delim: u8, starts: &mut Vec<u32>) {
+    // class bitmasks per 64-byte chunk, walked with trailing_zeros
+    let mut carry = (0u64, 0u64);
+    for (ci, chunk) in name.chunks(64).enumerate() {
+        let (d, a) = if mode == 3 {
+            (eq_bits(chunk, delim), 0)
+        } else {
+            class_bits(chunk)
+        };
+        let valid = mask(chunk.len() as u32);
+        let (d, a) = (d & valid, a & valid);
+        let mut m = starts_mask(mode, d, a, carry) & valid;
+        if ci == 0 {
+            m |= 1; // the name start opens the first token
+        }
+        carry = (d >> 63, a >> 63);
+        while m != 0 {
+            starts.push((off + ci * 64 + m.trailing_zeros() as usize) as u32);
+            m &= m - 1;
+        }
+    }
+}
+
+/// Splits each varying field of delimiter-mode tokens by the first class mode (0..3) that
+/// gives every row the same token count, so a field like `130 2` still yields numeric
+/// columns; a field whose shape varies (`0.93` vs `0`) stays one column.
+fn refine(tk: Tokens<'_>) -> Tokens<'_> {
+    let (h, nc, rows) = (tk.headers, tk.ncols, tk.rows());
+    let tok = |r: usize, c: usize| {
+        let i = r * nc + c;
+        (tk.starts[i] as usize, tk.starts[i + 1] as usize)
+    };
+    // per column: the class mode to split it by, if any
+    let mut split: Vec<Option<usize>> = vec![None; nc];
+    let mut total = nc;
+    let mut scratch = Vec::new();
+    for c in (0..nc).filter(|&c| !tk.same[c]) {
+        // a mode qualifies if every row splits into the same k > 1 tokens
+        split[c] = (0..3).find(|&m| {
+            let mut k0 = 0;
+            (0..rows).all(|r| {
+                let (s, e) = tok(r, c);
+                scratch.clear();
+                push_starts(&h[s..e], s, m, 0, &mut scratch);
+                if r == 0 {
+                    k0 = scratch.len();
+                }
+                scratch.len() == k0 && k0 > 1 && total + k0 - 1 <= MAX_COLS
+            })
+        });
+        if split[c].is_some() {
+            total += scratch.len() - 1; // scratch holds the last row's (= every row's) k
+        }
+    }
+    if total == nc {
+        return tk;
+    }
+    let mut starts = Vec::with_capacity(rows * total + 1);
+    for r in 0..rows {
+        for (c, m) in split.iter().enumerate() {
+            let (s, e) = tok(r, c);
+            match *m {
+                Some(m) => push_starts(&h[s..e], s, m, 0, &mut starts),
+                None => starts.push(s as u32),
+            }
+        }
+    }
+    starts.push(*tk.starts.last().unwrap());
+    let same = (0..total)
+        .map(|c| {
+            let t =
+                |r: usize| &h[starts[r * total + c] as usize..starts[r * total + c + 1] as usize];
+            (1..rows).all(|r| t(r) == t(0))
+        })
+        .collect();
+    Tokens {
+        headers: h,
+        starts,
+        ncols: total,
+        same,
+    }
+}
+
 /// Tokens of every name, or `None` if the names do not all have the same token count.
-/// Tries digit/alpha/punct runs, then digit/non-digit, then alnum/delimiter (UUIDs, hex IDs).
+/// Tries digit/alpha/punct runs, then digit/non-digit, then alnum/delimiter (UUIDs, hex IDs),
+/// then fields of one delimiter byte (fields whose shape varies, e.g. `0.93` vs `0`).
 fn tokenize<'a>(headers: &'a [u8], lens: &[u64]) -> Option<Tokens<'a>> {
     // ponytail: u32 offsets; a multi-GiB header block just falls back to zstd
     u32::try_from(headers.len()).ok()?;
-    'mode: for mode in 0..3 {
+    let delim = delimiter(headers.get(..*lens.first()? as usize)?);
+    'mode: for mode in 0..4 {
+        if mode == 3 && delim.is_none() {
+            break;
+        }
         let mut starts: Vec<u32> = Vec::new();
         let mut nt0 = 0; // tokens per row
         let mut end0 = 0; // end of row 0
@@ -367,22 +481,7 @@ fn tokenize<'a>(headers: &'a [u8], lens: &[u64]) -> Option<Tokens<'a>> {
         for (row, &len) in lens.iter().enumerate() {
             let name = headers.get(off..off + len as usize)?;
             let row0 = starts.len();
-            // token starts: class bitmasks per 64-byte chunk, walked with trailing_zeros
-            let mut carry = (0u64, 0u64);
-            for (ci, chunk) in name.chunks(64).enumerate() {
-                let (d, a) = class_bits(chunk);
-                let valid = mask(chunk.len() as u32);
-                let (d, a) = (d & valid, a & valid);
-                let mut m = starts_mask(mode, d, a, carry) & valid;
-                if ci == 0 {
-                    m |= 1; // the name start opens the first token
-                }
-                carry = (d >> 63, a >> 63);
-                while m != 0 {
-                    starts.push((off + ci * 64 + m.trailing_zeros() as usize) as u32);
-                    m &= m - 1;
-                }
-            }
+            push_starts(name, off, mode, delim.unwrap_or(0), &mut starts);
             let nt = starts.len() - row0;
             let row_end = off + name.len();
             off = row_end;
@@ -422,12 +521,13 @@ fn tokenize<'a>(headers: &'a [u8], lens: &[u64]) -> Option<Tokens<'a>> {
         }
         if nt0 > 0 {
             starts.push(off as u32);
-            return Some(Tokens {
+            let tk = Tokens {
                 headers,
                 starts,
                 ncols: nt0,
                 same,
-            });
+            };
+            return Some(if mode == 3 { refine(tk) } else { tk });
         }
     }
     None
@@ -1605,6 +1705,16 @@ mod tests {
         assert!(roundtrip(&[b"a1".to_vec(), Vec::new()]).is_none());
         // different shapes and NUL bytes -> fallback
         assert!(roundtrip(&[b"a1".to_vec(), b"a1:2".to_vec()]).is_none());
+        // same field count, field shapes differ (Ultima `0.93` vs `0`) -> delimiter mode;
+        // empty fields and a trailing delimiter still round-trip
+        assert!(roundtrip(&[b"V1:7:0.93:N".to_vec(), b"V1:8:0:N".to_vec()]).is_some());
+        assert!(roundtrip(&[b"a::1.5:".to_vec(), b"a::2:".to_vec()]).is_some());
+        // varying fields of consistent shape are split further: `130 2` -> 130, ' ', 2;
+        // the shape-varying `1.5` / `2` field stays one column
+        let h = b"a:1.5:130 2a:2:131 7";
+        let tk = tokenize(h, &[11, 9]).unwrap();
+        assert_eq!(tk.ncols, 7);
+        assert!(roundtrip(&[h[..11].to_vec(), h[11..].to_vec()]).is_some());
         assert!(roundtrip(&[b"a\x001".to_vec(), b"a\x002".to_vec()]).is_none());
     }
 
