@@ -1121,8 +1121,9 @@ pub(crate) fn encode(
                         .map(|&(s, e)| &headers[s as usize..e as usize])
                         .collect();
                     match pack_str(&toks, cctx)? {
-                        // packed bytes zstd could not shrink are near entropy: the
-                        // text cannot do better, so skip pricing the str coding
+                        // the text can only beat the packing on repeats zstd cannot see in
+                        // packed bytes that it could not shrink, or whose tokens straddle
+                        // byte boundaries; otherwise skip pricing the str coding
                         Some((p, false)) => (K_PACK, p),
                         pack => {
                             let joined = toks.join(&0u8);
@@ -1151,8 +1152,9 @@ pub(crate) fn encode(
 
 /// Bit-packs a column of equal-width tokens over `ACGT` (via `bitnuc`) or lowercase hex.
 /// Body: `[alphabet u8][width varint][flag u8][payload]`, the payload raw (flag 0) or one
-/// zstd frame (flag 1), whichever is smaller, and whether zstd won. `None` if the column
-/// does not fit.
+/// zstd frame (flag 1), whichever is smaller, and whether a str coding could still be
+/// smaller: only if zstd shrank the packing and tokens are not byte-aligned in it.
+/// `None` if the column does not fit.
 fn pack_str(toks: &[&[u8]], cctx: &mut zstd_safe::CCtx) -> Result<Option<(Vec<u8>, bool)>> {
     let w = toks[0].len();
     if w == 0 || toks.iter().any(|t| t.len() != w) {
@@ -1160,19 +1162,37 @@ fn pack_str(toks: &[&[u8]], cctx: &mut zstd_safe::CCtx) -> Result<Option<(Vec<u8
     }
     let all = |f: fn(u8) -> bool| toks.iter().all(|t| t.iter().all(|&b| f(b)));
     let text = toks.concat();
-    let (alphabet, packed) = if all(|b| matches!(b, b'A' | b'C' | b'G' | b'T')) {
+    let (alphabet, packed, aligned) = if all(|b| matches!(b, b'A' | b'C' | b'G' | b'T')) {
         let mut packed = Vec::new();
         bitnuc::encode_resize(&text, &mut packed);
-        (ALPHA_ACGT, packed)
-    } else if all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-        let nib = |b: u8| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
+        (ALPHA_ACGT, packed, w.is_multiple_of(4))
+    } else {
+        // lowercase hex: nibble value, or 0x10 for any other byte, checked once at the end
+        static NIB: [u8; 256] = {
+            let mut t = [0x10u8; 256];
+            let mut i = 0;
+            while i < 16 {
+                t[b"0123456789abcdef"[i] as usize] = i as u8;
+                i += 1;
+            }
+            t
+        };
+        let mut bad = 0u8;
         let packed = text
             .chunks(2)
-            .map(|c| nib(c[0]) | c.get(1).map_or(0, |&b| nib(b) << 4))
+            .map(|c| {
+                let (lo, hi) = (
+                    NIB[usize::from(c[0])],
+                    c.get(1).map_or(0, |&b| NIB[usize::from(b)]),
+                );
+                bad |= lo | hi;
+                lo | hi << 4
+            })
             .collect();
-        (ALPHA_HEX, packed)
-    } else {
-        return Ok(None);
+        if bad & 0x10 != 0 {
+            return Ok(None);
+        }
+        (ALPHA_HEX, packed, w.is_multiple_of(2))
     };
     let mut z = Vec::new();
     sized_compress(&mut z, &packed, cctx)?;
@@ -1181,7 +1201,7 @@ fn pack_str(toks: &[&[u8]], cctx: &mut zstd_safe::CCtx) -> Result<Option<(Vec<u8
     let zstd = z.len() < packed.len();
     body.push(u8::from(zstd));
     body.extend_from_slice(if zstd { &z } else { &packed });
-    Ok(Some((body, zstd)))
+    Ok(Some((body, zstd && !aligned)))
 }
 
 /// Inverse of [`pack_str`] for `m` tokens: a [`Col::Fixed`] of width `w`.
