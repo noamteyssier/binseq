@@ -25,6 +25,8 @@
 //! `Stored` or `Zstd`): `1` splits the values into byte planes (all low bytes, then the
 //! next...), `2` replaces integers by their wrapping difference from the previous value,
 //! then splits planes. The line ids are a `u32` numeric stream.
+//!
+//! Which codec and transform a stream gets is decided once per writer, see [`Settled`].
 
 use std::collections::HashMap;
 
@@ -120,66 +122,160 @@ fn delta(buf: &mut [u8], w: usize, undo: bool) {
     }
 }
 
-/// Appends `data` as one stream, trialling the codecs and transforms its kind allows and
-/// keeping the smallest.
+/// How a stream is coded, settled once per series (see [`Settled`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Choice {
+    /// zstd (stored where zstd does not shrink it) after this transform
+    Zstd(u8),
+    /// the phrase codec with this method
+    Phrase(phrase_codec::Mode),
+    NameTok,
+}
+
+impl Choice {
+    /// Every choice valid for `kind`, zstd first (the fallback).
+    fn all(kind: Kind) -> &'static [Self] {
+        use phrase_codec::Mode::Auto;
+        match kind {
+            Kind::Int(1) => &[Self::Zstd(PLAIN), Self::Zstd(DELTA_PLANES)],
+            Kind::Int(_) => &[
+                Self::Zstd(PLAIN),
+                Self::Zstd(PLANES),
+                Self::Zstd(DELTA_PLANES),
+            ],
+            Kind::Float => &[Self::Zstd(PLAIN), Self::Zstd(PLANES)],
+            Kind::Str => &[Self::Zstd(PLAIN), Self::Phrase(Auto), Self::NameTok],
+            Kind::Bytes => &[Self::Zstd(PLAIN), Self::Phrase(Auto)],
+        }
+    }
+
+    /// Codes `data` into `dst` (cleared first), returning the stream's codec and transform
+    /// and the choice resolved (the phrase method picked), or `None` if it does not apply.
+    fn code(
+        self,
+        data: &[u8],
+        kind: Kind,
+        cctx: &mut zstd_safe::CCtx,
+        min_saving: usize,
+        dst: &mut Vec<u8>,
+    ) -> Result<Option<(Codec, u8, Self)>> {
+        dst.clear();
+        Ok(match self {
+            Self::Zstd(t) => {
+                let c = match kind.width() {
+                    Some(w) if t != PLAIN => {
+                        let mut values = data.to_vec();
+                        if t == DELTA_PLANES {
+                            delta(&mut values, w, false);
+                        }
+                        let mut planes = Vec::new();
+                        to_planes(&values, w, &mut planes);
+                        codec::encode_into(dst, &[&planes], cctx, min_saving)?
+                    }
+                    _ => codec::encode_into(dst, &[data], cctx, min_saving)?,
+                };
+                Some((c, t, self))
+            }
+            Self::Phrase(mode) => match codec::phrase_encode_into(dst, data, mode) {
+                (Codec::Phrase, Some(m)) => Some((Codec::Phrase, PLAIN, Self::Phrase(m))),
+                _ => None,
+            },
+            Self::NameTok => {
+                let (names, lens) = split_strings(data);
+                let ok = !names.is_empty() && header_codec::encode(&names, &lens, 1, cctx, dst)?;
+                ok.then_some((Codec::NameTok, PLAIN, self))
+            }
+        })
+    }
+}
+
+/// A stream's runner-up choice is kept with the winner if it was at most this many
+/// percent larger, as the two may trade places from block to block.
+const RUNNER_UP_PCT: usize = 30;
+
+/// Appends `data` as one stream coded with the smallest of `choices` that applies (zstd
+/// if none does). Returns the winner, then the runner-up if within [`RUNNER_UP_PCT`].
 fn put_stream(
     dst: &mut Vec<u8>,
     data: &[u8],
     kind: Kind,
+    choices: &[Choice],
     cctx: &mut zstd_safe::CCtx,
     min_saving: usize,
-) -> Result<()> {
-    let mut best = Vec::new();
-    let mut best_tag = (
-        codec::encode_into(&mut best, &[data], cctx, min_saving)?,
-        PLAIN,
-    );
-    let mut trial = Vec::new();
-    let mut keep = |trial: &mut Vec<u8>, tag: (Codec, u8)| {
-        if trial.len() < best.len() {
-            std::mem::swap(&mut best, trial);
-            best_tag = tag;
-        }
-        trial.clear();
-    };
-
-    if let Some(w) = kind.width() {
-        let mut planes = Vec::new();
-        let transforms: &[u8] = match kind {
-            Kind::Int(1) => &[DELTA_PLANES],
-            Kind::Int(_) => &[PLANES, DELTA_PLANES],
-            _ => &[PLANES],
-        };
-        for &t in transforms {
-            let mut values = data.to_vec();
-            if t == DELTA_PLANES {
-                delta(&mut values, w, false);
+) -> Result<Vec<Choice>> {
+    let (mut best, mut trial) = (Vec::new(), Vec::new());
+    let mut best_tag = None;
+    let mut sizes = Vec::with_capacity(choices.len());
+    for &choice in choices {
+        if let Some(tag) = choice.code(data, kind, cctx, min_saving, &mut trial)? {
+            sizes.push((trial.len(), tag.2));
+            if best_tag.is_none() || trial.len() < best.len() {
+                std::mem::swap(&mut best, &mut trial);
+                best_tag = Some(tag);
             }
-            to_planes(&values, w, &mut planes);
-            let c = codec::encode_into(&mut trial, &[&planes], cctx, min_saving)?;
-            keep(&mut trial, (c, t));
-        }
-    } else {
-        if let (Codec::Phrase, _) =
-            codec::phrase_encode_into(&mut trial, data, phrase_codec::Mode::Auto)
-        {
-            keep(&mut trial, (Codec::Phrase, PLAIN));
-        }
-        trial.clear();
-        let (names, lens) = if kind == Kind::Str {
-            split_strings(data)
-        } else {
-            Default::default()
-        };
-        if !names.is_empty() && header_codec::encode(&names, &lens, 1, cctx, &mut trial)? {
-            keep(&mut trial, (Codec::NameTok, PLAIN));
         }
     }
-    dst.extend_from_slice(&[best_tag.0 as u8, best_tag.1]);
+    let (codec, transform, _) = if let Some(tag) = best_tag {
+        tag
+    } else {
+        let tag = Choice::Zstd(PLAIN)
+            .code(data, kind, cctx, min_saving, &mut best)?
+            .expect("zstd always applies");
+        sizes.push((best.len(), tag.2));
+        tag
+    };
+    dst.extend_from_slice(&[codec as u8, transform]);
     put_varint(dst, data.len() as u64);
     put_varint(dst, best.len() as u64);
     dst.extend_from_slice(&best);
-    Ok(())
+
+    sizes.sort_by_key(|&(len, _)| len); // stable: the earlier choice wins a tie
+    let limit = sizes[0].0 * (100 + RUNNER_UP_PCT);
+    Ok(sizes
+        .iter()
+        .take(2)
+        .filter(|&&(len, _)| len * 100 <= limit)
+        .map(|&(_, c)| c)
+        .collect())
+}
+
+/// Each stream's candidate codings: every choice its kind allows in the first block where
+/// the stream appears, then that block's winner (and close runner-up) for every later
+/// block of the writer. Frozen by `settle_codec_policies`: a stream first seen after that
+/// is trialled in every block, so a block's bytes depend only on its records and the
+/// settled choices (the same in every per-thread writer).
+// ponytail: the candidates are never revisited, so a series whose values change character
+// after its first block keeps that block's; re-trial every N blocks if that bites.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Settled {
+    /// keyed by series (key, type, subtype); the line-id stream under [`LINE_IDS`]
+    choices: HashMap<[u8; 4], Vec<Choice>>,
+    pub(crate) frozen: bool,
+}
+
+/// [`Settled`] key of the line-id stream (no series has a NUL key).
+const LINE_IDS: [u8; 4] = [0; 4];
+
+impl Settled {
+    fn put(
+        &mut self,
+        key: [u8; 4],
+        dst: &mut Vec<u8>,
+        data: &[u8],
+        kind: Kind,
+        cctx: &mut zstd_safe::CCtx,
+        min_saving: usize,
+    ) -> Result<()> {
+        let choices = match self.choices.get(&key) {
+            Some(c) => c.as_slice(),
+            None => Choice::all(kind),
+        };
+        let kept = put_stream(dst, data, kind, choices, cctx, min_saving)?;
+        if !self.frozen {
+            self.choices.entry(key).or_insert(kept);
+        }
+        Ok(())
+    }
 }
 
 /// NUL-terminated strings as names (without the NULs) and their lengths.
@@ -197,10 +293,11 @@ fn split_strings(data: &[u8]) -> (Vec<u8>, Vec<u64>) {
 }
 
 /// Appends the encoding of `tags` (the concatenated aux bytes of records with lengths
-/// `lens`, already validated) to `dst`.
+/// `lens`, already validated) to `dst`, coding each stream as `settled` says.
 pub(crate) fn encode(
     tags: &[u8],
     lens: &[u64],
+    settled: &mut Settled,
     cctx: &mut zstd_safe::CCtx,
     min_saving: usize,
     dst: &mut Vec<u8>,
@@ -258,10 +355,10 @@ pub(crate) fn encode(
         }
     }
     if lines.len() > 1 {
-        put_stream(dst, &per_record, Kind::Int(4), cctx, min_saving)?;
+        settled.put(LINE_IDS, dst, &per_record, Kind::Int(4), cctx, min_saving)?;
     }
     for (id4, values) in &series {
-        put_stream(dst, values, Kind::of(id4[2]), cctx, min_saving)?;
+        settled.put(*id4, dst, values, Kind::of(id4[2]), cctx, min_saving)?;
     }
     Ok(())
 }
@@ -578,7 +675,15 @@ mod tests {
         let (tags, lens) = block(1000);
         let mut cctx = zstd_safe::CCtx::create();
         let mut enc = vec![0xAA]; // appends
-        encode(&tags, &lens, &mut cctx, 0, &mut enc).unwrap();
+        encode(
+            &tags,
+            &lens,
+            &mut Settled::default(),
+            &mut cctx,
+            0,
+            &mut enc,
+        )
+        .unwrap();
         assert!(
             enc.len() < tags.len() / 10,
             "{} vs {}",
@@ -623,7 +728,15 @@ mod tests {
         let (tags, lens) = block(40);
         let mut cctx = zstd_safe::CCtx::create();
         let mut enc = Vec::new();
-        encode(&tags, &lens, &mut cctx, 100, &mut enc).unwrap(); // zstd never kept
+        encode(
+            &tags,
+            &lens,
+            &mut Settled::default(),
+            &mut cctx,
+            100,
+            &mut enc,
+        )
+        .unwrap(); // zstd never kept
         for n in 0..enc.len() {
             let _ = decode_all(&enc[..n], tags.len(), lens.len());
         }
@@ -660,7 +773,15 @@ mod tests {
         }
         let mut cctx = zstd_safe::CCtx::create();
         let mut enc = Vec::new();
-        encode(&tags, &lens, &mut cctx, 100, &mut enc).unwrap();
+        encode(
+            &tags,
+            &lens,
+            &mut Settled::default(),
+            &mut cctx,
+            100,
+            &mut enc,
+        )
+        .unwrap();
         #[rustfmt::skip]
         let want: &[u8] = &[
             2, b'N', b'M', b'C', 0, b'C', b'B', b'Z', 0,  // series
@@ -692,7 +813,15 @@ mod tests {
         let lens = [tags.len() as u64, 0];
         let mut cctx = zstd_safe::CCtx::create();
         let mut enc = Vec::new();
-        encode(&tags, &lens, &mut cctx, 100, &mut enc).unwrap();
+        encode(
+            &tags,
+            &lens,
+            &mut Settled::default(),
+            &mut cctx,
+            100,
+            &mut enc,
+        )
+        .unwrap();
         #[rustfmt::skip]
         let want: &[u8] = &[
             11, // series: every type, 'fi' with array subtype C
@@ -729,9 +858,47 @@ mod tests {
         let lens = [4, 4];
         let mut cctx = zstd_safe::CCtx::create();
         let mut enc = Vec::new();
-        encode(&tags, &lens, &mut cctx, 100, &mut enc).unwrap();
+        encode(
+            &tags,
+            &lens,
+            &mut Settled::default(),
+            &mut cctx,
+            100,
+            &mut enc,
+        )
+        .unwrap();
         assert_eq!(enc, [1, b'N', b'M', b'C', 0, 1, 1, 0, 0, 0, 2, 2, 7, 7]);
         assert_eq!(decode_all(&enc, 8, 2).unwrap(), (tags, lens.to_vec()));
+    }
+
+    /// The first block settles each stream; a frozen `Settled` learns no new streams.
+    #[test]
+    fn settled_choices_are_reused() {
+        let (tags, lens) = block(1000);
+        let mut cctx = zstd_safe::CCtx::create();
+        let mut settled = Settled::default();
+        let mut first = Vec::new();
+        encode(&tags, &lens, &mut settled, &mut cctx, 0, &mut first).unwrap();
+        let n = settled.choices.len();
+        assert!(n > 5 && settled.choices.values().all(|c| (1..=2).contains(&c.len())));
+        // the same block again codes the same: every stream's winner was kept first
+        let mut again = Vec::new();
+        encode(&tags, &lens, &mut settled, &mut cctx, 0, &mut again).unwrap();
+        assert_eq!(again, first);
+
+        settled.frozen = true;
+        let mut b = TagBuf::new();
+        b.push_int(b"QQ", 1);
+        encode(
+            b.as_bytes(),
+            &[4],
+            &mut settled,
+            &mut cctx,
+            0,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(settled.choices.len(), n);
     }
 
     #[test]
