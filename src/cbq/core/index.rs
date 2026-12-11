@@ -149,7 +149,7 @@ impl IndexFooter {
 /// An index of block ranges for quick lookups
 #[derive(Clone)]
 pub struct Index {
-    ranges: Vec<BlockRange>,
+    pub(crate) ranges: Vec<BlockRange>,
 }
 impl Index {
     /// Builds the index from a list of block headers, the first starting at `data_start`
@@ -284,6 +284,12 @@ impl BlockRange {
             offset,
             cumulative_records,
         }
+    }
+
+    /// Byte offset of the block (its header) in the file
+    #[must_use]
+    pub fn offset(&self) -> u64 {
+        self.offset
     }
 }
 
