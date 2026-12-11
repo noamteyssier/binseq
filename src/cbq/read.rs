@@ -547,17 +547,38 @@ impl MmapReader {
         Ok(())
     }
 
+    /// Parses the header of block `i` (in index order) without decoding the block.
+    ///
+    /// Takes `&self`, so threads can each read a share of the blocks from a clone.
+    ///
+    /// # Errors
+    /// [`CbqError::MalformedBlock`] if `i` is out of range or the header is truncated.
+    pub fn block_header(&self, i: usize) -> Result<BlockHeader> {
+        let truncated = || CbqError::MalformedBlock("truncated block");
+        let range = self.index.ranges.get(i).ok_or_else(truncated)?;
+        BlockHeader::from_bytes(
+            self.inner
+                .get(range.offset as usize..)
+                .ok_or_else(truncated)?,
+        )
+    }
+
     /// Iterate over block headers in the CBQ file.
     ///
     /// Note: This requires reading slices from the file so it will be IO-bound.
     pub fn iter_block_headers(&self) -> impl Iterator<Item = Result<BlockHeader>> {
-        self.index.iter_blocks().map(|range| {
-            let bytes = self
-                .inner
-                .get(range.offset as usize..)
-                .ok_or(CbqError::MalformedBlock("truncated block"))?;
-            BlockHeader::from_bytes(bytes)
-        })
+        (0..self.num_blocks()).map(|i| self.block_header(i))
+    }
+
+    /// Tells the OS the mapping will be read at random (`MADV_RANDOM`), turning off
+    /// readahead. Speeds up scans of block headers alone on cold files, where readahead
+    /// would otherwise pull in the block data between them; slows down decoding records.
+    /// The mapping is shared, so this applies to every clone of the reader.
+    /// Does nothing on non-unix platforms.
+    pub fn advise_random(&self) -> Result<()> {
+        #[cfg(unix)]
+        self.inner.advise(memmap2::Advice::Random)?;
+        Ok(())
     }
 }
 impl ParallelReader for MmapReader {
@@ -748,6 +769,22 @@ mod tests {
         let reader = MmapReader::new(TEST_CBQ_FILE).unwrap();
         let num_blocks = reader.num_blocks();
         assert!(num_blocks > 0, "Should have at least one block");
+    }
+
+    #[test]
+    fn test_block_header_by_index() {
+        let reader = MmapReader::new(TEST_CBQ_FILE).unwrap();
+        reader.advise_random().unwrap();
+        for (i, (h, range)) in reader
+            .iter_block_headers()
+            .zip(reader.index().iter_blocks())
+            .enumerate()
+        {
+            let h = h.unwrap();
+            assert_eq!(h.num_records, reader.block_header(i).unwrap().num_records);
+            assert!(range.offset() > 0);
+        }
+        assert!(reader.block_header(reader.num_blocks()).is_err());
     }
 
     // ==================== Empty File Tests ====================

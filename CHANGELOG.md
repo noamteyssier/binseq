@@ -63,6 +63,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Reproducible parallel writes**: with `ordered(true)`, `encode_fastx` output is byte-identical for any thread count (the `Auto` codec choice is made once from the read-ahead batch rather than per thread).
 - `cbq::Attribute::name()` / `cbq::Codec::name()` and `Display`, stable names for tools such as `bqtools info`.
 - A cargo-fuzz crate (`fuzz/`, not published) with targets for block headers, block decode, the stream reader and the name tokenizer.
+- `cbq::MmapReader::block_header(i)` parses one block header by index (`&self`, so threads can split a header scan across clones), `cbq::BlockRange::offset()`, and `cbq::MmapReader::advise_random()` (`MADV_RANDOM`: turns off readahead for header-only scans of cold files).
 
 ### Deprecated
 
