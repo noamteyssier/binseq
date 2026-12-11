@@ -1184,7 +1184,7 @@ fn pack_str(toks: &[&[u8]], cctx: &mut zstd_safe::CCtx) -> Result<Option<(Vec<u8
     Ok(Some((body, zstd)))
 }
 
-/// Inverse of [`pack_str`] for `m` tokens: a NUL-terminated [`Col::Str`] (`offs[i] = i * (w + 1)`).
+/// Inverse of [`pack_str`] for `m` tokens: a [`Col::Fixed`] of width `w`.
 fn unpack_str(body: &[u8], m: usize, max_bytes: usize, dctx: &mut zstd_safe::DCtx) -> Result<Col> {
     let mut b = Cur(body);
     let alphabet = b.u8()?;
@@ -1208,20 +1208,21 @@ fn unpack_str(body: &[u8], m: usize, max_bytes: usize, dctx: &mut zstd_safe::DCt
     if alphabet == ALPHA_ACGT {
         bitnuc::decode_resize(&packed, total, &mut text).map_err(|_| bad())?;
     } else {
-        text.extend(
-            packed
-                .iter()
-                .flat_map(|&p| [p & 15, p >> 4])
-                .take(total)
-                .map(|n| if n < 10 { b'0' + n } else { b'a' + n - 10 }),
-        );
+        // each packed byte is two hex digits, low nibble first
+        static PAIRS: [[u8; 2]; 256] = {
+            let hex = b"0123456789abcdef";
+            let mut t = [[0u8; 2]; 256];
+            let mut i = 0;
+            while i < 256 {
+                t[i] = [hex[i & 15], hex[i >> 4]];
+                i += 1;
+            }
+            t
+        };
+        text = packed.iter().flat_map(|&p| PAIRS[usize::from(p)]).collect();
+        text.truncate(total);
     }
-    let mut raw = vec![0u8; m * (w + 1)];
-    for (dst, t) in raw.chunks_exact_mut(w + 1).zip(text.chunks_exact(w)) {
-        dst[..w].copy_from_slice(t);
-    }
-    let offs = (0..=m).map(|i| i * (w + 1)).collect();
-    Ok(Col::Str(raw, offs))
+    Ok(Col::Fixed(text, w))
 }
 
 enum Col {
@@ -1229,6 +1230,7 @@ enum Col {
     Dup(usize),
     Num(Vec<u64>, usize),
     Str(Vec<u8>, Vec<usize>), // joined tokens, start offsets + sentinel
+    Fixed(Vec<u8>, usize),    // concatenated tokens of one width
 }
 
 /// One column of the row assembly, with the longest token it can write.
@@ -1236,12 +1238,13 @@ enum Op<'c> {
     Const(&'c [u8]),
     Num(&'c [u64], usize, usize),
     Str(&'c [u8], &'c [usize], usize),
+    Fixed(&'c [u8], usize),
 }
 impl Op<'_> {
     fn max_len(&self) -> usize {
         match self {
             Op::Const(t) => t.len(),
-            Op::Num(_, _, l) | Op::Str(_, _, l) => *l,
+            Op::Num(_, _, l) | Op::Str(_, _, l) | Op::Fixed(_, l) => *l,
         }
     }
 }
@@ -1285,6 +1288,7 @@ pub(crate) fn decode(
                     let hi = offs.windows(2).map(|o| o[1] - o[0] - 1).max().unwrap_or(0);
                     Op::Str(raw, offs, hi)
                 }
+                Col::Fixed(t, w) => Op::Fixed(t, *w),
                 Col::Dup(_) => unreachable!(),
             };
             (op, *lane)
@@ -1306,14 +1310,15 @@ pub(crate) fn decode(
         .map(|l| l.iter().map(|o| o.max_len()).sum())
         .collect();
     let start = headers.len();
-    let hint = (m * bounds.iter().sum::<usize>()).min(max_bytes);
+    // 8 bytes of slack past every row bound for `write_num`'s whole-word writes
+    let hint = (m * bounds.iter().sum::<usize>()).min(max_bytes) + 8;
     headers.resize(start + hint, 0);
     lens.reserve(n);
     let mut pos = start;
     for p in 0..m {
         for (mate, list) in lists.iter().enumerate() {
-            if pos + bounds[mate] > headers.len() {
-                let want = (2 * (headers.len() - start)).max(pos - start + bounds[mate]);
+            if pos + bounds[mate] + 8 > headers.len() {
+                let want = (2 * (headers.len() - start)).max(pos - start + bounds[mate] + 8);
                 headers.resize(start + want, 0);
             }
             let out = &mut headers[..];
@@ -1327,13 +1332,17 @@ pub(crate) fn decode(
                     Op::Num(v, w, _) => {
                         let x = v[p];
                         let len = digits(x).max(*w);
-                        write_digits(&mut out[pos..pos + len], x);
+                        write_num(out, pos, len, x);
                         pos += len;
                     }
                     Op::Str(raw, offs, _) => {
                         let t = &raw[offs[p]..offs[p + 1] - 1];
                         copy_small(out, pos, t);
                         pos += t.len();
+                    }
+                    Op::Fixed(t, w) => {
+                        copy_small(out, pos, &t[p * w..(p + 1) * w]);
+                        pos += w;
                     }
                 }
             }
@@ -1451,6 +1460,30 @@ static DIGIT_PAIRS: [u8; 200] = {
     }
     t
 };
+
+/// The 8 zero-padded decimal digits of `x < 10^8` as ASCII, most significant in the low
+/// byte (memory order), by splitting into 4-, 2- and 1-digit lanes with multiply-shifts.
+#[inline]
+fn ascii8(x: u64) -> u64 {
+    let v = (x / 10_000) | ((x % 10_000) << 32); // two lanes < 10^4
+    let hi = ((v * 5243) >> 19) & 0x0000_007f_0000_007f; // lane / 100, exact below 43699
+    let v = hi | ((v - hi * 100) << 16); // four 16-bit lanes < 100
+    let hi = ((v * 103) >> 10) & 0x000f_000f_000f_000f; // lane / 10, exact below 1029
+    (hi | ((v - hi * 10) << 8)) + 0x3030_3030_3030_3030
+}
+
+/// Writes `x` right-aligned into `out[p..p + len]`, zero-padded; up to 8 bytes past it
+/// may be overwritten (callers leave that slack and write over it next).
+#[inline]
+fn write_num(out: &mut [u8], p: usize, len: usize, x: u64) {
+    if len <= 8 {
+        // the len low digits, shifted down to the first bytes
+        let w = ascii8(x) >> (8 * (8 - len));
+        out[p..p + 8].copy_from_slice(&w.to_le_bytes());
+    } else {
+        write_digits(&mut out[p..p + len], x);
+    }
+}
 
 /// Writes `x` right-aligned into `buf`, zero-padding the left.
 #[inline]
@@ -1842,6 +1875,20 @@ mod tests {
                 for x in [b':', b'_', 0xff] {
                     assert_eq!(eq_bits(&all, p, len, x) >> i & 1 == 1, b == x, "{b} {x}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn write_num_matches_format() {
+        let mut out = [0u8; 32];
+        for x in (0..100_000)
+            .chain((0..99_999_999).step_by(9973))
+            .chain([99_999_999, 123_456_789])
+        {
+            for len in digits(x)..=10 {
+                write_num(&mut out, 3, len, x);
+                assert_eq!(&out[3..3 + len], format!("{x:0len$}").as_bytes());
             }
         }
     }
