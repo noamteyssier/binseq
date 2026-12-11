@@ -88,11 +88,20 @@ impl<'a> Tags<'a> {
     /// No tags.
     pub const EMPTY: Tags<'static> = Tags(&[]);
 
-    /// Checks that `bytes` are well-formed aux bytes.
+    /// Checks that `bytes` are well-formed aux bytes with no key twice.
     pub fn parse(bytes: &'a [u8]) -> Result<Self> {
+        // one bit per key: 6 bits of the letter (upper and lower case differ), then the
+        // second character's offset from '0' (< 75)
+        let mut seen = [0u64; 128];
         let mut rest = bytes;
         while !rest.is_empty() {
-            rest = split_entry(rest).map_err(Error::MalformedTags)?.3;
+            let ([k0, k1], _, _, tail) = split_entry(rest).map_err(Error::MalformedTags)?;
+            let bit = usize::from(k0 & 0x3f) << 7 | usize::from(k1 - b'0');
+            if seen[bit / 64] & 1 << (bit % 64) != 0 {
+                return Err(Error::MalformedTags("duplicate key"));
+            }
+            seen[bit / 64] |= 1 << (bit % 64);
+            rest = tail;
         }
         Ok(Self(bytes))
     }
@@ -471,9 +480,21 @@ mod tests {
             b"fiBC\x05\0\0\0\x01", // short array
             b"fiBZ\x00\0\0\0",     // bad array type
             b"fiBC\xff\xff\xff\xff",
+            b"NMC\x01CBZ\0NMC\x02", // duplicate key
         ] {
             assert!(Tags::parse(bad).is_err(), "{bad:?}");
         }
         assert!(Tags::parse(b"").unwrap().is_empty());
+        // keys differ by case or digit; every distinct key is accepted once
+        Tags::parse(b"nMC\x01NMC\x01NmC\x01N0C\x01").unwrap();
+        let mut all = Vec::new();
+        for k0 in (b'A'..=b'Z').chain(b'a'..=b'z') {
+            for k1 in (b'0'..=b'9').chain(b'A'..=b'Z').chain(b'a'..=b'z') {
+                all.extend_from_slice(&[k0, k1, b'A', b'x']);
+            }
+        }
+        Tags::parse(&all).unwrap();
+        all.extend_from_slice(b"zzAx");
+        assert!(Tags::parse(&all).is_err());
     }
 }

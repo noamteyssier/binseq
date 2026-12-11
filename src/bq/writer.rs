@@ -134,7 +134,8 @@ impl<W: Write> Writer<W> {
     /// Writes a [`SequencingRecord`], returning `false` if it was skipped
     /// due to invalid nucleotides.
     ///
-    /// BQ does not store quality scores or headers; those fields are ignored.
+    /// BQ does not store quality scores or headers; those fields are ignored. A record
+    /// with tags is an error (only CBQ stores them).
     pub fn push(&mut self, record: SequencingRecord) -> Result<bool> {
         // a single-end writer ignores any second segment
         record.validate(
@@ -143,6 +144,15 @@ impl<W: Write> Writer<W> {
             false,
             false,
         )?;
+
+        if !record.tags.is_empty() {
+            return Err(WriteError::ConfigurationMismatch {
+                attribute: "tags",
+                expected: false,
+                actual: true,
+            }
+            .into());
+        }
 
         // BQ records are fixed-length: validate against the header
         if record.s_seq().len() != self.header.slen as usize {

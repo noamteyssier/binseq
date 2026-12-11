@@ -1,7 +1,7 @@
 # CBQ per-record tags
 
 Status: draft for binseq 0.12.0. This document is normative for the `Tags` attribute and
-the `TagCols` codec. Items marked with a PR (T3, T4) are not implemented yet. The rest of the
+the `TagCols` codec. Items marked *(PR T4)* are not implemented yet. The rest of the
 CBQ format is described in the `cbq` module docs.
 
 The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
@@ -41,7 +41,7 @@ are not:
 1. The bytes split exactly into entries: no entry is truncated and nothing is left over.
 2. Every key matches `[A-Za-z][A-Za-z0-9]`.
 3. Every type is one of the table above, and every `B` subtype is one of `cCsSiIf`.
-4. No key appears twice in the same record. *(changes in PR T3)*
+4. No key appears twice in the same record.
 
 Value contents are not checked: an `A` need not be printable, an `H` string need not be
 hex, and a `Z` string may hold any byte except NUL. Tags copied from BAM therefore round
@@ -205,7 +205,7 @@ records are then checked as in section 2, like tags read from any other codec.
   older readers reject combinations they do not know (4.4) instead of misreading them.
   Any other change to the payload needs a new codec id.
 - BQ and VBQ records have no tags. The deprecated BQ and VBQ writers reject records with
-  tags *(PR T3)* instead of dropping them.
+  tags instead of dropping them.
 
 ## 7. Library API (non-normative)
 

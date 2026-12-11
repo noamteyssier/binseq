@@ -813,6 +813,25 @@ mod tests {
         Ok(())
     }
 
+    /// Only CBQ stores tags; BQ and VBQ reject a record with them.
+    #[test]
+    fn test_bq_vbq_reject_tags() -> Result<()> {
+        for format in [Format::Bq, Format::Vbq] {
+            let mut writer = BinseqWriterBuilder::new(format)
+                .slen(4)
+                .segments(1)
+                .build(Cursor::new(Vec::new()))?;
+            let seg = SequencingSegment::new(b"ACGT");
+            assert!(
+                writer
+                    .push(SequencingRecord::new().segment(seg).tags(b"NMC\x01"))
+                    .is_err()
+            );
+            assert!(writer.push(SequencingRecord::new().segment(seg))?);
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_push_and_finish_cbq() -> Result<()> {
         let mut writer = BinseqWriterBuilder::new(Format::Cbq)

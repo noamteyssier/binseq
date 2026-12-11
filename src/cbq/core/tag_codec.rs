@@ -348,7 +348,7 @@ fn read_stream(
         }
         Some(Codec::Phrase) if transform == PLAIN && kind.width().is_none() => {
             let decoder = phrase.get_or_insert_with(Box::default);
-            codec::phrase_decode_into(src, &mut out, raw_len, decoder)?;
+            codec::phrase_decode_into(Attribute::Tags, src, &mut out, raw_len, decoder)?;
         }
         Some(Codec::NameTok) if transform == PLAIN && kind == Kind::Str && n > 0 => {
             let (mut names, mut lens) = (Vec::new(), Vec::new());
@@ -410,6 +410,11 @@ fn read_tables(c: &mut Cursor, src_len: usize) -> Result<Tables> {
             .collect::<Result<Vec<_>>>()?;
         if line.len() != n || line.iter().any(|&id| id >= n_series) {
             return Err(malformed("bad tag line"));
+        }
+        let mut keys: Vec<[u8; 2]> = line.iter().map(|&s| [series[s][0], series[s][1]]).collect();
+        keys.sort_unstable();
+        if keys.windows(2).any(|w| w[0] == w[1]) {
+            return Err(malformed("tag line repeats a key"));
         }
         lines.push(line);
     }
@@ -626,9 +631,14 @@ mod tests {
             for x in [1u8, 0x80, 0xff] {
                 let mut bad = enc.clone();
                 bad[i] ^= x;
-                if let Ok((out, _)) = decode_all(&bad, tags.len(), lens.len()) {
+                if let Ok((out, out_lens)) = decode_all(&bad, tags.len(), lens.len()) {
                     assert_eq!(out.len(), tags.len());
-                    crate::Tags::parse(&out).unwrap();
+                    let mut rest = out.as_slice();
+                    for len in out_lens {
+                        let (rec, tail) = rest.split_at(len as usize);
+                        crate::Tags::parse(rec).unwrap();
+                        rest = tail;
+                    }
                 }
             }
         }

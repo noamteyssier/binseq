@@ -40,7 +40,12 @@ pub fn fuzz_tag_cols_decode(payload: &[u8], n: usize, tags_len: usize) -> crate:
     tag_codec::decode(
         payload, n, tags_len, &mut dctx, &mut None, &mut tags, &mut lens,
     )?;
-    // a decoded column is well-formed
-    crate::Tags::parse(&tags).expect("TagCols decoded malformed tags");
+    // every decoded record is well-formed
+    let mut rest = tags.as_slice();
+    for len in lens {
+        let (rec, tail) = rest.split_at(len as usize);
+        crate::Tags::parse(rec).expect("TagCols decoded malformed tags");
+        rest = tail;
+    }
     Ok(())
 }
