@@ -29,9 +29,13 @@
 
 // bit-level coding reads best with the short names of its formulas
 #![allow(clippy::many_single_char_names)]
+// fearless_simd: generic SIMD code only gets the dispatched level's target features when it
+// is inlined into the `dispatch!` call
+#![allow(clippy::inline_always)]
 
 use std::io;
 
+use fearless_simd::{Level, dispatch, prelude::*, u8x64};
 use zstd::zstd_safe;
 
 use super::utils::resize_uninit;
@@ -287,70 +291,31 @@ fn get_zstd(cur: &mut Cur, dctx: &mut zstd_safe::DCtx, expect: usize) -> Result<
 
 // ---------- tokenizing ----------
 
-/// Digit and ASCII-letter bitmasks of `h[p..p + len]` (`len <= 64`, bit i = byte p + i).
-/// Bits past `len` are garbage: callers mask them.
-#[inline]
-fn class_bits(h: &[u8], p: usize, len: usize) -> (u64, u64) {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(w) = h.get(p..p + 64) {
-        // SAFETY: SSE2 is part of the x86_64 baseline
-        return unsafe { sse2::class_bits(w.try_into().unwrap()) };
-    }
-    class_bits_scalar(&h[p..p + len])
+/// Digit and ASCII-letter bitmasks of `h[p..p + len]` (`len <= 64`, bit i = byte p + i),
+/// with `S`'s vectors when the 64 bytes at `p` are in the block. Bits past `len` are
+/// garbage: callers mask them.
+#[inline(always)]
+fn class_bits<S: Simd>(simd: S, h: &[u8], p: usize, len: usize) -> (u64, u64) {
+    let Some(w) = h.get(p..p + 64) else {
+        return class_bits_scalar(&h[p..p + len]);
+    };
+    let x = u8x64::from_slice(simd, w);
+    let splat = |b: u8| u8x64::splat(simd, b);
+    // unsigned `b - lo < n` with a wrapping subtract; letters folded to lowercase
+    let d = (x - splat(b'0')).simd_lt(splat(10));
+    let a = ((x | splat(0x20)) - splat(b'a')).simd_lt(splat(26));
+    (d.to_bitmask(), a.to_bitmask())
 }
 
 /// Bitmask of the bytes of `h[p..p + len]` (`len <= 64`) equal to `x`; bits past `len`
 /// are garbage.
-#[inline]
-fn eq_bits(h: &[u8], p: usize, len: usize, x: u8) -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(w) = h.get(p..p + 64) {
-        // SAFETY: SSE2 is part of the x86_64 baseline
-        return unsafe { sse2::eq_bits(w.try_into().unwrap(), x) };
-    }
-    eq_bits_scalar(&h[p..p + len], x)
-}
-
-/// 16-byte-at-a-time kernels of [`class_bits`] and [`eq_bits`] over a full 64-byte chunk.
-#[cfg(target_arch = "x86_64")]
-mod sse2 {
-    use std::arch::x86_64::{
-        __m128i, _mm_add_epi8, _mm_cmpeq_epi8, _mm_cmplt_epi8, _mm_loadu_si128, _mm_movemask_epi8,
-        _mm_or_si128, _mm_set1_epi8,
-    };
-
-    #[target_feature(enable = "sse2")]
-    fn load(w: &[u8; 64], i: usize) -> __m128i {
-        // SAFETY: bytes 16i..16i + 16 of a 64-byte array, i < 4
-        unsafe { _mm_loadu_si128(w.as_ptr().add(16 * i).cast()) }
-    }
-
-    #[target_feature(enable = "sse2")]
-    pub(super) fn class_bits(w: &[u8; 64]) -> (u64, u64) {
-        // unsigned `b - lo < n` as a signed compare: shift the range to start at -128
-        let (d_bias, d_lim) = (_mm_set1_epi8(0x50), _mm_set1_epi8(-128 + 10)); // '0' -> -128
-        let (a_bias, a_lim) = (_mm_set1_epi8(0x1f), _mm_set1_epi8(-128 + 26)); // 'a' -> -128
-        let fold = _mm_set1_epi8(0x20); // letters to lowercase
-        let (mut d, mut a) = (0u64, 0u64);
-        for i in 0..4 {
-            let x = load(w, i);
-            let dm = _mm_cmplt_epi8(_mm_add_epi8(x, d_bias), d_lim);
-            let am = _mm_cmplt_epi8(_mm_add_epi8(_mm_or_si128(x, fold), a_bias), a_lim);
-            d |= u64::from(_mm_movemask_epi8(dm).cast_unsigned()) << (16 * i);
-            a |= u64::from(_mm_movemask_epi8(am).cast_unsigned()) << (16 * i);
-        }
-        (d, a)
-    }
-
-    #[target_feature(enable = "sse2")]
-    pub(super) fn eq_bits(w: &[u8; 64], x: u8) -> u64 {
-        let v = _mm_set1_epi8(x.cast_signed());
-        let mut m = 0u64;
-        for i in 0..4 {
-            m |= u64::from(_mm_movemask_epi8(_mm_cmpeq_epi8(load(w, i), v)).cast_unsigned())
-                << (16 * i);
-        }
-        m
+#[inline(always)]
+fn eq_bits<S: Simd>(simd: S, h: &[u8], p: usize, len: usize, x: u8) -> u64 {
+    match h.get(p..p + 64) {
+        Some(w) => u8x64::from_slice(simd, w)
+            .simd_eq(u8x64::splat(simd, x))
+            .to_bitmask(),
+        None => eq_bits_scalar(&h[p..p + len], x),
     }
 }
 
@@ -435,15 +400,24 @@ fn same_runs(same: &[bool]) -> Vec<(usize, usize)> {
 
 /// Appends the token starts of the name `h[s..e]` under `mode` (`delim` is the delimiter
 /// byte of mode 3). An empty name has no tokens.
-fn push_starts(h: &[u8], s: usize, e: usize, mode: usize, delim: u8, starts: &mut Vec<u32>) {
+#[inline(always)]
+fn push_starts<S: Simd>(
+    simd: S,
+    h: &[u8],
+    s: usize,
+    e: usize,
+    mode: usize,
+    delim: u8,
+    starts: &mut Vec<u32>,
+) {
     // class bitmasks per 64-byte chunk, walked with trailing_zeros
     let mut carry = (0u64, 0u64);
     for p in (s..e).step_by(64) {
         let len = (e - p).min(64);
         let (d, a) = if mode == 3 {
-            (eq_bits(h, p, len, delim), 0)
+            (eq_bits(simd, h, p, len, delim), 0)
         } else {
-            class_bits(h, p, len)
+            class_bits(simd, h, p, len)
         };
         let valid = mask(len as u32);
         let (d, a) = (d & valid, a & valid);
@@ -462,7 +436,8 @@ fn push_starts(h: &[u8], s: usize, e: usize, mode: usize, delim: u8, starts: &mu
 /// Splits each varying field of delimiter-mode tokens by the first class mode (0..3) that
 /// gives every row the same token count, so a field like `130 2` still yields numeric
 /// columns; a field whose shape varies (`0.93` vs `0`) stays one column.
-fn refine(tk: Tokens<'_>) -> Tokens<'_> {
+#[inline(always)]
+fn refine<S: Simd>(simd: S, tk: Tokens<'_>) -> Tokens<'_> {
     let h = tk.headers;
     let mut total = tk.cols.len();
     let mut cols = Vec::with_capacity(total);
@@ -478,7 +453,7 @@ fn refine(tk: Tokens<'_>) -> Tokens<'_> {
             let mut k0 = 0;
             let ok = rs.iter().enumerate().all(|(r, &(s, e))| {
                 let n = v.len();
-                push_starts(h, s as usize, e as usize, m, 0, &mut v);
+                push_starts(simd, h, s as usize, e as usize, m, 0, &mut v);
                 if r == 0 {
                     k0 = v.len();
                     return k0 > 1 && total + k0 - 1 <= MAX_COLS;
@@ -516,6 +491,12 @@ fn refine(tk: Tokens<'_>) -> Tokens<'_> {
 /// Tries digit/alpha/punct runs, then digit/non-digit, then alnum/delimiter (UUIDs, hex IDs),
 /// then fields of one delimiter byte (fields whose shape varies, e.g. `0.93` vs `0`).
 fn tokenize<'a>(headers: &'a [u8], lens: &[u64]) -> Option<Tokens<'a>> {
+    // the CPU's best vector level (detected once and cached), for the byte scans
+    dispatch!(Level::new(), simd => tokenize_with(simd, headers, lens))
+}
+
+#[inline(always)]
+fn tokenize_with<'a, S: Simd>(simd: S, headers: &'a [u8], lens: &[u64]) -> Option<Tokens<'a>> {
     // ponytail: u32 offsets; a multi-GiB header block just falls back to zstd
     u32::try_from(headers.len()).ok()?;
     let delim = delimiter(headers.get(..*lens.first()? as usize)?);
@@ -533,6 +514,7 @@ fn tokenize<'a>(headers: &'a [u8], lens: &[u64]) -> Option<Tokens<'a>> {
             let name = headers.get(off..off + len as usize)?;
             let row0 = starts.len();
             push_starts(
+                simd,
                 headers,
                 off,
                 off + name.len(),
@@ -590,7 +572,7 @@ fn tokenize<'a>(headers: &'a [u8], lens: &[u64]) -> Option<Tokens<'a>> {
                 })
                 .collect();
             let tk = Tokens { headers, cols };
-            return Some(if mode == 3 { refine(tk) } else { tk });
+            return Some(if mode == 3 { refine(simd, tk) } else { tk });
         }
     }
     None
@@ -1878,17 +1860,17 @@ mod tests {
     fn class_bits_match_scalar() {
         // every byte value at every alignment, through the SIMD path and the buffer end
         let all: Vec<u8> = (0..=255u8).chain(0..=255u8).collect();
-        for p in 0..all.len() {
+        dispatch!(Level::new(), simd => for p in 0..all.len() {
             let len = (all.len() - p).min(64);
-            let (d, a) = class_bits(&all, p, len);
+            let (d, a) = class_bits(simd, &all, p, len);
             for (i, &b) in all[p..p + len].iter().enumerate() {
                 assert_eq!(d >> i & 1 == 1, b.is_ascii_digit(), "{b}");
                 assert_eq!(a >> i & 1 == 1, b.is_ascii_alphabetic(), "{b}");
                 for x in [b':', b'_', 0xff] {
-                    assert_eq!(eq_bits(&all, p, len, x) >> i & 1 == 1, b == x, "{b} {x}");
+                    assert_eq!(eq_bits(simd, &all, p, len, x) >> i & 1 == 1, b == x, "{b} {x}");
                 }
             }
-        }
+        });
     }
 
     #[test]
