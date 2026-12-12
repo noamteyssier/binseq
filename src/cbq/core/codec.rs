@@ -312,7 +312,7 @@ pub(crate) fn encode_into(
 }
 
 /// Appends `data` to `dst` as one phrase-codec buffer coded with `mode`, or stored if it
-/// does not shrink. Returns the codec and the method used ([`Mode::Phrase`] or
+/// does not shrink or is over the codec's 4 GiB limit. Returns the codec and the method used ([`Mode::Phrase`] or
 /// [`Mode::Trie`]; `None` when stored).
 ///
 /// [`Mode::Phrase`]: phrase_codec::Mode::Phrase
@@ -322,6 +322,10 @@ pub(crate) fn phrase_encode_into(
     data: &[u8],
     mode: phrase_codec::Mode,
 ) -> (Codec, Option<phrase_codec::Mode>) {
+    if u32::try_from(data.len()).is_err() {
+        dst.extend_from_slice(data); // `encode_with` would panic
+        return (Codec::Stored, None);
+    }
     let start = dst.len();
     let opts = phrase_codec::Options {
         mode,
