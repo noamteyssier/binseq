@@ -860,7 +860,13 @@ impl ColumnarBlock {
             if Self::column_codec(Attribute::Quality, &col)? == Codec::Phrase {
                 let src = Self::column_bytes(bytes, Attribute::Quality, &col)?;
                 let decoder = self.phrase.0.get_or_insert_with(Box::default);
-                codec::phrase_decode_into(src, &mut self.qual, self.nuclen, decoder)?;
+                codec::phrase_decode_into(
+                    Attribute::Quality,
+                    src,
+                    &mut self.qual,
+                    self.nuclen,
+                    decoder,
+                )?;
             } else {
                 resize_uninit(&mut self.qual, self.nuclen);
                 Self::decode_column(bytes, Attribute::Quality, &col, &mut self.qual, dctx)?;

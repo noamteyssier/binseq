@@ -152,14 +152,18 @@ pub enum Codec {
     Stored = 0,
     /// One or more concatenated zstd frames.
     Zstd = 1,
-    /// One self-describing [`phrase_codec`] buffer (phrase or trie method). `Quality` only.
+    /// One self-describing [`phrase_codec`] buffer (phrase or trie method). `Quality` only
+    /// as a column; also a stream codec inside [`TagCols`](Self::TagCols).
     Phrase = 2,
     /// Names split into typed columns, each coded on its own (see `header_codec`).
     /// Stands in for the whole `Headers` raw layout: the lengths are implied by the
-    /// tokens. `Headers` only.
+    /// tokens. `Headers` only as a column; also a stream codec for string tags inside
+    /// [`TagCols`](Self::TagCols).
     NameTok = 3,
     /// Tags split CRAM-style into one stream per tag key and type, plus each record's
-    /// list of tags (see `tag_codec`). Stands in for the whole `Tags` raw layout. `Tags` only.
+    /// list of tags (see `tag_codec` and `docs/cbq-tags.md`). Each stream is coded with
+    /// `Stored`, `Zstd`, `Phrase` or `NameTok`. Stands in for the whole `Tags` raw layout.
+    /// `Tags` only.
     TagCols = 4,
 }
 
@@ -346,13 +350,14 @@ pub(crate) fn phrase_encode_into(
 /// Decodes the phrase-codec buffer `src` into `dst`, replacing its contents with exactly
 /// `expected` bytes. The declared length is checked before anything is allocated.
 pub(crate) fn phrase_decode_into(
+    attribute: Attribute,
     src: &[u8],
     dst: &mut Vec<u8>,
     expected: usize,
     decoder: &mut phrase_codec::Decoder,
 ) -> Result<()> {
     let mismatch = |found: usize| CbqError::ColumnLengthMismatch {
-        attribute: Attribute::Quality,
+        attribute,
         expected: expected as u64,
         found: found as u64,
     };
@@ -475,7 +480,14 @@ mod tests {
 
         let mut dec = Vec::new();
         let mut decoder = phrase_codec::Decoder::default();
-        phrase_decode_into(expected, &mut dec, INPUT.len(), &mut decoder).unwrap();
+        phrase_decode_into(
+            Attribute::Quality,
+            expected,
+            &mut dec,
+            INPUT.len(),
+            &mut decoder,
+        )
+        .unwrap();
         assert_eq!(dec, INPUT);
     }
 
