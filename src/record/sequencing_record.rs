@@ -162,8 +162,8 @@ impl<'a> SequencingRecord<'a> {
     }
 
     /// Sets the tags: SAM/BAM aux bytes, e.g. from [`TagBuf`](crate::TagBuf) or copied
-    /// from a BAM record. Checked when a CBQ writer takes the record; other formats
-    /// ignore them.
+    /// from a BAM record. Checked when a CBQ writer takes the record; BQ and VBQ
+    /// writers reject a record with tags.
     #[inline]
     #[must_use]
     pub fn tags(mut self, tags: &'a [u8]) -> Self {
