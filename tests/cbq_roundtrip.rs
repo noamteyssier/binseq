@@ -25,7 +25,7 @@ use binseq::cbq::{
     MmapReader, PhraseMethod, Reader,
 };
 use binseq::{
-    BinseqRecord, ParallelProcessor, ParallelReader, SequencingRecord, SequencingSegment,
+    BinseqRecord, ParallelProcessor, ParallelReader, SequencingRecord, SequencingSegment, TagBuf,
 };
 
 // ---------------------------------------------------------------- rng
@@ -126,7 +126,7 @@ fn write_with(cfg: &Cfg, recs: &[Rec], rng: &mut Rng) -> binseq::Result<Vec<u8>>
         // sample a prefix and settle the codecs first
         for r in recs {
             let (segs, flag) = record_of(r);
-            if !w.push_sample(SequencingRecord::from_segments(&segs, flag))? {
+            if !w.push_sample(SequencingRecord::from_segments(&segs, flag).tags(&r.tags))? {
                 break;
             }
         }
@@ -134,7 +134,7 @@ fn write_with(cfg: &Cfg, recs: &[Rec], rng: &mut Rng) -> binseq::Result<Vec<u8>>
     }
     for r in recs {
         let (segs, flag) = record_of(r);
-        let rec = SequencingRecord::from_segments(&segs, flag);
+        let rec = SequencingRecord::from_segments(&segs, flag).tags(&r.tags);
         w.push(rec)?;
         if cfg.flush_pct > 0 && rng.chance(cfg.flush_pct) {
             w.flush()?;
@@ -194,7 +194,7 @@ fn from_record<R: BinseqRecord>(cfg: &Cfg, r: &R) -> Rec {
             })
             .collect(),
         flag: r.flag(),
-        tags: Vec::new(),
+        tags: r.tags().as_bytes().to_vec(),
     }
 }
 
@@ -292,6 +292,7 @@ fn roundtrip(cfg: &Cfg, recs: &[Rec], seed: u64) -> Result<(), String> {
         Attribute::Quality,
         Attribute::Headers,
         Attribute::Flags,
+        Attribute::Tags,
     ] {
         let got = read_stream(cfg, &bytes, Some(AttributeSet::new(&[attr])))
             .map_err(|e| format!("selective {attr} read failed: {e}"))?;
@@ -308,6 +309,7 @@ fn roundtrip(cfg: &Cfg, recs: &[Rec], seed: u64) -> Result<(), String> {
                     .zip(&g.segs)
                     .all(|(a, b)| a.header == b.header),
                 Attribute::Flags => w.flag == g.flag,
+                Attribute::Tags => w.tags == g.tags,
                 _ => true,
             };
             if !ok {
@@ -387,18 +389,191 @@ fn gen_name(rng: &mut Rng, idx: usize, shape: usize) -> Vec<u8> {
     }
 }
 
+const TYPES: &[u8] = b"AcCsSiIfZHB";
+
+/// Raw aux entry of type `ty` (array subtype random) with a random value.
+fn raw_tag(rng: &mut Rng, key: [u8; 2], ty: u8, out: &mut Vec<u8>) {
+    out.extend_from_slice(&key);
+    out.push(ty);
+    let int = |rng: &mut Rng| -> u64 {
+        match rng.below(4) {
+            0 => 0,
+            1 => rng.below(100) as u64,
+            2 => (-(rng.below(100) as i64)) as u64,
+            _ => rng.next(),
+        }
+    };
+    match ty {
+        b'A' => out.push(if rng.chance(10) {
+            rng.next() as u8
+        } else {
+            *rng.pick(b"ACGT!~")
+        }),
+        b'c' | b'C' => out.push(int(rng) as u8),
+        b's' | b'S' => out.extend_from_slice(&(int(rng) as u16).to_le_bytes()),
+        b'i' | b'I' => out.extend_from_slice(&(int(rng) as u32).to_le_bytes()),
+        b'f' => out.extend_from_slice(&(rng.next() as u32).to_le_bytes()),
+        b'Z' => {
+            let s: Vec<u8> = match rng.below(5) {
+                0 => Vec::new(),
+                1 => (0..rng.below(20)).map(|_| *rng.pick(b"ACGT")).collect(),
+                2 => format!("CB:{}-1", rng.below(1000)).into_bytes(),
+                3 => (0..rng.below(40))
+                    .map(|_| 1 + rng.below(255) as u8)
+                    .collect(),
+                _ => (0..=rng.below(8)).map(|_| *rng.pick(b"abcxyz")).collect(),
+            };
+            out.extend_from_slice(&s);
+            out.push(0);
+        }
+        b'H' => {
+            let s: Vec<u8> = (0..2 * rng.below(8))
+                .map(|_| *rng.pick(b"0123456789ABCDEF"))
+                .collect();
+            out.extend_from_slice(&s);
+            out.push(0);
+        }
+        _ => {
+            let n = match rng.below(4) {
+                0 => 0,
+                1 => 1,
+                2 => rng.below(50),
+                _ => rng.below(3000),
+            };
+            let sub = *rng.pick(b"cCsSiIf");
+            let w = match sub {
+                b'c' | b'C' => 1,
+                b's' | b'S' => 2,
+                _ => 4,
+            };
+            out.push(sub);
+            out.extend_from_slice(&(n as u32).to_le_bytes());
+            for _ in 0..n {
+                let v = if rng.chance(50) {
+                    rng.below(5) as u64
+                } else {
+                    rng.next()
+                };
+                out.extend_from_slice(&v.to_le_bytes()[..w]);
+            }
+        }
+    }
+}
+
+fn key_of(i: usize) -> [u8; 2] {
+    let a = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let b = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    [a[(i / b.len()) % a.len()], b[i % b.len()]]
+}
+
+/// Raw aux bytes for one record.
+fn gen_tags(rng: &mut Rng, shape: usize, idx: usize, nrec: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let one = raw_tag;
+    match shape {
+        0 => {}
+        // every type, fixed keys
+        1 => {
+            for (i, &ty) in TYPES.iter().enumerate() {
+                one(rng, key_of(i), ty, &mut out);
+            }
+        }
+        // random subset of keys/types
+        2 => {
+            let mut keys: Vec<usize> = (0..20).collect();
+            for _ in 0..rng.below(6) {
+                let j = rng.below(keys.len());
+                let k = keys.swap_remove(j);
+                {
+                    let t = *rng.pick(TYPES);
+                    one(rng, key_of(k), t, &mut out);
+                };
+            }
+        }
+        // hundreds of keys per record
+        3 => {
+            for k in 0..200 + rng.below(200) {
+                {
+                    let t = *rng.pick(TYPES);
+                    one(rng, key_of(k), t, &mut out);
+                };
+            }
+        }
+        // thousands of distinct keys per block: one per record
+        4 => {
+            let t = *rng.pick(TYPES);
+            one(rng, key_of(idx % 3000), t, &mut out);
+        }
+        // same key with different types across records
+        5 => {
+            let t = *rng.pick(TYPES);
+            one(rng, *b"XX", t, &mut out);
+        }
+        // alternate tagged/untagged
+        6 => {
+            if idx.is_multiple_of(2) {
+                one(rng, *b"CB", b'Z', &mut out);
+                one(rng, *b"UB", b'Z', &mut out);
+            }
+        }
+        // only the last record has tags
+        7 => {
+            if idx + 1 == nrec {
+                one(rng, *b"NM", b'i', &mut out);
+            }
+        }
+        // name-like Z strings
+        8 => {
+            let mut b = TagBuf::new();
+            b.push_str(b"RN", format!("A00:{}:{}", idx, idx * 3).as_bytes());
+            out.extend_from_slice(b.as_bytes());
+        }
+        // empty Z strings everywhere
+        9 => {
+            let mut b = TagBuf::new();
+            b.push_str(b"EZ", b"");
+            out.extend_from_slice(b.as_bytes());
+        }
+        // letters-only Z strings (the NameTok single str column case)
+        10 => {
+            let s: Vec<u8> = (0..=rng.below(10))
+                .map(|_| *rng.pick(b"abcdefgh"))
+                .collect();
+            let mut b = TagBuf::new();
+            b.push_str(b"LT", &s);
+            out.extend_from_slice(b.as_bytes());
+        }
+        // huge B array
+        11 => {
+            let v: Vec<u8> = (0..20_000).map(|i| (i % 7) as u8).collect();
+            let mut b = TagBuf::new();
+            b.push_array(b"BA", &v);
+            out.extend_from_slice(b.as_bytes());
+        }
+        // counter ints
+        _ => {
+            let mut b = TagBuf::new();
+            b.push_int(b"CT", idx as i64);
+            b.push_int(b"NG", -(idx as i64));
+            out.extend_from_slice(b.as_bytes());
+        }
+    }
+    out
+}
+
 fn gen_recs(rng: &mut Rng, n: usize, segs: usize, extra_segs: bool) -> Vec<Rec> {
     let seq_shape = rng.below(7);
     let qual_shape = rng.below(7);
     let name_shape = rng.below(21);
+    let tag_shape = rng.below(13);
     let mixed = rng.chance(30);
     let max_len = *rng.pick(&[0usize, 1, 2, 31, 32, 33, 150, 1000]);
     (0..n)
         .map(|i| {
-            let (ss, qs, ns) = if mixed {
-                (rng.below(7), rng.below(7), rng.below(21))
+            let (ss, qs, ns, ts) = if mixed {
+                (rng.below(7), rng.below(7), rng.below(21), rng.below(13))
             } else {
-                (seq_shape, qual_shape, name_shape)
+                (seq_shape, qual_shape, name_shape, tag_shape)
             };
             let nsegs = segs + if extra_segs { rng.below(3) } else { 0 };
             let segs = (0..nsegs)
@@ -418,7 +593,7 @@ fn gen_recs(rng: &mut Rng, n: usize, segs: usize, extra_segs: bool) -> Vec<Rec> 
             Rec {
                 segs,
                 flag: Some(rng.next() >> rng.below(64)),
-                tags: Vec::new(),
+                tags: gen_tags(rng, ts, i, n),
             }
         })
         .collect()
@@ -441,6 +616,12 @@ fn random_policies(rng: &mut Rng) -> Vec<(Attribute, CodecPolicy)> {
                 CodecPolicy::Fixed(Codec::Stored),
                 CodecPolicy::Fixed(Codec::Zstd),
                 CodecPolicy::Fixed(Codec::NameTok),
+            ],
+            Attribute::Tags => vec![
+                CodecPolicy::Auto,
+                CodecPolicy::Fixed(Codec::Stored),
+                CodecPolicy::Fixed(Codec::Zstd),
+                CodecPolicy::Fixed(Codec::TagCols),
             ],
             _ => vec![
                 CodecPolicy::Auto,
@@ -738,6 +919,46 @@ fn names_edge_cases_every_header_policy() {
 }
 
 #[test]
+#[ignore = "slow in debug builds; run with --release --include-ignored"]
+fn tags_edge_cases_every_tag_policy() {
+    let tag_policies = [
+        CodecPolicy::Auto,
+        CodecPolicy::Fixed(Codec::Stored),
+        CodecPolicy::Fixed(Codec::Zstd),
+        CodecPolicy::Fixed(Codec::TagCols),
+    ];
+    let mut failures = Vec::new();
+    for shape in 0..13 {
+        for &p in &tag_policies {
+            for n in [1usize, 2, 50, 3000] {
+                let mut rng = Rng(shape as u64 * 1000 + n as u64);
+                let mut cfg = Cfg::new(1);
+                cfg.block_size = 64 << 20;
+                cfg.policies = vec![(Attribute::Tags, p)];
+                let recs: Vec<Rec> = (0..n)
+                    .map(|i| Rec {
+                        segs: vec![Seg {
+                            seq: b"AC".to_vec(),
+                            qual: b"II".to_vec(),
+                            header: b"x".to_vec(),
+                        }],
+                        flag: Some(0),
+                        tags: gen_tags(&mut rng, shape, i, n),
+                    })
+                    .collect();
+                if let Err(e) = roundtrip(&cfg, &recs, 0) {
+                    failures.push(format!(
+                        "shape {shape} policy {p:?} n {n}: {}",
+                        &e[..e.len().min(400)]
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
 fn many_segments() {
     for segs in [3u8, 8, 9, 255] {
         let mut cfg = Cfg::new(segs);
@@ -891,12 +1112,10 @@ fn ingest_random_interleavings() {
         let recs = gen_recs(&mut rng, n, cfg.segments as usize, false);
         if recs.iter().any(|r| {
             let (segs, flag) = record_of(r);
-            SequencingRecord::from_segments(&segs, flag).configured_size_cbq(
-                cfg.segments as usize,
-                cfg.flags,
-                cfg.headers,
-                cfg.qualities,
-            ) + 8
+            SequencingRecord::from_segments(&segs, flag)
+                .tags(&r.tags)
+                .configured_size_cbq(cfg.segments as usize, cfg.flags, cfg.headers, cfg.qualities)
+                + 8
                 > cfg.block_size
         }) {
             continue;
@@ -911,7 +1130,7 @@ fn ingest_random_interleavings() {
             let mut order: Vec<usize> = Vec::new();
             for (i, r) in recs.iter().enumerate() {
                 let (segs, flag) = record_of(r);
-                let rec = SequencingRecord::from_segments(&segs, flag);
+                let rec = SequencingRecord::from_segments(&segs, flag).tags(&r.tags);
                 let who = rng.below(4);
                 if who == 3 {
                     main.push(rec).map_err(|e| e.to_string())?;
@@ -1380,8 +1599,22 @@ fn name_grammar_roundtrips() {
             Attribute::Headers,
             *rng.pick(&[CodecPolicy::Auto, CodecPolicy::Fixed(Codec::NameTok)]),
         )];
-        {
-            let (c, rs) = (&cfg, &recs);
+        // also route the same strings through a Z tag (TagCols NameTok stream)
+        let mut cfg_tags = cfg.clone();
+        cfg_tags.headers = false;
+        let tag_recs: Vec<Rec> = recs
+            .iter()
+            .map(|r| {
+                let mut t = b"RNZ".to_vec();
+                t.extend(r.segs[0].header.iter().copied().filter(|&b| b != 0));
+                t.push(0);
+                Rec {
+                    tags: t,
+                    ..r.clone()
+                }
+            })
+            .collect();
+        for (c, rs) in [(&cfg, &recs), (&cfg_tags, &tag_recs)] {
             let res = std::panic::catch_unwind(|| roundtrip(c, rs, 0));
             match res {
                 Ok(Ok(())) => {}
@@ -1473,7 +1706,7 @@ fn midstream_policy_and_level_changes() {
                 ColumnarBlockWriter::new(Vec::new(), cfg.header()).map_err(|e| e.to_string())?;
             for r in &recs {
                 let (segs, flag) = record_of(r);
-                w.push(SequencingRecord::from_segments(&segs, flag))
+                w.push(SequencingRecord::from_segments(&segs, flag).tags(&r.tags))
                     .map_err(|e| e.to_string())?;
                 if rng.chance(3) {
                     w.flush().map_err(|e| e.to_string())?;
