@@ -158,6 +158,9 @@ impl<R: io::Read> Reader<R> {
             self.current = None;
             return Ok(None);
         };
+        // a block that fails to decode leaves no current block, so `next_record` moves on
+        // to the next one instead of reading a half-decoded block
+        self.current = None;
         self.block
             .decompress_from_bytes(&self.zbuf, header, &mut self.dctx)?;
         self.current = Some((header, range));

@@ -1351,6 +1351,10 @@ pub(crate) fn decode(
 }
 
 /// Parses the `ncols` column bodies of a payload; each has `m` values per lane.
+///
+/// Every column writes at least some bytes of output (a number at least a digit per row, a
+/// string its tokens, ...), charged against `max_bytes` before the column is decoded, so a
+/// payload of many columns cannot allocate far more than the names it claims to hold.
 fn decode_cols(
     cur: &mut Cur,
     ncols: usize,
@@ -1360,6 +1364,12 @@ fn decode_cols(
     dctx: &mut zstd_safe::DCtx,
 ) -> Result<Vec<(u8, Col)>> {
     let mut cols: Vec<(u8, Col)> = Vec::with_capacity(ncols);
+    let mut charges: Vec<usize> = Vec::with_capacity(ncols);
+    let mut budget = max_bytes;
+    let charge = |budget: &mut usize, n: usize| -> Result<()> {
+        *budget = budget.checked_sub(n).ok_or_else(bad)?;
+        Ok(())
+    };
     for i in 0..ncols {
         let tag = cur.u8()?;
         let (kind, lane) = (tag & 0x0f, tag >> 4);
@@ -1368,23 +1378,35 @@ fn decode_cols(
         }
         let len = cur.len()?;
         let body = cur.take(len)?;
+        let before = budget;
         let col = match kind {
-            K_CONST => Col::Const(body.to_vec()),
+            K_CONST => {
+                charge(&mut budget, body.len().saturating_mul(m))?;
+                Col::Const(body.to_vec())
+            }
             K_DUP => {
                 let j = Cur(body).len()?;
                 if j >= i {
                     return Err(bad());
                 }
+                charge(&mut budget, charges[j])?;
                 Col::Dup(match cols[j].1 {
                     Col::Dup(k) => k,
                     _ => j,
                 })
             }
             K_NUM => {
+                charge(&mut budget, m)?; // at least one digit per row
                 let (v, w) = decode_num(body, m, dctx)?;
                 Col::Num(v, usize::from(w))
             }
-            K_PACK => unpack_str(body, m, max_bytes, dctx)?,
+            K_PACK => {
+                let col = unpack_str(body, m, budget, dctx)?;
+                if let Col::Fixed(_, w) = col {
+                    charge(&mut budget, m * w)?;
+                }
+                col
+            }
             K_STR => {
                 let mut b = Cur(body);
                 // frame length comes first, then the raw length after it
@@ -1392,9 +1414,10 @@ fn decode_cols(
                 let z = b.take(zlen)?;
                 let raw_len = b.len()?;
                 // m tokens are separated by m - 1 NULs, which `max_bytes` does not count
-                if raw_len > max_bytes.saturating_add(m) || raw_len + 1 < m {
+                if raw_len + 1 < m {
                     return Err(bad());
                 }
+                charge(&mut budget, raw_len + 1 - m)?;
                 let raw = unzstd(dctx, z, raw_len)?;
                 let mut offs = Vec::with_capacity(m + 1);
                 offs.push(0usize);
@@ -1412,6 +1435,7 @@ fn decode_cols(
             }
             _ => return Err(bad()),
         };
+        charges.push(before - budget);
         cols.push((lane, col));
     }
     Ok(cols)
@@ -1558,6 +1582,24 @@ mod tests {
 
     /// Names that are one string token each: the string column holds the names and a
     /// NUL between each, more than the names' own bytes the decoder is bounded by.
+    /// Many cheap columns share one budget: 512 zero-width numeric columns over 1000 rows
+    /// claim at least 512 KB of names, far past a 9 KB bound, so they are refused before
+    /// any is decoded (each alone fits the bound).
+    #[test]
+    fn columns_share_one_budget() {
+        let (m, ncols) = (1000, 512);
+        let mut payload = Vec::new();
+        for _ in 0..ncols {
+            payload.push(K_NUM);
+            put_varint(&mut payload, 4);
+            payload.extend_from_slice(&[0, 0, 0, 0]); // width 0, bitpack, lo 0, 0 bits
+        }
+        let mut dctx = zstd_safe::DCtx::create();
+        let mut decode = |ncols| decode_cols(&mut Cur(&payload), ncols, m, 1, 9 * m, &mut dctx);
+        assert!(decode(8).is_ok());
+        assert!(decode(ncols).is_err());
+    }
+
     #[test]
     fn single_string_column_within_bound() {
         for names in [

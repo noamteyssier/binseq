@@ -179,7 +179,8 @@ impl ParallelReader for BinseqReader {
 
 /// Validate that a record range is well-formed and within the file's bounds
 pub(crate) fn validate_range(total_records: usize, range: &Range<usize>) -> Result<()> {
-    if range.start >= total_records {
+    // an empty range is valid, including `0..0` in a file without records
+    if range.start > total_records {
         Err(ReadError::OutOfRange {
             requested_index: range.start,
             max_index: total_records,

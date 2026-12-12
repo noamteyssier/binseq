@@ -75,6 +75,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `process_parallel` and `process_parallel_range(.., 0..0)` failed with `OutOfRange` on a file with no records (any format); an empty range is now valid.
 - A BQ writer with flags wrote the flag of a record its policy then skipped (by default, any record with an `N`), shifting every later record in the file.
 - A single-end VBQ writer given a paired record wrote the mate's length, qualities and header (but not its sequence), so the file could not be read back.
 - CBQ readers accepted a file header with version 0, skipping the version 2 checks; it is now `UnsupportedFileVersion`. (Found by fuzzing: such a header could claim a metadata section of up to 4 GiB.)
