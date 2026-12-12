@@ -1414,10 +1414,8 @@ fn decode_cols(
                 let z = b.take(zlen)?;
                 let raw_len = b.len()?;
                 // m tokens are separated by m - 1 NULs, which `max_bytes` does not count
-                if raw_len + 1 < m {
-                    return Err(bad());
-                }
-                charge(&mut budget, raw_len + 1 - m)?;
+                let text = raw_len.checked_add(1).and_then(|l| l.checked_sub(m));
+                charge(&mut budget, text.ok_or_else(bad)?)?;
                 let raw = unzstd(dctx, z, raw_len)?;
                 let mut offs = Vec::with_capacity(m + 1);
                 offs.push(0usize);
@@ -1695,13 +1693,15 @@ mod tests {
         let mut run = |payload: &[u8], n: usize, max: usize| {
             decode(payload, n, max, &mut dctx, &mut Vec::new(), &mut Vec::new())
         };
-        // one str column claiming a 2 GiB raw string behind an empty frame
-        let mut body = vec![0u8]; // zlen = 0
-        put_varint(&mut body, 1 << 31);
-        let mut payload = vec![1, 1, K_STR]; // stride 1, one column
-        put_varint(&mut payload, body.len() as u64);
-        payload.extend(&body);
-        assert!(run(&payload, 2, 1 << 20).is_err());
+        // one str column claiming a 2 GiB (or overflowing) raw string behind an empty frame
+        for raw_len in [1 << 31, u64::MAX] {
+            let mut body = vec![0u8]; // zlen = 0
+            put_varint(&mut body, raw_len);
+            let mut payload = vec![1, 1, K_STR]; // stride 1, one column
+            put_varint(&mut payload, body.len() as u64);
+            payload.extend(&body);
+            assert!(run(&payload, 2, 1 << 20).is_err());
+        }
         // a const column repeated over many rows would exceed the byte cap
         let payload = [
             1, 1, K_CONST, 8, b'a', b'a', b'a', b'a', b'a', b'a', b'a', b'a',
