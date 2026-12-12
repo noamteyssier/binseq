@@ -1253,6 +1253,20 @@ pub(crate) fn decode(
     headers: &mut Vec<u8>,
     lens: &mut Vec<u64>,
 ) -> Result<()> {
+    decode_with(payload, n, max_bytes, false, dctx, headers, lens)
+}
+
+/// [`decode`], each name followed by a NUL (counted in its length and by `max_bytes`) if
+/// `nul`.
+pub(crate) fn decode_with(
+    payload: &[u8],
+    n: usize,
+    max_bytes: usize,
+    nul: bool,
+    dctx: &mut zstd_safe::DCtx,
+    headers: &mut Vec<u8>,
+    lens: &mut Vec<u64>,
+) -> Result<()> {
     let mut cur = Cur(payload);
     let stride = usize::from(cur.u8()?);
     let ncols = cur.len()?;
@@ -1302,7 +1316,7 @@ pub(crate) fn decode(
         .collect();
     let bounds: Vec<usize> = lists
         .iter()
-        .map(|l| l.iter().map(|o| o.max_len()).sum())
+        .map(|l| l.iter().map(|o| o.max_len()).sum::<usize>() + usize::from(nul))
         .collect();
     let start = headers.len();
     // 8 bytes of slack past every row bound for `write_num`'s whole-word writes
@@ -1339,6 +1353,10 @@ pub(crate) fn decode(
                         pos += w;
                     }
                 }
+            }
+            if nul {
+                out[pos] = 0;
+                pos += 1;
             }
             if pos - start > max_bytes {
                 return Err(bad());

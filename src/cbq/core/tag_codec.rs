@@ -30,10 +30,12 @@
 
 use std::collections::HashMap;
 
+use fearless_simd::{Level, dispatch, prelude::*, u8x64};
 use zstd::zstd_safe;
 
 use super::codec::{self, Attribute, Codec};
 use super::header_codec::{self, put_varint};
+use super::utils::resize_uninit;
 use crate::error::CbqError;
 use crate::record::{split_tag, tag_fixed_size};
 use crate::{Error, Result};
@@ -378,9 +380,6 @@ impl<'a> Cursor<'a> {
     fn u8(&mut self) -> Result<u8> {
         Ok(self.take(1)?[0])
     }
-    fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-    }
     /// An unsigned LEB128 varint in its shortest form, as a `usize`.
     fn varint(&mut self) -> Result<usize> {
         let bad = || malformed("bad varint in tag column");
@@ -400,8 +399,12 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Decodes the next stream of `c`, holding `n` values of `kind`, into exactly `raw_len`
-/// bytes (checked by the caller against what the block can hold).
+/// Bytes readable past the end of a decoded stream, and writable past the end of the
+/// rebuilt tags, so short values are copied with one fixed-size move.
+const PAD: usize = 32;
+
+/// Decodes the next stream of `c`, holding `n` values of `kind` in at most `max_len` bytes.
+/// Returns its bytes followed by [`PAD`] zeros.
 fn read_stream(
     c: &mut Cursor,
     kind: Kind,
@@ -418,8 +421,8 @@ fn read_stream(
     let src = c.take(z_len)?;
     let len_ok = match kind.width() {
         Some(w) => n.checked_mul(w) == Some(raw_len),
-        // every string has its NUL; every array its count
-        None => raw_len >= n * if kind == Kind::Str { 1 } else { 4 } || kind == Kind::Bytes,
+        // every string has its NUL; `Values::split` checks the rest
+        None => raw_len >= n || kind == Kind::Bytes,
     };
     if !len_ok || raw_len > max_len {
         return Err(bad_len());
@@ -430,17 +433,20 @@ fn read_stream(
         DELTA_PLANES => matches!(kind, Kind::Int(_)),
         _ => false,
     };
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(raw_len + PAD);
     match codec {
         Some(codec @ (Codec::Stored | Codec::Zstd)) if transform_ok => {
-            out.resize(raw_len, 0);
+            // Safety (see `resize_uninit`): `decode_into` writes all of it or fails
+            resize_uninit(&mut out, raw_len);
             codec::decode_into(Attribute::Tags, codec, src, &mut out, dctx)?;
             if let (Some(w), true) = (kind.width(), transform != PLAIN) {
-                let planes = std::mem::replace(&mut out, vec![0; raw_len]);
-                from_planes(&planes, w, &mut out);
+                let mut values = Vec::with_capacity(raw_len + PAD);
+                values.resize(raw_len, 0);
+                from_planes(&out, w, &mut values);
                 if transform == DELTA_PLANES {
-                    delta(&mut out, w, true);
+                    delta(&mut values, w, true);
                 }
+                out = values;
             }
         }
         Some(Codec::Phrase) if transform == PLAIN && kind.width().is_none() => {
@@ -448,27 +454,128 @@ fn read_stream(
             codec::phrase_decode_into(Attribute::Tags, src, &mut out, raw_len, decoder)?;
         }
         Some(Codec::NameTok) if transform == PLAIN && kind == Kind::Str && n > 0 => {
-            let (mut names, mut lens) = (Vec::new(), Vec::new());
-            let names_len = raw_len - n;
-            header_codec::decode(src, n, names_len.max(n), dctx, &mut names, &mut lens)?;
-            if names.len() != names_len {
+            // a NUL inside a name makes one string too many, which `Values::split` rejects
+            header_codec::decode_with(src, n, raw_len, true, dctx, &mut out, &mut Vec::new())?;
+            if out.len() != raw_len {
                 return Err(bad_len());
-            }
-            out.reserve(raw_len);
-            let mut rest = names.as_slice();
-            for len in lens {
-                let (s, tail) = rest.split_at(len as usize);
-                if s.contains(&0) {
-                    return Err(malformed("NUL in tag string"));
-                }
-                out.extend_from_slice(s);
-                out.push(0);
-                rest = tail;
             }
         }
         _ => return Err(malformed("bad tag stream codec")),
     }
+    out.resize(raw_len + PAD, 0);
     Ok(out)
+}
+
+/// The length of each NUL-terminated string (its NUL included) of `data`, which must hold
+/// exactly `n`.
+fn string_lens(data: &[u8], n: usize) -> Result<Vec<usize>> {
+    let mut lens = Vec::with_capacity(n);
+    let mut start = 0;
+    dispatch!(Level::new(), simd => {
+        for (i, chunk) in data.chunks(64).enumerate() {
+            let mut buf = [1u8; 64]; // a short last chunk is padded with non-NULs
+            let block = chunk.first_chunk::<64>().unwrap_or_else(|| {
+                buf[..chunk.len()].copy_from_slice(chunk);
+                &buf
+            });
+            let mut nuls = u8x64::from_slice(simd, block)
+                .simd_eq(u8x64::splat(simd, 0))
+                .to_bitmask();
+            while nuls != 0 {
+                let end = i * 64 + nuls.trailing_zeros() as usize + 1;
+                lens.push(end - start);
+                start = end;
+                nuls &= nuls - 1;
+            }
+        }
+    });
+    if lens.len() != n || start != data.len() {
+        return Err(malformed("tag strings do not match their count"));
+    }
+    Ok(lens)
+}
+
+/// The length of each array (its count included) of `data`, which must hold exactly `n`
+/// arrays of elements of size `elem`.
+fn array_lens(data: &[u8], n: usize, elem: usize) -> Result<Vec<usize>> {
+    let bad = || malformed("bad tag array");
+    let mut lens = Vec::with_capacity(n.min(data.len() / 4));
+    let mut rest = data;
+    for _ in 0..n {
+        let count = u32::from_le_bytes(*rest.first_chunk().ok_or_else(bad)?) as usize;
+        let len = count
+            .checked_mul(elem)
+            .and_then(|n| n.checked_add(4))
+            .ok_or_else(bad)?;
+        rest = rest.get(len..).ok_or_else(bad)?;
+        lens.push(len);
+    }
+    if rest.is_empty() {
+        Ok(lens)
+    } else {
+        Err(bad())
+    }
+}
+
+/// A decoded series, split into values and read front to back.
+struct Values {
+    /// key, type and subtype, of which `head_len` bytes precede each value in a record
+    head: [u8; 4],
+    head_len: usize,
+    /// the values, then [`PAD`] zeros
+    data: Vec<u8>,
+    pos: usize,
+    /// the size of every value if the type fixes it, else of each value in `lens`
+    width: usize,
+    lens: std::vec::IntoIter<usize>,
+}
+
+impl Values {
+    /// Checks that `data` (with its [`PAD`]) is exactly `n` values of the series `head`.
+    fn split(head: [u8; 4], data: Vec<u8>, n: usize) -> Result<Self> {
+        let [_, _, ty, sub] = head;
+        let raw = &data[..data.len() - PAD];
+        let (width, lens) = match ty {
+            b'Z' | b'H' => (0, string_lens(raw, n)?),
+            b'B' => (0, array_lens(raw, n, tag_fixed_size(sub).unwrap_or(1))?),
+            _ => {
+                let width = tag_fixed_size(ty).unwrap_or(1);
+                if n.checked_mul(width) != Some(raw.len()) {
+                    return Err(malformed("bad tag stream length"));
+                }
+                (width, Vec::new())
+            }
+        };
+        Ok(Self {
+            head,
+            head_len: if ty == b'B' { 4 } else { 3 },
+            data,
+            pos: 0,
+            width,
+            lens: lens.into_iter(),
+        })
+    }
+
+    /// Writes the next tag (head and value) at `out[p..]`, returning its end. May write up
+    /// to [`PAD`] bytes past it.
+    #[inline]
+    fn put_next(&mut self, out: &mut [u8], p: usize) -> usize {
+        let len = if self.width == 0 {
+            self.lens.next().unwrap_or(0)
+        } else {
+            self.width
+        };
+        out[p..p + 4].copy_from_slice(&self.head);
+        let p = p + self.head_len;
+        let src = &self.data[self.pos..];
+        if len <= PAD {
+            out[p..p + PAD].copy_from_slice(&src[..PAD]);
+        } else {
+            out[p..p + len].copy_from_slice(&src[..len]);
+        }
+        self.pos += len;
+        p + len
+    }
 }
 
 /// A series id (key, type, subtype) per series, and the series ids of each tag line.
@@ -540,7 +647,8 @@ pub(crate) fn decode(
         vec![0; n_records]
     } else {
         let raw = read_stream(&mut c, Kind::Int(4), n_records, n_records * 4, dctx, phrase)?;
-        raw.as_chunks::<4>()
+        raw[..n_records * 4]
+            .as_chunks::<4>()
             .0
             .iter()
             .map(|id| u32::from_le_bytes(*id))
@@ -548,65 +656,49 @@ pub(crate) fn decode(
     };
     let mut counts = vec![0usize; n_series];
     for &id in &line_ids {
-        for &s in lines.get(id as usize).ok_or(malformed("bad tag line id"))? {
+        for &s in lines
+            .get(id as usize)
+            .ok_or_else(|| malformed("bad tag line id"))?
+        {
             counts[s] += 1;
         }
     }
-    // a series holds a subset of the output bytes
+    // each series holds a subset of the output bytes, and all of them exactly fill it
     let mut budget = tags_len;
     let mut values = Vec::with_capacity(n_series);
     for (id4, &n) in series.iter().zip(&counts) {
-        let v = read_stream(&mut c, Kind::of(id4[2]), n, budget, dctx, phrase)?;
-        budget -= v.len();
+        let data = read_stream(&mut c, Kind::of(id4[2]), n, budget, dctx, phrase)?;
+        let v = Values::split(*id4, data, n)?;
+        budget = n
+            .checked_mul(v.head_len)
+            .and_then(|heads| budget.checked_sub(heads + v.data.len() - PAD))
+            .ok_or_else(|| malformed("tags exceed their column"))?;
         values.push(v);
+    }
+    if budget != 0 {
+        return Err(malformed("tag streams do not match their column"));
     }
     if !c.0.is_empty() {
         return Err(malformed("trailing bytes in tag column"));
     }
 
-    // rebuild each record from its line
-    let mut cursors: Vec<Cursor> = values.iter().map(|v| Cursor(v)).collect();
-    let start = tags.len();
-    tags.reserve(tags_len);
+    // Rebuild each record from its line. The checks so far make every record well formed
+    // (`read_tables`: keys, types, no key twice in a line; `Values::split`: the values) and
+    // the total `tags_len`, so nothing is checked again here or by the caller.
+    let mut p = tags.len();
+    let end = p + tags_len;
+    // Safety (see `resize_uninit`): the loop writes up to `end`; the rest is truncated
+    resize_uninit(tags, end + PAD);
+    lens.reserve(n_records);
     for &id in &line_ids {
-        let line = &lines[id as usize];
-        let rec_start = tags.len();
-        for &s in line {
-            let [k0, k1, ty, sub] = series[s];
-            let cur = &mut cursors[s];
-            let value = match ty {
-                b'Z' | b'H' => {
-                    let n = cur
-                        .0
-                        .iter()
-                        .position(|&b| b == 0)
-                        .ok_or(malformed("unterminated tag string"))?;
-                    cur.take(n + 1)?
-                }
-                b'B' => {
-                    let count = Cursor(cur.0).u32()? as usize;
-                    let n = count
-                        .checked_mul(tag_fixed_size(sub).unwrap_or(1))
-                        .and_then(|n| n.checked_add(4))
-                        .ok_or(malformed("bad tag array"))?;
-                    cur.take(n)?
-                }
-                _ => cur.take(tag_fixed_size(ty).unwrap_or(0))?,
-            };
-            tags.extend_from_slice(&[k0, k1, ty]);
-            if ty == b'B' {
-                tags.push(sub);
-            }
-            tags.extend_from_slice(value);
-            if tags.len() - start > tags_len {
-                return Err(malformed("tags exceed their column"));
-            }
+        let start = p;
+        for &s in &lines[id as usize] {
+            p = values[s].put_next(tags, p);
         }
-        lens.push((tags.len() - rec_start) as u64);
+        lens.push((p - start) as u64);
     }
-    if tags.len() - start != tags_len || cursors.iter().any(|c| !c.0.is_empty()) {
-        return Err(malformed("tag streams do not match their column"));
-    }
+    debug_assert_eq!(p, end);
+    tags.truncate(end);
     Ok(())
 }
 
@@ -899,6 +991,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(settled.choices.len(), n);
+    }
+
+    /// Streams are split strictly: the count and the end must both match.
+    #[test]
+    fn values_split_is_exact() {
+        let s = b"AC\0\0GT\0"; // three strings, one empty
+        assert_eq!(string_lens(s, 3).unwrap(), [3, 1, 3]);
+        assert!(string_lens(s, 2).is_err()); // a NUL too many
+        assert!(string_lens(s, 4).is_err());
+        assert!(string_lens(b"AC\0GT", 1).is_err()); // unterminated
+        assert_eq!(string_lens(b"", 0).unwrap(), [0usize; 0]);
+        // NULs at and around the 64-byte chunk edges
+        for len in [1, 62, 63, 64, 65, 127, 128, 200] {
+            let one = [vec![b'x'; len - 1], vec![0]].concat();
+            let data = one.repeat(5);
+            assert_eq!(string_lens(&data, 5).unwrap(), [len; 5]);
+            assert!(string_lens(&data[..data.len() - 1], 5).is_err());
+        }
+
+        let a = [2, 0, 0, 0, 1, 1, 2, 2, 0, 0, 0, 0]; // two `S` arrays, one empty
+        assert_eq!(array_lens(&a, 2, 2).unwrap(), [8, 4]);
+        assert!(array_lens(&a, 1, 2).is_err());
+        assert!(array_lens(&a, 3, 2).is_err());
+        assert!(array_lens(&[0xff; 4], 1, 4).is_err());
     }
 
     #[test]

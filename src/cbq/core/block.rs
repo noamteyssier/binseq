@@ -941,13 +941,14 @@ impl ColumnarBlock {
             if checked_sum(&self.l_tags) != Some(tags_len as u64) {
                 return Err(CbqError::MalformedBlock("tag lengths do not match tag bytes").into());
             }
-        }
-        // checked once here, so reading a record's tags never fails
-        let mut rest = self.tags.as_slice();
-        for &len in &self.l_tags {
-            let (rec, tail) = rest.split_at(len as usize);
-            Tags::parse(rec)?;
-            rest = tail;
+            // checked once here, so reading a record's tags never fails (`TagCols` checks
+            // its tables and streams instead)
+            let mut rest = self.tags.as_slice();
+            for &len in &self.l_tags {
+                let (rec, tail) = rest.split_at(len as usize);
+                Tags::parse(rec)?;
+                rest = tail;
+            }
         }
         Ok(())
     }
