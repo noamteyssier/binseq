@@ -491,6 +491,10 @@ fn string_lens(data: &[u8], n: usize) -> Result<Vec<usize>> {
                 start = end;
                 nuls &= nuls - 1;
             }
+            // too many already: stop before a corrupt stream of NULs grows `lens` further
+            if lens.len() > n {
+                break;
+            }
         }
     });
     if lens.len() != n || start != data.len() {
@@ -658,13 +662,18 @@ pub(crate) fn decode(
             .map(|id| u32::from_le_bytes(*id))
             .collect()
     };
-    let mut counts = vec![0usize; n_series];
+    // (counted per line first, so the work is bounded by the payload and the record count,
+    // not their product)
+    let mut uses = vec![0usize; lines.len()];
     for &id in &line_ids {
-        for &s in lines
-            .get(id as usize)
-            .ok_or_else(|| malformed("bad tag line id"))?
-        {
-            counts[s] += 1;
+        *uses
+            .get_mut(id as usize)
+            .ok_or_else(|| malformed("bad tag line id"))? += 1;
+    }
+    let mut counts = vec![0usize; n_series];
+    for (line, n) in lines.iter().zip(uses) {
+        for &s in line {
+            counts[s] += n;
         }
     }
     // each series holds a subset of the output bytes, and all of them exactly fill it
@@ -1034,6 +1043,29 @@ mod tests {
             encode(&tags, &lens, &mut settled, &mut cctx, 8, &mut later).unwrap();
             assert_eq!(later.len(), fresh.len(), "after a block of {first}");
         }
+    }
+
+    /// Corrupt payloads that claim a lot are rejected without doing a lot.
+    #[test]
+    fn oversized_claims_are_cheap() {
+        // a stream of NULs where one string is due stops at the first chunk
+        let t = std::time::Instant::now();
+        assert!(string_lens(&vec![0; 64 << 20], 1).is_err());
+        // one line of 3,224 series, used by 20 M records of no bytes
+        let mut src = Vec::new();
+        let n = 3224u64; // every key
+        put_varint(&mut src, n);
+        for k0 in (b'A'..=b'z').filter(u8::is_ascii_alphabetic) {
+            for k1 in (b'0'..=b'z').filter(u8::is_ascii_alphanumeric) {
+                src.extend_from_slice(&[k0, k1, b'C', 0]);
+            }
+        }
+        put_varint(&mut src, 1);
+        put_varint(&mut src, n);
+        (0..n).for_each(|i| put_varint(&mut src, i));
+        assert!(decode_all(&src, 0, 20_000_000).is_err());
+        // 6.4e10 steps if each record walked its line
+        assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
     }
 
     /// Streams are split strictly: the count and the end must both match.
