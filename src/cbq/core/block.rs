@@ -92,6 +92,8 @@ pub struct ColumnarBlock {
     pub(crate) policies: [CodecPolicy; Attribute::COUNT],
     /// The quality codec settled on by this writer's first block under `Auto` / `Fixed(Phrase)`
     qual_choice: Option<QualChoice>,
+    /// Each tag stream's codec, settled by the first block where it appears
+    tag_settled: tag_codec::Settled,
     /// Phrase decoder (~84 KiB), created on first use
     phrase: PhraseDecoder,
 
@@ -148,10 +150,18 @@ impl ColumnarBlock {
             .into());
         }
         self.policies[attribute as usize] = policy;
-        if attribute == Attribute::Quality {
-            self.qual_choice = None;
+        match attribute {
+            Attribute::Quality => self.qual_choice = None,
+            Attribute::Tags => self.tag_settled = tag_codec::Settled::default(),
+            _ => {}
         }
         Ok(())
+    }
+
+    /// Code as `other` does from now on: its codec policies and settled tag codings.
+    pub(crate) fn copy_policies(&mut self, other: &Self) {
+        self.policies = other.policies;
+        self.tag_settled = other.tag_settled.clone();
     }
 
     /// Decode only `attributes` (and their dependencies) from blocks read from now on;
@@ -509,7 +519,7 @@ impl ColumnarBlock {
     // ponytail: Auto never trials zstd against TagCols (zstd won in no corpus measured);
     // trial both if a tag mix appears where whole-column zstd wins.
     fn encode_tags(&mut self, cctx: &mut zstd_safe::CCtx) -> Result<Codec> {
-        let (zbuf, tags) = (&mut self.zbuf, self.tags.as_slice());
+        let (zbuf, tags, settled) = (&mut self.zbuf, self.tags.as_slice(), &mut self.tag_settled);
         let parts = [cast_slice(&self.l_tags), tags];
         let policy = self.policies[Attribute::Tags as usize];
         let min_saving = policy.min_zstd_saving();
@@ -521,7 +531,7 @@ impl ColumnarBlock {
             }
             CodecPolicy::Fixed(Codec::TagCols) | CodecPolicy::Auto => {
                 let start = zbuf.len();
-                tag_codec::encode(tags, &self.l_tags, cctx, min_saving, zbuf)?;
+                tag_codec::encode(tags, &self.l_tags, settled, cctx, min_saving, zbuf)?;
                 if zbuf.len() - start < parts[0].len() + tags.len() {
                     return Ok(Codec::TagCols);
                 }
@@ -581,9 +591,10 @@ impl ColumnarBlock {
     }
 
     /// Trials the quality codec on the records pushed so far, as a first block would, fixes
-    /// the outcome as the quality policy (an undecided `Auto` becomes zstd), and discards
-    /// the records. Writers given the settled policy code quality alike.
-    pub(crate) fn settle_quality_policy(&mut self, cctx: &mut zstd_safe::CCtx) -> Result<()> {
+    /// the outcome as the quality policy (an undecided `Auto` becomes zstd), settles the
+    /// coding of each tag stream they hold and freezes it, and discards the records.
+    /// Writers given the settled policies code alike.
+    pub(crate) fn settle_policies(&mut self, cctx: &mut zstd_safe::CCtx) -> Result<()> {
         use super::codec::PhraseMethod;
         let q = Attribute::Quality as usize;
         let trials = matches!(
@@ -608,6 +619,11 @@ impl ColumnarBlock {
                 (policy, None) => policy,
             };
         }
+        if !self.tags.is_empty() {
+            self.zbuf.clear();
+            self.encode_tags(cctx)?;
+        }
+        self.tag_settled.frozen = true;
         self.clear();
         Ok(())
     }

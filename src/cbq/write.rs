@@ -122,6 +122,15 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
         self.block.policies[attribute as usize]
     }
 
+    /// A headless writer into a new buffer that codes as this one does (zstd level, codec
+    /// policies and settled tag codings), for a worker thread of a parallel write.
+    pub(crate) fn new_headless_buffer(&self) -> Result<ColumnarBlockWriter<Vec<u8>>> {
+        let mut writer = ColumnarBlockWriter::new_headless(Vec::new(), self.header())?;
+        writer.set_compression_level(self.compression_level())?;
+        writer.block.copy_policies(&self.block);
+        Ok(writer)
+    }
+
     /// Push a record to the writer.
     ///
     /// Always returns `Ok(true)` on success: CBQ encodes N's explicitly, so records are never skipped.
@@ -164,7 +173,7 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
         if !self.sampling && self.has_records() {
             return Err(WriteError::CodecSampleAfterRecords.into());
         }
-        self.block.settle_quality_policy(&mut self.cctx)?;
+        self.block.settle_policies(&mut self.cctx)?;
         self.sampling = false;
         Ok(())
     }

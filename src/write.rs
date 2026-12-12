@@ -666,14 +666,7 @@ impl<W: Write> BinseqWriter<W> {
                     .build(Vec::new())?;
                 Ok(BinseqWriter::Vbq(inner))
             }
-            Self::Cbq(w) => {
-                let mut inner = cbq::ColumnarBlockWriter::new_headless(Vec::new(), w.header())?;
-                inner.set_compression_level(w.compression_level())?;
-                for attribute in cbq::Attribute::ALL {
-                    inner.set_codec_policy(attribute, w.codec_policy(attribute))?;
-                }
-                Ok(BinseqWriter::Cbq(Box::new(inner)))
-            }
+            Self::Cbq(w) => Ok(BinseqWriter::Cbq(Box::new(w.new_headless_buffer()?))),
         }
     }
 }
@@ -810,6 +803,74 @@ mod tests {
         assert!(written);
 
         writer.finish()?;
+        Ok(())
+    }
+
+    /// A settled CBQ writer's per-thread writers code every block alike, so an ordered
+    /// parallel write gives the same bytes whatever the thread count, even for tags whose
+    /// best coding varies between blocks and a tag first seen after the sample.
+    #[test]
+    fn test_settled_tags_are_thread_count_independent() -> Result<()> {
+        let tags = |i: usize| {
+            let mut b = crate::TagBuf::new();
+            let s = if i < 1500 {
+                format!("m84014_240128/{}/ccs", 1000 + i * 3) // tokenizes
+            } else {
+                format!("{:x}", (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)) // noise
+            };
+            b.push_str(b"im", s.as_bytes())
+                .push_int(b"zm", i64::try_from(i * 7 % 1000).unwrap());
+            // first seen after the sample, its best coding changes halfway
+            if i > 800 {
+                let x = if i < 1700 { i % 9 } else { i * 7919 % 100_003 };
+                b.push_int(b"XN", i64::try_from(x).unwrap());
+            }
+            b
+        };
+        let write = |threads: usize| -> Result<Vec<u8>> {
+            let mut out = Vec::new();
+            let mut global = BinseqWriterBuilder::new(Format::Cbq)
+                .segments(1)
+                .quality(false)
+                .headers(false)
+                .block_size(4096)
+                .build(&mut out)?;
+            let BinseqWriter::Cbq(w) = &mut global else {
+                unreachable!()
+            };
+            for i in 0..100 {
+                let t = tags(i);
+                w.push_sample(
+                    SequencingRecord::new()
+                        .segment(SequencingSegment::new(b"ACGT"))
+                        .tags(t.as_bytes()),
+                )?;
+            }
+            w.settle_codec_policies()?;
+            let mut workers: Vec<_> = (0..threads)
+                .map(|_| global.new_headless_buffer())
+                .collect::<Result<_>>()?;
+            // batches of 300 records (several blocks) go to the workers in turn and are
+            // ingested in order
+            for (batch, start) in (0..3000).step_by(300).enumerate() {
+                let worker = &mut workers[batch % threads];
+                for i in start..start + 300 {
+                    let t = tags(i);
+                    worker.push(
+                        SequencingRecord::new()
+                            .segment(SequencingSegment::new(b"ACGT"))
+                            .tags(t.as_bytes()),
+                    )?;
+                }
+                global.ingest(worker)?;
+            }
+            global.finish()?;
+            drop(global);
+            Ok(out)
+        };
+        let one = write(1)?;
+        assert_eq!(write(2)?, one);
+        assert_eq!(write(8)?, one);
         Ok(())
     }
 

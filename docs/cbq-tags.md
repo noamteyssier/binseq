@@ -1,7 +1,7 @@
 # CBQ per-record tags
 
 Status: draft for binseq 0.12.0. This document is normative for the `Tags` attribute and
-the `TagCols` codec. Items marked *(PR T4)* are not implemented yet. The rest of the
+the `TagCols` codec. The rest of the
 CBQ format is described in the `cbq` module docs.
 
 The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
@@ -186,13 +186,17 @@ records are then checked as in section 2, like tags read from any other codec.
   `Stored`) in a block where `TagCols` is not smaller than the raw layout.
   `Fixed(TagCols)` behaves the same way, as `Fixed(NameTok)` does for headers.
   `Fixed(Zstd)` and `Fixed(Stored)` use the raw layout.
-- For each stream, the encoder tries every codec and transform its kind allows (zstd with
-  each transform, phrase, `NameTok`) and keeps the smallest.
-- *(PR T4)* A series' choice is made in the first block where that series appears and
-  reused for every later block of the same writer. `settle_codec_policies` also settles the
-  series seen in the sample, so per-thread writers code alike. A series that first appears
-  after settling is chosen per block, from that block's contents alone, so ordered
-  parallel writes stay reproducible.
+- In the first block where a stream (a series, or the line ids) appears, the encoder
+  tries every codec and transform its kind allows (zstd with each transform, phrase,
+  `NameTok`) and keeps the smallest. It remembers the winner, and the runner-up if that
+  was at most 30% larger, and every later block of the same writer races only those
+  one or two. A choice that does not apply to a block (`NameTok` on strings that do not
+  tokenize) falls back to zstd for that block.
+- `settle_codec_policies` settles the streams seen in the sample and freezes the
+  choices. Per-thread writers made from the settled writer copy them. A stream that first
+  appears after settling is trialled in every block, so a block's bytes depend only on its
+  records and the settled choices, and ordered parallel writes are byte-identical for any
+  thread count.
 
 ## 6. Compatibility
 
