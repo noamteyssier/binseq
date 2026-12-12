@@ -521,9 +521,8 @@ impl ColumnarBlock {
             }
             CodecPolicy::Fixed(Codec::TagCols) | CodecPolicy::Auto => {
                 let start = zbuf.len();
-                if tag_codec::encode(tags, &self.l_tags, cctx, min_saving, zbuf)?
-                    && zbuf.len() - start < parts[0].len() + tags.len()
-                {
+                tag_codec::encode(tags, &self.l_tags, cctx, min_saving, zbuf)?;
+                if zbuf.len() - start < parts[0].len() + tags.len() {
                     return Ok(Codec::TagCols);
                 }
                 zbuf.truncate(start);

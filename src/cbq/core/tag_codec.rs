@@ -6,13 +6,14 @@
 //! series is coded on its own with whichever codec makes it smallest: a barcode column,
 //! a UMI column, a counter, a name-like string, each with its own codec.
 //!
-//! Layout (little-endian):
+//! Layout (`varint`: unsigned LEB128, shortest form; specified in `docs/cbq-tags.md`):
 //!
 //! ```text
-//! n_series u32 | n_series × { key [2] | type u8 | subtype u8 (0 unless B) }
-//! n_lines  u32 | n_lines  × { n u8 | n × series id u16 }
-//! streams: the line id of each record (u32 each), then each series' values in order,
-//!          each as { codec u8 | transform u8 | raw_len u64 | z_len u64 | z_len bytes }
+//! n_series varint | n_series × { key [2] | type u8 | subtype u8 (0 unless B) }
+//! n_lines  varint | n_lines  × { n varint | n × series id varint }
+//! streams: the line id of each record (u32 each; absent when there is one line), then
+//!          each series' values in order,
+//!          each as { codec u8 | transform u8 | raw_len varint | z_len varint | z_len bytes }
 //! ```
 //!
 //! A series stores each value as BAM does, minus the key and type: fixed-width values
@@ -30,7 +31,7 @@ use std::collections::HashMap;
 use zstd::zstd_safe;
 
 use super::codec::{self, Attribute, Codec};
-use super::header_codec;
+use super::header_codec::{self, put_varint};
 use crate::error::CbqError;
 use crate::record::{split_tag, tag_fixed_size};
 use crate::{Error, Result};
@@ -175,8 +176,8 @@ fn put_stream(
         }
     }
     dst.extend_from_slice(&[best_tag.0 as u8, best_tag.1]);
-    dst.extend_from_slice(&(data.len() as u64).to_le_bytes());
-    dst.extend_from_slice(&(best.len() as u64).to_le_bytes());
+    put_varint(dst, data.len() as u64);
+    put_varint(dst, best.len() as u64);
     dst.extend_from_slice(&best);
     Ok(())
 }
@@ -196,19 +197,18 @@ fn split_strings(data: &[u8]) -> (Vec<u8>, Vec<u64>) {
 }
 
 /// Appends the encoding of `tags` (the concatenated aux bytes of records with lengths
-/// `lens`, already validated) to `dst`. Returns `false`, leaving `dst` as it was, if the
-/// block has more series or a record more tags than the layout holds.
+/// `lens`, already validated) to `dst`.
 pub(crate) fn encode(
     tags: &[u8],
     lens: &[u64],
     cctx: &mut zstd_safe::CCtx,
     min_saving: usize,
     dst: &mut Vec<u8>,
-) -> Result<bool> {
-    let mut series_ids: HashMap<[u8; 4], u16> = HashMap::new();
+) -> Result<()> {
+    let mut series_ids: HashMap<[u8; 4], usize> = HashMap::new();
     let mut series: Vec<([u8; 4], Vec<u8>)> = Vec::new();
-    let mut line_ids: HashMap<Vec<u16>, u32> = HashMap::new();
-    let mut lines: Vec<Vec<u16>> = Vec::new();
+    let mut line_ids: HashMap<Vec<usize>, u32> = HashMap::new();
+    let mut lines: Vec<Vec<usize>> = Vec::new();
     let mut per_record: Vec<u8> = Vec::with_capacity(lens.len() * 4);
     let mut line = Vec::new();
 
@@ -227,22 +227,14 @@ pub(crate) fn encode(
                 (0, value)
             };
             let id4 = [key[0], key[1], ty, sub];
-            let id = if let Some(&id) = series_ids.get(&id4) {
-                id
-            } else {
-                let Ok(id) = u16::try_from(series.len()) else {
-                    return Ok(false);
-                };
-                series_ids.insert(id4, id);
+            let id = *series_ids.entry(id4).or_insert_with(|| {
                 series.push((id4, Vec::new()));
-                id
-            };
-            series[id as usize].1.extend_from_slice(value);
+                series.len() - 1
+            });
+            series[id].1.extend_from_slice(value);
             line.push(id);
         }
-        if line.len() > usize::from(u8::MAX) {
-            return Ok(false);
-        }
+        // at most one line per record, and a block's record count is a u32
         let id = if let Some(&id) = line_ids.get(&line) {
             id
         } else {
@@ -254,22 +246,24 @@ pub(crate) fn encode(
         per_record.extend_from_slice(&id.to_le_bytes());
     }
 
-    dst.extend_from_slice(&(series.len() as u32).to_le_bytes());
+    put_varint(dst, series.len() as u64);
     for (id4, _) in &series {
         dst.extend_from_slice(id4);
     }
-    dst.extend_from_slice(&(lines.len() as u32).to_le_bytes());
+    put_varint(dst, lines.len() as u64);
     for line in &lines {
-        dst.push(line.len() as u8);
-        for id in line {
-            dst.extend_from_slice(&id.to_le_bytes());
+        put_varint(dst, line.len() as u64);
+        for &id in line {
+            put_varint(dst, id as u64);
         }
     }
-    put_stream(dst, &per_record, Kind::Int(4), cctx, min_saving)?;
+    if lines.len() > 1 {
+        put_stream(dst, &per_record, Kind::Int(4), cctx, min_saving)?;
+    }
     for (id4, values) in &series {
         put_stream(dst, values, Kind::of(id4[2]), cctx, min_saving)?;
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Reads little-endian fields off the front of a slice.
@@ -287,14 +281,25 @@ impl<'a> Cursor<'a> {
     fn u8(&mut self) -> Result<u8> {
         Ok(self.take(1)?[0])
     }
-    fn u16(&mut self) -> Result<u16> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
-    }
     fn u32(&mut self) -> Result<u32> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
-    fn u64(&mut self) -> Result<u64> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    /// An unsigned LEB128 varint in its shortest form, as a `usize`.
+    fn varint(&mut self) -> Result<usize> {
+        let bad = || malformed("bad varint in tag column");
+        let mut v = 0u64;
+        for i in 0..10 {
+            let b = self.u8()?;
+            // the tenth byte holds bit 63 only; a zero last byte (after the first) is overlong
+            if (i == 9 && b > 1) || (i > 0 && b == 0) {
+                return Err(bad());
+            }
+            v |= u64::from(b & 0x7f) << (7 * i);
+            if b < 0x80 {
+                return usize::try_from(v).map_err(|_| bad());
+            }
+        }
+        Err(bad())
     }
 }
 
@@ -311,8 +316,8 @@ fn read_stream(
     let bad_len = || malformed("bad tag stream length");
     let codec = Codec::from_u8(c.u8()?);
     let transform = c.u8()?;
-    let raw_len = usize::try_from(c.u64()?).map_err(|_| bad_len())?;
-    let z_len = usize::try_from(c.u64()?).map_err(|_| bad_len())?;
+    let raw_len = c.varint()?;
+    let z_len = c.varint()?;
     let src = c.take(z_len)?;
     let len_ok = match kind.width() {
         Some(w) => n.checked_mul(w) == Some(raw_len),
@@ -369,6 +374,48 @@ fn read_stream(
     Ok(out)
 }
 
+/// A series id (key, type, subtype) per series, and the series ids of each tag line.
+type Tables = (Vec<[u8; 4]>, Vec<Vec<usize>>);
+
+/// The series table and the tag lines at the front of a payload of `src_len` bytes.
+fn read_tables(c: &mut Cursor, src_len: usize) -> Result<Tables> {
+    // series and lines: each entry takes at least its own bytes of `src`, which bounds
+    // the allocations below
+    let n_series = c.varint()?;
+    let mut series = Vec::with_capacity(n_series.min(src_len / 4));
+    let mut seen = std::collections::HashSet::with_capacity(series.capacity());
+    for _ in 0..n_series {
+        let id4: [u8; 4] = c.take(4)?.try_into().unwrap();
+        let [k0, k1, ty, sub] = id4;
+        let known = match ty {
+            b'Z' | b'H' => sub == 0,
+            b'B' => sub != b'A' && tag_fixed_size(sub).is_some(),
+            _ => sub == 0 && tag_fixed_size(ty).is_some(),
+        };
+        if !known || !k0.is_ascii_alphabetic() || !k1.is_ascii_alphanumeric() || !seen.insert(id4) {
+            return Err(malformed("bad tag series"));
+        }
+        series.push(id4);
+    }
+    let n_lines = c.varint()?;
+    if n_lines == 0 {
+        return Err(malformed("no tag lines"));
+    }
+    let mut lines: Vec<Vec<usize>> = Vec::with_capacity(n_lines.min(src_len));
+    for _ in 0..n_lines {
+        let n = c.varint()?;
+        // each id takes at least a byte
+        let line = (0..n.min(c.0.len()))
+            .map(|_| c.varint())
+            .collect::<Result<Vec<_>>>()?;
+        if line.len() != n || line.iter().any(|&id| id >= n_series) {
+            return Err(malformed("bad tag line"));
+        }
+        lines.push(line);
+    }
+    Ok((series, lines))
+}
+
 /// Decodes `src` into the aux bytes of `n_records` records (appended to `tags`, their
 /// lengths to `lens`), which must total exactly `tags_len` bytes.
 pub(crate) fn decode(
@@ -382,41 +429,25 @@ pub(crate) fn decode(
 ) -> Result<()> {
     let mut c = Cursor(src);
 
-    // series and lines: each entry takes at least its own bytes of `src`, which bounds
-    // the allocations below
-    let n_series = c.u32()? as usize;
-    let mut series = Vec::with_capacity(n_series.min(src.len() / 4));
-    for _ in 0..n_series {
-        let id4: [u8; 4] = c.take(4)?.try_into().unwrap();
-        let [k0, k1, ty, sub] = id4;
-        let known = match ty {
-            b'Z' | b'H' => sub == 0,
-            b'B' => sub != b'A' && tag_fixed_size(sub).is_some(),
-            _ => sub == 0 && tag_fixed_size(ty).is_some(),
-        };
-        if !known || !k0.is_ascii_alphabetic() || !k1.is_ascii_alphanumeric() {
-            return Err(malformed("bad tag series"));
-        }
-        series.push(id4);
-    }
-    let n_lines = c.u32()? as usize;
-    let mut lines: Vec<Vec<u16>> = Vec::with_capacity(n_lines.min(src.len()));
-    for _ in 0..n_lines {
-        let n = c.u8()?;
-        let line = (0..n).map(|_| c.u16()).collect::<Result<Vec<_>>>()?;
-        if line.iter().any(|&id| id as usize >= n_series) {
-            return Err(malformed("bad tag line"));
-        }
-        lines.push(line);
-    }
+    let (series, lines) = read_tables(&mut c, src.len())?;
+    let n_series = series.len();
 
-    // line ids, then the number of values each series holds
-    let line_ids = read_stream(&mut c, Kind::Int(4), n_records, n_records * 4, dctx, phrase)?;
+    // line ids (all line 0 when there is one line), then the number of values each
+    // series holds
+    let line_ids: Vec<u32> = if lines.len() == 1 {
+        vec![0; n_records]
+    } else {
+        let raw = read_stream(&mut c, Kind::Int(4), n_records, n_records * 4, dctx, phrase)?;
+        raw.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|id| u32::from_le_bytes(*id))
+            .collect()
+    };
     let mut counts = vec![0usize; n_series];
-    for id in line_ids.as_chunks::<4>().0 {
-        let id = u32::from_le_bytes(*id) as usize;
-        for &s in lines.get(id).ok_or(malformed("bad tag line id"))? {
-            counts[s as usize] += 1;
+    for &id in &line_ids {
+        for &s in lines.get(id as usize).ok_or(malformed("bad tag line id"))? {
+            counts[s] += 1;
         }
     }
     // a series holds a subset of the output bytes
@@ -435,12 +466,12 @@ pub(crate) fn decode(
     let mut cursors: Vec<Cursor> = values.iter().map(|v| Cursor(v)).collect();
     let start = tags.len();
     tags.reserve(tags_len);
-    for id in line_ids.as_chunks::<4>().0 {
-        let line = &lines[u32::from_le_bytes(*id) as usize];
+    for &id in &line_ids {
+        let line = &lines[id as usize];
         let rec_start = tags.len();
         for &s in line {
-            let [k0, k1, ty, sub] = series[s as usize];
-            let cur = &mut cursors[s as usize];
+            let [k0, k1, ty, sub] = series[s];
+            let cur = &mut cursors[s];
             let value = match ty {
                 b'Z' | b'H' => {
                     let n = cur
@@ -518,21 +549,23 @@ mod tests {
     /// Codec and transform of each stream, in order.
     fn stream_codecs(enc: &[u8]) -> Vec<(u8, u8)> {
         let mut c = Cursor(enc);
-        let n_series = c.u32().unwrap() as usize;
+        let n_series = c.varint().unwrap();
         c.take(n_series * 4).unwrap();
-        for _ in 0..c.u32().unwrap() {
-            let n = c.u8().unwrap();
-            c.take(n as usize * 2).unwrap();
+        let n_lines = c.varint().unwrap();
+        for _ in 0..n_lines {
+            for _ in 0..c.varint().unwrap() {
+                c.varint().unwrap();
+            }
         }
-        (0..=n_series)
-            .map(|_| {
-                let t = (c.u8().unwrap(), c.u8().unwrap());
-                c.u64().unwrap();
-                let z = c.u64().unwrap();
-                c.take(z as usize).unwrap();
-                t
-            })
-            .collect()
+        let mut out = Vec::new();
+        while !c.0.is_empty() {
+            out.push((c.u8().unwrap(), c.u8().unwrap()));
+            c.varint().unwrap();
+            let z = c.varint().unwrap();
+            c.take(z).unwrap();
+        }
+        assert_eq!(out.len(), n_series + usize::from(n_lines > 1));
+        out
     }
 
     #[test]
@@ -540,7 +573,7 @@ mod tests {
         let (tags, lens) = block(1000);
         let mut cctx = zstd_safe::CCtx::create();
         let mut enc = vec![0xAA]; // appends
-        assert!(encode(&tags, &lens, &mut cctx, 0, &mut enc).unwrap());
+        encode(&tags, &lens, &mut cctx, 0, &mut enc).unwrap();
         assert!(
             enc.len() < tags.len() / 10,
             "{} vs {}",
@@ -599,5 +632,112 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The exact bytes of a small payload, so the layout cannot drift unnoticed.
+    #[test]
+    fn golden_bytes() {
+        let mut b = TagBuf::new();
+        let (mut tags, mut lens) = (Vec::new(), Vec::new());
+        for i in 0..3u8 {
+            b.clear();
+            b.push_int(b"NM", i64::from(i));
+            if i == 1 {
+                b.push_str(b"CB", b"AC");
+            }
+            tags.extend_from_slice(b.as_bytes());
+            lens.push(b.as_bytes().len() as u64);
+        }
+        let mut cctx = zstd_safe::CCtx::create();
+        let mut enc = Vec::new();
+        encode(&tags, &lens, &mut cctx, 100, &mut enc).unwrap();
+        #[rustfmt::skip]
+        let want: &[u8] = &[
+            2, b'N', b'M', b'C', 0, b'C', b'B', b'Z', 0,  // series
+            2, 1, 0, 2, 0, 1,                             // lines [NM], [NM CB]
+            0, 0, 12, 12, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, // line ids, stored
+            0, 0, 3, 3, 0, 1, 2,                          // NM, stored
+            0, 0, 3, 3, b'A', b'C', 0,                    // CB, stored
+        ];
+        assert_eq!(enc, want);
+        assert_eq!(decode_all(&enc, tags.len(), 3).unwrap(), (tags, lens));
+    }
+
+    /// Every type, and a record without tags (the empty line).
+    #[test]
+    fn golden_bytes_every_type() {
+        let mut b = TagBuf::new();
+        b.push_char(b"XA", b'q')
+            .push_int(b"c0", -1)
+            .push_int(b"C0", 200)
+            .push_int(b"s0", -300)
+            .push_int(b"S0", 60_000)
+            .push_int(b"i0", -70_000)
+            .push_int(b"I0", 4_000_000_000)
+            .push_float(b"rq", 1.0)
+            .push_str(b"CB", b"A")
+            .push_array(b"fi", &[7u8]);
+        let mut tags = b.as_bytes().to_vec();
+        tags.extend_from_slice(b"hxH0F\0"); // H, not built by TagBuf
+        let lens = [tags.len() as u64, 0];
+        let mut cctx = zstd_safe::CCtx::create();
+        let mut enc = Vec::new();
+        encode(&tags, &lens, &mut cctx, 100, &mut enc).unwrap();
+        #[rustfmt::skip]
+        let want: &[u8] = &[
+            11, // series: every type, 'fi' with array subtype C
+            b'X', b'A', b'A', 0, b'c', b'0', b'c', 0, b'C', b'0', b'C', 0, b's', b'0', b's', 0,
+            b'S', b'0', b'S', 0, b'i', b'0', b'i', 0, b'I', b'0', b'I', 0, b'r', b'q', b'f', 0,
+            b'C', b'B', b'Z', 0, b'f', b'i', b'B', b'C', b'h', b'x', b'H', 0,
+            2, 11, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, // lines: all eleven, then empty
+            0, 0, 8, 8, 0, 0, 0, 0, 1, 0, 0, 0,         // line ids
+            0, 0, 1, 1, b'q',                           // A
+            0, 0, 1, 1, 255,                            // c -1
+            0, 0, 1, 1, 200,                            // C
+            0, 0, 2, 2, 212, 254,                       // s -300
+            0, 0, 2, 2, 96, 234,                        // S 60000
+            0, 0, 4, 4, 144, 238, 254, 255,             // i -70000
+            0, 0, 4, 4, 0, 40, 107, 238,                // I 4e9
+            0, 0, 4, 4, 0, 0, 128, 63,                  // f 1.0
+            0, 0, 2, 2, b'A', 0,                        // Z
+            0, 0, 5, 5, 1, 0, 0, 0, 7,                  // B: count, element
+            0, 0, 3, 3, b'0', b'F', 0,                  // H
+        ];
+        assert_eq!(enc, want);
+        assert_eq!(
+            decode_all(&enc, tags.len(), 2).unwrap(),
+            (tags, lens.to_vec())
+        );
+    }
+
+    /// One line: no line-id stream; values only.
+    #[test]
+    fn single_line_has_no_line_ids() {
+        let mut b = TagBuf::new();
+        b.push_int(b"NM", 7);
+        let tags = [b.as_bytes(), b.as_bytes()].concat();
+        let lens = [4, 4];
+        let mut cctx = zstd_safe::CCtx::create();
+        let mut enc = Vec::new();
+        encode(&tags, &lens, &mut cctx, 100, &mut enc).unwrap();
+        assert_eq!(enc, [1, b'N', b'M', b'C', 0, 1, 1, 0, 0, 0, 2, 2, 7, 7]);
+        assert_eq!(decode_all(&enc, 8, 2).unwrap(), (tags, lens.to_vec()));
+    }
+
+    #[test]
+    fn varints_are_strict() {
+        let read = |b: &[u8]| Cursor(b).varint().ok();
+        assert_eq!(read(&[0]), Some(0));
+        assert_eq!(read(&[0x80, 0x01]), Some(128));
+        assert_eq!(read(&[0x80, 0x00]), None); // overlong
+        assert_eq!(read(&[0xff, 0x80, 0x00]), None);
+        assert_eq!(read(&[0x80]), None); // truncated
+        let mut max = vec![0xff; 9];
+        max.push(0x01);
+        assert_eq!(read(&max), Some(usize::MAX)); // 64-bit target
+        max[9] = 0x02; // bit 64
+        assert_eq!(read(&max), None);
+        // an overlong count anywhere in a payload is rejected
+        assert!(decode_all(&[0x80, 0x00, 1, 0], 0, 1).is_err());
     }
 }
