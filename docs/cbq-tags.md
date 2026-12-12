@@ -188,7 +188,9 @@ records are then checked as in section 2, like tags read from any other codec.
   `Fixed(Zstd)` and `Fixed(Stored)` use the raw layout.
 - In the first block where a stream (a series, or the line ids) appears, the encoder
   tries every codec and transform its kind allows (zstd with each transform, phrase,
-  `NameTok`) and keeps the smallest. It remembers the winner, and the runner-up if that
+  `NameTok`) and keeps the smallest. If none shrinks the stream (a few values, or
+  incompressible ones), it is stored and tried again in the next block. Otherwise the
+  encoder remembers the winner, and the runner-up if that
   was at most 30% larger, and every later block of the same writer races only those
   one or two. A choice that does not apply to a block (`NameTok` on strings that do not
   tokenize) falls back to zstd for that block.

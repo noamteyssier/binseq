@@ -196,7 +196,8 @@ impl Choice {
 const RUNNER_UP_PCT: usize = 30;
 
 /// Appends `data` as one stream coded with the smallest of `choices` that applies (zstd
-/// if none does). Returns the winner, then the runner-up if within [`RUNNER_UP_PCT`].
+/// if none does). Returns the winner, then the runner-up if within [`RUNNER_UP_PCT`], or
+/// nothing if no choice shrank `data`: they all tie there, which says nothing about them.
 fn put_stream(
     dst: &mut Vec<u8>,
     data: &[u8],
@@ -230,6 +231,9 @@ fn put_stream(
     put_varint(dst, data.len() as u64);
     put_varint(dst, best.len() as u64);
     dst.extend_from_slice(&best);
+    if codec == Codec::Stored {
+        return Ok(Vec::new());
+    }
 
     sizes.sort_by_key(|&(len, _)| len); // stable: the earlier choice wins a tie
     let limit = sizes[0].0 * (100 + RUNNER_UP_PCT);
@@ -241,8 +245,8 @@ fn put_stream(
         .collect())
 }
 
-/// Each stream's candidate codings: every choice its kind allows in the first block where
-/// the stream appears, then that block's winner (and close runner-up) for every later
+/// Each stream's candidate codings: every choice its kind allows until a block where one
+/// shrinks the stream, then that block's winner (and close runner-up) for every later
 /// block of the writer. Frozen by `settle_codec_policies`: a stream first seen after that
 /// is trialled in every block, so a block's bytes depend only on its records and the
 /// settled choices (the same in every per-thread writer).
@@ -273,7 +277,7 @@ impl Settled {
             None => Choice::all(kind),
         };
         let kept = put_stream(dst, data, kind, choices, cctx, min_saving)?;
-        if !self.frozen {
+        if !self.frozen && !kept.is_empty() {
             self.choices.entry(key).or_insert(kept);
         }
         Ok(())
@@ -991,6 +995,45 @@ mod tests {
         )
         .unwrap();
         assert_eq!(settled.choices.len(), n);
+    }
+
+    /// A first block too small for any codec to shrink a stream does not settle it.
+    #[test]
+    fn small_first_block_does_not_settle() {
+        let records = |r: std::ops::Range<i64>| {
+            let (mut tags, mut lens) = (Vec::new(), Vec::new());
+            for i in r {
+                let mut b = TagBuf::new();
+                b.push_str(
+                    b"im",
+                    format!("m84014_240128/{}/ccs", 1000 + i * 3).as_bytes(),
+                )
+                .push_int(b"zm", 70_000 + i * 3);
+                tags.extend_from_slice(b.as_bytes());
+                lens.push(b.as_bytes().len() as u64);
+            }
+            (tags, lens)
+        };
+        let mut cctx = zstd_safe::CCtx::create();
+        let (tags, lens) = records(50..5050);
+        let mut fresh = Vec::new();
+        encode(
+            &tags,
+            &lens,
+            &mut Settled::default(),
+            &mut cctx,
+            8,
+            &mut fresh,
+        )
+        .unwrap();
+        for first in 1..50 {
+            let mut settled = Settled::default();
+            let (t, l) = records(0..first);
+            encode(&t, &l, &mut settled, &mut cctx, 8, &mut Vec::new()).unwrap();
+            let mut later = Vec::new();
+            encode(&tags, &lens, &mut settled, &mut cctx, 8, &mut later).unwrap();
+            assert_eq!(later.len(), fresh.len(), "after a block of {first}");
+        }
     }
 
     /// Streams are split strictly: the count and the end must both match.
