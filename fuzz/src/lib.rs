@@ -28,7 +28,7 @@ pub fn drive(bytes: &[u8]) {
         for rec in block.records() {
             let _ = rec.flag();
             // tags were validated on decode: reading them must never panic
-            for tag in rec.tags() {
+            for tag in rec.tags().iter() {
                 let _ = tag.value;
             }
             for segment in rec.segments() {

@@ -34,7 +34,7 @@ use fearless_simd::{Level, dispatch, prelude::*, u8x64};
 use zstd::zstd_safe;
 
 use super::codec::{self, Attribute, Codec};
-use super::header_codec::{self, put_varint};
+use super::header_codec::{self, Cur, put_varint};
 use super::utils::resize_uninit;
 use crate::error::CbqError;
 use crate::record::{split_tag, tag_fixed_size};
@@ -82,11 +82,10 @@ const PLANES: u8 = 1;
 const DELTA_PLANES: u8 = 2;
 
 /// Splits values of width `w` into byte planes.
-fn to_planes(src: &[u8], w: usize, dst: &mut Vec<u8>) {
-    dst.clear();
-    for p in 0..w {
-        dst.extend(src.iter().skip(p).step_by(w));
-    }
+fn to_planes(src: &[u8], w: usize) -> Vec<u8> {
+    (0..w)
+        .flat_map(|p| src.iter().skip(p).step_by(w).copied())
+        .collect()
 }
 
 /// Inverse of [`to_planes`]; `src.len()` is a multiple of `w`.
@@ -170,9 +169,7 @@ impl Choice {
                         if t == DELTA_PLANES {
                             delta(&mut values, w, false);
                         }
-                        let mut planes = Vec::new();
-                        to_planes(&values, w, &mut planes);
-                        codec::encode_into(dst, &[&planes], cctx, min_saving)?
+                        codec::encode_into(dst, &[&to_planes(&values, w)], cctx, min_saving)?
                     }
                     _ => codec::encode_into(dst, &[data], cctx, min_saving)?,
                 };
@@ -369,40 +366,6 @@ pub(crate) fn encode(
     Ok(())
 }
 
-/// Reads little-endian fields off the front of a slice.
-struct Cursor<'a>(&'a [u8]);
-
-impl<'a> Cursor<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        if n > self.0.len() {
-            return Err(malformed("truncated tag column"));
-        }
-        let (head, tail) = self.0.split_at(n);
-        self.0 = tail;
-        Ok(head)
-    }
-    fn u8(&mut self) -> Result<u8> {
-        Ok(self.take(1)?[0])
-    }
-    /// An unsigned LEB128 varint in its shortest form, as a `usize`.
-    fn varint(&mut self) -> Result<usize> {
-        let bad = || malformed("bad varint in tag column");
-        let mut v = 0u64;
-        for i in 0..10 {
-            let b = self.u8()?;
-            // the tenth byte holds bit 63 only; a zero last byte (after the first) is overlong
-            if (i == 9 && b > 1) || (i > 0 && b == 0) {
-                return Err(bad());
-            }
-            v |= u64::from(b & 0x7f) << (7 * i);
-            if b < 0x80 {
-                return usize::try_from(v).map_err(|_| bad());
-            }
-        }
-        Err(bad())
-    }
-}
-
 /// Bytes readable past the end of a decoded stream, and writable past the end of the
 /// rebuilt tags, so short values are copied with one fixed-size move.
 const PAD: usize = 32;
@@ -410,7 +373,7 @@ const PAD: usize = 32;
 /// Decodes the next stream of `c`, holding `n` values of `kind` in at most `max_len` bytes.
 /// Returns its bytes followed by [`PAD`] zeros.
 fn read_stream(
-    c: &mut Cursor,
+    c: &mut Cur,
     kind: Kind,
     n: usize,
     max_len: usize,
@@ -420,8 +383,8 @@ fn read_stream(
     let bad_len = || malformed("bad tag stream length");
     let codec = Codec::from_u8(c.u8()?);
     let transform = c.u8()?;
-    let raw_len = c.varint()?;
-    let z_len = c.varint()?;
+    let raw_len = c.len()?;
+    let z_len = c.len()?;
     let src = c.take(z_len)?;
     let len_ok = match kind.width() {
         Some(w) => n.checked_mul(w) == Some(raw_len),
@@ -590,10 +553,10 @@ impl Values {
 type Tables = (Vec<[u8; 4]>, Vec<Vec<usize>>);
 
 /// The series table and the tag lines at the front of a payload of `src_len` bytes.
-fn read_tables(c: &mut Cursor, src_len: usize) -> Result<Tables> {
+fn read_tables(c: &mut Cur, src_len: usize) -> Result<Tables> {
     // series and lines: each entry takes at least its own bytes of `src`, which bounds
     // the allocations below
-    let n_series = c.varint()?;
+    let n_series = c.len()?;
     let mut series = Vec::with_capacity(n_series.min(src_len / 4));
     let mut seen = std::collections::HashSet::with_capacity(series.capacity());
     for _ in 0..n_series {
@@ -609,16 +572,16 @@ fn read_tables(c: &mut Cursor, src_len: usize) -> Result<Tables> {
         }
         series.push(id4);
     }
-    let n_lines = c.varint()?;
+    let n_lines = c.len()?;
     if n_lines == 0 {
         return Err(malformed("no tag lines"));
     }
     let mut lines: Vec<Vec<usize>> = Vec::with_capacity(n_lines.min(src_len));
     for _ in 0..n_lines {
-        let n = c.varint()?;
+        let n = c.len()?;
         // each id takes at least a byte
         let line = (0..n.min(c.0.len()))
-            .map(|_| c.varint())
+            .map(|_| c.len())
             .collect::<Result<Vec<_>>>()?;
         if line.len() != n || line.iter().any(|&id| id >= n_series) {
             return Err(malformed("bad tag line"));
@@ -644,7 +607,7 @@ pub(crate) fn decode(
     tags: &mut Vec<u8>,
     lens: &mut Vec<u64>,
 ) -> Result<()> {
-    let mut c = Cursor(src);
+    let mut c = Cur(src);
 
     let (series, lines) = read_tables(&mut c, src.len())?;
     let n_series = series.len();
@@ -755,20 +718,20 @@ mod tests {
 
     /// Codec and transform of each stream, in order.
     fn stream_codecs(enc: &[u8]) -> Vec<(u8, u8)> {
-        let mut c = Cursor(enc);
-        let n_series = c.varint().unwrap();
+        let mut c = Cur(enc);
+        let n_series = c.len().unwrap();
         c.take(n_series * 4).unwrap();
-        let n_lines = c.varint().unwrap();
+        let n_lines = c.len().unwrap();
         for _ in 0..n_lines {
-            for _ in 0..c.varint().unwrap() {
-                c.varint().unwrap();
+            for _ in 0..c.len().unwrap() {
+                c.len().unwrap();
             }
         }
         let mut out = Vec::new();
         while !c.0.is_empty() {
             out.push((c.u8().unwrap(), c.u8().unwrap()));
-            c.varint().unwrap();
-            let z = c.varint().unwrap();
+            c.len().unwrap();
+            let z = c.len().unwrap();
             c.take(z).unwrap();
         }
         assert_eq!(out.len(), n_series + usize::from(n_lines > 1));
@@ -817,8 +780,7 @@ mod tests {
         for w in [1, 2, 4] {
             let mut d = data.clone();
             delta(&mut d, w, false);
-            let mut planes = Vec::new();
-            to_planes(&d, w, &mut planes);
+            let planes = to_planes(&d, w);
             let mut back = vec![0; d.len()];
             from_planes(&planes, w, &mut back);
             delta(&mut back, w, true);
@@ -1094,7 +1056,7 @@ mod tests {
 
     #[test]
     fn varints_are_strict() {
-        let read = |b: &[u8]| Cursor(b).varint().ok();
+        let read = |b: &[u8]| Cur(b).len().ok();
         assert_eq!(read(&[0]), Some(0));
         assert_eq!(read(&[0x80, 0x01]), Some(128));
         assert_eq!(read(&[0x80, 0x00]), None); // overlong

@@ -229,14 +229,7 @@ impl<W: Write> Writer<W> {
             self.header.qual,
         )?;
 
-        if !record.tags.is_empty() {
-            return Err(WriteError::ConfigurationMismatch {
-                attribute: "tags",
-                expected: false,
-                actual: true,
-            }
-            .into());
-        }
+        record.reject_tags()?;
 
         let record_size = record.configured_size_vbq(
             self.header.paired,

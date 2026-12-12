@@ -145,14 +145,7 @@ impl<W: Write> Writer<W> {
             false,
         )?;
 
-        if !record.tags.is_empty() {
-            return Err(WriteError::ConfigurationMismatch {
-                attribute: "tags",
-                expected: false,
-                actual: true,
-            }
-            .into());
-        }
+        record.reject_tags()?;
 
         // BQ records are fixed-length: validate against the header
         if record.s_seq().len() != self.header.slen as usize {

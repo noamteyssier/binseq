@@ -171,6 +171,19 @@ impl<'a> SequencingRecord<'a> {
         self
     }
 
+    /// An error if the record has tags, for formats that cannot store them.
+    pub(crate) fn reject_tags(&self) -> Result<()> {
+        if self.tags.is_empty() {
+            return Ok(());
+        }
+        Err(WriteError::ConfigurationMismatch {
+            attribute: "tags",
+            expected: false,
+            actual: true,
+        }
+        .into())
+    }
+
     /// The record's segments.
     #[inline]
     #[must_use]

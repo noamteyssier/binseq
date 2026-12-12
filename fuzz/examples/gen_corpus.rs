@@ -13,10 +13,6 @@ const FILE_HEADER_LEN: usize = 64;
 /// A record's tags in a seed: none, or shaped like a real corpus's.
 type TagsFn = fn(usize) -> Vec<u8>;
 
-fn no_tags(_: usize) -> Vec<u8> {
-    Vec::new()
-}
-
 /// 10x Genomics (Illumina): barcodes, UMIs and their qualities, features, a read group.
 fn tags_10x(i: usize) -> Vec<u8> {
     let bc = |n: usize, len: usize| -> String {
@@ -93,7 +89,7 @@ fn tags_every_type(i: usize) -> Vec<u8> {
 
 /// A small file of 2 blocks with every attribute, `policy` applied to `attrs`.
 fn write(paired: bool, attrs: &[Attribute], policy: CodecPolicy) -> Vec<u8> {
-    write_with(paired, attrs, policy, &Metadata::new(), no_tags)
+    write_with(paired, attrs, policy, &Metadata::new(), |_| Vec::new())
 }
 
 /// [`write`], with a metadata section after the file header and tags on every record.
@@ -254,7 +250,7 @@ fn main() {
         &all,
         CodecPolicy::Fixed(Codec::Zstd),
         &metadata,
-        no_tags,
+        |_| Vec::new(),
     );
     fs::write("corpus/stream_reader/seed-metadata", with_metadata).unwrap();
 

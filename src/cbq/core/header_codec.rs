@@ -25,7 +25,8 @@
 //! This is the payload of [`Codec::NameTok`](super::Codec::NameTok). Any change to the
 //! layout needs a new codec id.
 //!
-//! Payload: `[ncols varint]` then per column `[kind u8][len varint][body]`.
+//! Payload: `[ncols varint]` then per column `[kind u8][len varint][body]`. Varints are
+//! unsigned LEB128 in their shortest form; longer ones are rejected.
 
 // bit-level coding reads best with the short names of its formulas
 #![allow(clippy::many_single_char_names)]
@@ -39,7 +40,7 @@ use fearless_simd::{Level, dispatch, prelude::*, u8x64};
 use zstd::zstd_safe;
 
 use super::utils::resize_uninit;
-use crate::Result;
+use crate::{Result, error::CbqError};
 
 const MAX_COLS: usize = 256;
 const MAX_DIGITS: usize = 19; // 10^19 - 1 < 2^64
@@ -87,26 +88,31 @@ pub(super) fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     out.push(v as u8);
 }
 
-/// Bounds-checked cursor over a payload.
-struct Cur<'a>(&'a [u8]);
+/// Bounds-checked cursor over a payload (shared with `tag_codec`).
+pub(super) struct Cur<'a>(pub(super) &'a [u8]);
 impl<'a> Cur<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+    fn bad() -> crate::Error {
+        CbqError::MalformedBlock("truncated payload or bad varint").into()
+    }
+    pub(super) fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         if n > self.0.len() {
-            return Err(bad());
+            return Err(Self::bad());
         }
         let (a, b) = self.0.split_at(n);
         self.0 = b;
         Ok(a)
     }
-    fn u8(&mut self) -> Result<u8> {
+    pub(super) fn u8(&mut self) -> Result<u8> {
         Ok(self.take(1)?[0])
     }
+    /// An unsigned LEB128 varint, which must be in its shortest form.
     fn varint(&mut self) -> Result<u64> {
         let (mut v, mut shift) = (0u64, 0u32);
         loop {
             let b = self.u8()?;
-            if shift > 63 {
-                return Err(bad());
+            // the tenth byte holds bit 63 only; a zero last byte (after the first) is overlong
+            if (shift == 63 && b > 1) || (shift > 0 && b == 0) {
+                return Err(Self::bad());
             }
             v |= u64::from(b & 0x7f) << shift;
             if b < 0x80 {
@@ -115,8 +121,9 @@ impl<'a> Cur<'a> {
             shift += 7;
         }
     }
-    fn len(&mut self) -> Result<usize> {
-        usize::try_from(self.varint()?).map_err(|_| bad())
+    /// A [`varint`](Self::varint) as a `usize`.
+    pub(super) fn len(&mut self) -> Result<usize> {
+        usize::try_from(self.varint()?).map_err(|_| Self::bad())
     }
 }
 

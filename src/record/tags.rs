@@ -143,14 +143,6 @@ impl<'a> IntoIterator for &Tags<'a> {
     }
 }
 
-impl<'a> IntoIterator for Tags<'a> {
-    type Item = Tag<'a>;
-    type IntoIter = TagIter<'a>;
-    fn into_iter(self) -> TagIter<'a> {
-        self.iter()
-    }
-}
-
 /// Iterator over [`Tags`].
 #[derive(Clone, Debug)]
 pub struct TagIter<'a>(&'a [u8]);
@@ -253,27 +245,12 @@ impl<'a> TagArray<'a> {
         self.data.is_empty()
     }
 
-    /// The elements as integers (a float array yields its values truncated).
-    pub fn iter_int(&self) -> impl ExactSizeIterator<Item = i64> + 'a {
+    /// The elements, as `f64` (exact for every element type).
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = f64> + 'a {
         let (ty, n) = (self.subtype, fixed_size(self.subtype).unwrap_or(1));
-        self.data.chunks_exact(n).map(move |c| {
-            if ty == b'f' {
-                f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as i64
-            } else {
-                int_at(ty, c)
-            }
-        })
-    }
-
-    /// The elements of an `f` array (`None` for integer arrays).
-    #[must_use]
-    pub fn floats(&self) -> Option<impl ExactSizeIterator<Item = f32> + 'a> {
-        (self.subtype == b'f').then(|| {
-            self.data
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
+        self.data.chunks_exact(n).map(move |c| match ty {
+            b'f' => f64::from(f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+            _ => int_at(ty, c) as f64,
         })
     }
 }
@@ -459,11 +436,11 @@ mod tests {
             panic!()
         };
         assert_eq!((a.subtype(), a.len()), (b'C', 3));
-        assert_eq!(a.iter_int().collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(a.iter().collect::<Vec<_>>(), [1.0, 2.0, 3.0]);
         let Some(TagValue::Array(a)) = tags.get(b"fl") else {
             panic!()
         };
-        assert_eq!(a.floats().unwrap().collect::<Vec<_>>(), [1.5, -2.0]);
+        assert_eq!(a.iter().collect::<Vec<_>>(), [1.5, -2.0]);
         assert_eq!(tags.iter().count(), 11);
         assert_eq!(tags.get(b"zz"), None);
     }
