@@ -73,8 +73,8 @@
 //! does not store has no column. The codec is chosen per column per block, so a reader
 //! follows the directory and never needs writer settings; a writer picks codecs with a
 //! [`CodecPolicy`](crate::cbq::CodecPolicy) per attribute (by default zstd, and for quality
-//! scores whichever of zstd and the phrase codec is smaller on its first block; the header
-//! tokenizer is opt-in). Attributes:
+//! scores whichever of zstd and the phrase codec is smaller on its first block, for headers
+//! the name tokenizer, and for tags [`Codec::TagCols`](crate::cbq::Codec::TagCols)). Attributes:
 //!
 //! 1. `SeqLen` - sequence lengths
 //! 2. `Seq` - sequence data (2-bit encoded)
@@ -83,6 +83,7 @@
 //! 5. `Headers` - header lengths followed by the headers (optional)
 //! 6. `Quality` - quality scores (optional)
 //! 7. `NChar` - the original byte at each `NPos` position (only if any of them isn't `N`)
+//! 8. `Tags` - per-record tags as SAM/BAM aux bytes (only if any record in the block has tags)
 //!
 //! Each record has the same number of segments (a read, its mate, index reads), set in the
 //! file header ([`FileHeader::num_segments`](crate::cbq::FileHeader::num_segments)). The
@@ -96,14 +97,14 @@ mod core;
 mod read;
 mod write;
 
-#[cfg(fuzzing)]
-#[doc(hidden)]
-pub use core::fuzz_name_tok_decode;
 pub use core::{
     AUTO_MIN_ZSTD_SAVING, Attribute, AttributeSet, BlockHeader, BlockRange, Codec, CodecPolicy,
     Column, ColumnarBlock, FileHeader, FileHeaderBuilder, Index, IndexFooter, IndexHeader,
     MAX_METADATA_LEN, Metadata, PhraseMethod, RefRecord, RefRecordIter,
 };
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub use core::{fuzz_name_tok_decode, fuzz_tag_cols_decode};
 pub use read::{BlockRef, MmapReader, Reader};
 pub use write::ColumnarBlockWriter;
 

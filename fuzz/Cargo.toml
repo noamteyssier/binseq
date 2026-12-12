@@ -41,3 +41,9 @@ path = "fuzz_targets/name_tok.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "tag_cols"
+path = "fuzz_targets/tag_cols.rs"
+test = false
+doc = false

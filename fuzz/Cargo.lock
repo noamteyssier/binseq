@@ -22,6 +22,7 @@ dependencies = [
  "bitnuc 0.4.1",
  "bitnuc 0.5.7",
  "bytemuck",
+ "fearless_simd",
  "memmap2",
  "phrase-codec",
  "rand",

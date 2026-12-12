@@ -36,6 +36,11 @@ pub trait BinseqRecord {
     /// Files without headers return the record's index.
     fn seg_header(&self, i: usize) -> &[u8];
 
+    /// Returns the record's tags (empty for formats and files without them).
+    fn tags(&self) -> crate::Tags<'_> {
+        crate::Tags::EMPTY
+    }
+
     /// Returns the length of segment `i`.
     fn seg_len(&self, i: usize) -> usize {
         self.seg_seq(i).len()

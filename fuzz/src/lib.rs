@@ -27,6 +27,10 @@ pub fn drive(bytes: &[u8]) {
     while let Ok(Some(block)) = reader.next_block() {
         for rec in block.records() {
             let _ = rec.flag();
+            // tags were validated on decode: reading them must never panic
+            for tag in rec.tags() {
+                let _ = tag.value;
+            }
             for segment in rec.segments() {
                 let _ = (segment.seq(), segment.qual(), segment.header());
             }

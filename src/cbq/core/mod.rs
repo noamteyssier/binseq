@@ -6,6 +6,7 @@ mod header_codec;
 mod index;
 mod metadata;
 mod npos;
+mod tag_codec;
 pub(crate) mod utils;
 
 pub use block::{ColumnarBlock, RefRecord, RefRecordIter};
@@ -28,4 +29,18 @@ pub fn fuzz_name_tok_decode(payload: &[u8], n: usize, max_bytes: usize) -> crate
     let (mut headers, mut lens) = (Vec::new(), Vec::new());
     let mut dctx = zstd::zstd_safe::DCtx::create();
     header_codec::decode(payload, n, max_bytes, &mut dctx, &mut headers, &mut lens)
+}
+
+/// Fuzzing entry point for the [`Codec::TagCols`] decoder (cargo-fuzz builds only).
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub fn fuzz_tag_cols_decode(payload: &[u8], n: usize, tags_len: usize) -> crate::Result<()> {
+    let (mut tags, mut lens) = (Vec::new(), Vec::new());
+    let mut dctx = zstd::zstd_safe::DCtx::create();
+    tag_codec::decode(
+        payload, n, tags_len, &mut dctx, &mut None, &mut tags, &mut lens,
+    )?;
+    // a decoded column is well-formed
+    crate::Tags::parse(&tags).expect("TagCols decoded malformed tags");
+    Ok(())
 }
