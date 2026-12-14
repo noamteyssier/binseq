@@ -229,6 +229,8 @@ impl<W: Write> Writer<W> {
             self.header.qual,
         )?;
 
+        record.reject_tags()?;
+
         let record_size = record.configured_size_vbq(
             self.header.paired,
             self.header.flags,

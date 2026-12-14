@@ -84,6 +84,8 @@ pub const MAX_INLINE_SEGMENTS: usize = 8;
 pub struct SequencingRecord<'a> {
     segments: Segments<'a>,
     pub flag: Option<u64>,
+    /// Tags as SAM/BAM aux bytes (see [`Tags`](crate::Tags)); empty for none. CBQ only.
+    pub tags: &'a [u8],
 }
 
 // ponytail: the inline array makes every record ~400 bytes even for one segment; it avoids
@@ -124,6 +126,7 @@ impl<'a> SequencingRecord<'a> {
         Self {
             segments: Segments::Borrowed(segments),
             flag,
+            tags: &[],
         }
     }
 
@@ -156,6 +159,29 @@ impl<'a> SequencingRecord<'a> {
     pub fn flag(mut self, flag: u64) -> Self {
         self.flag = Some(flag);
         self
+    }
+
+    /// Sets the tags: SAM/BAM aux bytes, e.g. from [`TagBuf`](crate::TagBuf) or copied
+    /// from a BAM record. Checked when a CBQ writer takes the record; BQ and VBQ
+    /// writers reject a record with tags.
+    #[inline]
+    #[must_use]
+    pub fn tags(mut self, tags: &'a [u8]) -> Self {
+        self.tags = tags;
+        self
+    }
+
+    /// An error if the record has tags, for formats that cannot store them.
+    pub(crate) fn reject_tags(&self) -> Result<()> {
+        if self.tags.is_empty() {
+            return Ok(());
+        }
+        Err(WriteError::ConfigurationMismatch {
+            attribute: "tags",
+            expected: false,
+            actual: true,
+        }
+        .into())
     }
 
     /// The record's segments.
@@ -269,7 +295,7 @@ impl<'a> SequencingRecord<'a> {
         // CBQ uses 2-bit encoding: 32 nucleotides per u64 word
         const NUCS_PER_WORD: usize = 32;
 
-        let mut size = if has_flags { 8 } else { 0 };
+        let mut size = if has_flags { 8 } else { 0 } + self.tags.len();
         for segment in self.segments().iter().take(num_segments) {
             size += segment.seq.len().div_ceil(NUCS_PER_WORD) * 8;
             if has_headers {

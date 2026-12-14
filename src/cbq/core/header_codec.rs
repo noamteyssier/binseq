@@ -25,7 +25,8 @@
 //! This is the payload of [`Codec::NameTok`](super::Codec::NameTok). Any change to the
 //! layout needs a new codec id.
 //!
-//! Payload: `[ncols varint]` then per column `[kind u8][len varint][body]`.
+//! Payload: `[ncols varint]` then per column `[kind u8][len varint][body]`. Varints are
+//! unsigned LEB128 in their shortest form; longer ones are rejected.
 
 // bit-level coding reads best with the short names of its formulas
 #![allow(clippy::many_single_char_names)]
@@ -39,7 +40,7 @@ use fearless_simd::{Level, dispatch, prelude::*, u8x64};
 use zstd::zstd_safe;
 
 use super::utils::resize_uninit;
-use crate::Result;
+use crate::{Result, error::CbqError};
 
 const MAX_COLS: usize = 256;
 const MAX_DIGITS: usize = 19; // 10^19 - 1 < 2^64
@@ -79,7 +80,7 @@ pub(crate) fn sized_compress(
     Ok(())
 }
 
-fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+pub(super) fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
         out.push((v as u8) | 0x80);
         v >>= 7;
@@ -87,26 +88,31 @@ fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     out.push(v as u8);
 }
 
-/// Bounds-checked cursor over a payload.
-struct Cur<'a>(&'a [u8]);
+/// Bounds-checked cursor over a payload (shared with `tag_codec`).
+pub(super) struct Cur<'a>(pub(super) &'a [u8]);
 impl<'a> Cur<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+    fn bad() -> crate::Error {
+        CbqError::MalformedBlock("truncated payload or bad varint").into()
+    }
+    pub(super) fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         if n > self.0.len() {
-            return Err(bad());
+            return Err(Self::bad());
         }
         let (a, b) = self.0.split_at(n);
         self.0 = b;
         Ok(a)
     }
-    fn u8(&mut self) -> Result<u8> {
+    pub(super) fn u8(&mut self) -> Result<u8> {
         Ok(self.take(1)?[0])
     }
+    /// An unsigned LEB128 varint, which must be in its shortest form.
     fn varint(&mut self) -> Result<u64> {
         let (mut v, mut shift) = (0u64, 0u32);
         loop {
             let b = self.u8()?;
-            if shift > 63 {
-                return Err(bad());
+            // the tenth byte holds bit 63 only; a zero last byte (after the first) is overlong
+            if (shift == 63 && b > 1) || (shift > 0 && b == 0) {
+                return Err(Self::bad());
             }
             v |= u64::from(b & 0x7f) << shift;
             if b < 0x80 {
@@ -115,8 +121,9 @@ impl<'a> Cur<'a> {
             shift += 7;
         }
     }
-    fn len(&mut self) -> Result<usize> {
-        usize::try_from(self.varint()?).map_err(|_| bad())
+    /// A [`varint`](Self::varint) as a `usize`.
+    pub(super) fn len(&mut self) -> Result<usize> {
+        usize::try_from(self.varint()?).map_err(|_| Self::bad())
     }
 }
 
@@ -1253,6 +1260,20 @@ pub(crate) fn decode(
     headers: &mut Vec<u8>,
     lens: &mut Vec<u64>,
 ) -> Result<()> {
+    decode_with(payload, n, max_bytes, false, dctx, headers, lens)
+}
+
+/// [`decode`], each name followed by a NUL (counted in its length and by `max_bytes`) if
+/// `nul`.
+pub(crate) fn decode_with(
+    payload: &[u8],
+    n: usize,
+    max_bytes: usize,
+    nul: bool,
+    dctx: &mut zstd_safe::DCtx,
+    headers: &mut Vec<u8>,
+    lens: &mut Vec<u64>,
+) -> Result<()> {
     let mut cur = Cur(payload);
     let stride = usize::from(cur.u8()?);
     let ncols = cur.len()?;
@@ -1302,7 +1323,7 @@ pub(crate) fn decode(
         .collect();
     let bounds: Vec<usize> = lists
         .iter()
-        .map(|l| l.iter().map(|o| o.max_len()).sum())
+        .map(|l| l.iter().map(|o| o.max_len()).sum::<usize>() + usize::from(nul))
         .collect();
     let start = headers.len();
     // 8 bytes of slack past every row bound for `write_num`'s whole-word writes
@@ -1339,6 +1360,10 @@ pub(crate) fn decode(
                         pos += w;
                     }
                 }
+            }
+            if nul {
+                out[pos] = 0;
+                pos += 1;
             }
             if pos - start > max_bytes {
                 return Err(bad());
@@ -1414,10 +1439,8 @@ fn decode_cols(
                 let z = b.take(zlen)?;
                 let raw_len = b.len()?;
                 // m tokens are separated by m - 1 NULs, which `max_bytes` does not count
-                if raw_len + 1 < m {
-                    return Err(bad());
-                }
-                charge(&mut budget, raw_len + 1 - m)?;
+                let text = raw_len.checked_add(1).and_then(|l| l.checked_sub(m));
+                charge(&mut budget, text.ok_or_else(bad)?)?;
                 let raw = unzstd(dctx, z, raw_len)?;
                 let mut offs = Vec::with_capacity(m + 1);
                 offs.push(0usize);
@@ -1695,13 +1718,15 @@ mod tests {
         let mut run = |payload: &[u8], n: usize, max: usize| {
             decode(payload, n, max, &mut dctx, &mut Vec::new(), &mut Vec::new())
         };
-        // one str column claiming a 2 GiB raw string behind an empty frame
-        let mut body = vec![0u8]; // zlen = 0
-        put_varint(&mut body, 1 << 31);
-        let mut payload = vec![1, 1, K_STR]; // stride 1, one column
-        put_varint(&mut payload, body.len() as u64);
-        payload.extend(&body);
-        assert!(run(&payload, 2, 1 << 20).is_err());
+        // one str column claiming a 2 GiB (or overflowing) raw string behind an empty frame
+        for raw_len in [1 << 31, u64::MAX] {
+            let mut body = vec![0u8]; // zlen = 0
+            put_varint(&mut body, raw_len);
+            let mut payload = vec![1, 1, K_STR]; // stride 1, one column
+            put_varint(&mut payload, body.len() as u64);
+            payload.extend(&body);
+            assert!(run(&payload, 2, 1 << 20).is_err());
+        }
         // a const column repeated over many rows would exceed the byte cap
         let payload = [
             1, 1, K_CONST, 8, b'a', b'a', b'a', b'a', b'a', b'a', b'a', b'a',

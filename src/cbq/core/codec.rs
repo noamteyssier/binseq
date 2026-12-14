@@ -28,6 +28,7 @@ use crate::error::CbqError;
 /// | `Headers` | `num_sequences` little-endian `u64` header lengths, then the concatenated headers |
 /// | `Quality` | concatenated quality scores (`nuclen` bytes) |
 /// | `NChar` | the original byte at each `NPos` position (column only present if any isn't `N`) |
+/// | `Tags` | `num_records` little-endian `u64` tag lengths, then the concatenated SAM/BAM aux bytes of each record (column only present if any record has tags) |
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 #[non_exhaustive]
@@ -39,11 +40,12 @@ pub enum Attribute {
     Headers = 4,
     Quality = 5,
     NChar = 6,
+    Tags = 7,
 }
 
 impl Attribute {
     /// Number of attributes; also the bound on columns per block.
-    pub(crate) const COUNT: usize = 7;
+    pub(crate) const COUNT: usize = 8;
 
     /// All attributes in on-disk (ascending id) order.
     pub const ALL: [Self; Self::COUNT] = [
@@ -54,6 +56,7 @@ impl Attribute {
         Self::Headers,
         Self::Quality,
         Self::NChar,
+        Self::Tags,
     ];
 
     pub(crate) fn from_u8(id: u8) -> Option<Self> {
@@ -71,6 +74,7 @@ impl Attribute {
             Self::Headers => "headers",
             Self::Quality => "quality",
             Self::NChar => "nchar",
+            Self::Tags => "tags",
         }
     }
 }
@@ -99,7 +103,7 @@ impl std::fmt::Display for Attribute {
 /// index used when the file lacks the attribute), and `flag` returns `None`.
 /// [`has_quality`](crate::BinseqRecord::has_quality) still reports the file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AttributeSet(u8);
+pub struct AttributeSet(u16);
 
 impl AttributeSet {
     /// Every attribute.
@@ -148,12 +152,19 @@ pub enum Codec {
     Stored = 0,
     /// One or more concatenated zstd frames.
     Zstd = 1,
-    /// One self-describing [`phrase_codec`] buffer (phrase or trie method). `Quality` only.
+    /// One self-describing [`phrase_codec`] buffer (phrase or trie method). `Quality` only
+    /// as a column; also a stream codec inside [`TagCols`](Self::TagCols).
     Phrase = 2,
     /// Names split into typed columns, each coded on its own (see `header_codec`).
     /// Stands in for the whole `Headers` raw layout: the lengths are implied by the
-    /// tokens. `Headers` only.
+    /// tokens. `Headers` only as a column; also a stream codec for string tags inside
+    /// [`TagCols`](Self::TagCols).
     NameTok = 3,
+    /// Tags split CRAM-style into one stream per tag key and type, plus each record's
+    /// list of tags (see `tag_codec` and `docs/cbq-tags.md`). Each stream is coded with
+    /// `Stored`, `Zstd`, `Phrase` or `NameTok`. Stands in for the whole `Tags` raw layout.
+    /// `Tags` only.
+    TagCols = 4,
 }
 
 impl Codec {
@@ -163,6 +174,7 @@ impl Codec {
             1 => Some(Self::Zstd),
             2 => Some(Self::Phrase),
             3 => Some(Self::NameTok),
+            4 => Some(Self::TagCols),
             _ => None,
         }
     }
@@ -174,6 +186,7 @@ impl Codec {
             Self::Stored | Self::Zstd => true,
             Self::Phrase => attribute == Attribute::Quality,
             Self::NameTok => attribute == Attribute::Headers,
+            Self::TagCols => attribute == Attribute::Tags,
         }
     }
 
@@ -185,6 +198,7 @@ impl Codec {
             Self::Zstd => "zstd",
             Self::Phrase => "phrase",
             Self::NameTok => "name_tok",
+            Self::TagCols => "tag_cols",
         }
     }
 }
@@ -209,7 +223,8 @@ pub enum CodecPolicy {
     Phrase(PhraseMethod),
     /// The smallest of the codecs valid for the attribute, trialled on the writer's first
     /// block and kept for its later blocks. Only `Quality` has more than one candidate
-    /// (zstd and phrase); `Headers` uses [`Codec::NameTok`] where names tokenize; every
+    /// (zstd and phrase); `Headers` uses [`Codec::NameTok`] where names tokenize; `Tags`
+    /// uses [`Codec::TagCols`] where it is smaller than zstd; every
     /// other attribute uses zstd, stored instead in a block that zstd shrinks by less than
     /// [`AUTO_MIN_ZSTD_SAVING`] percent.
     #[default]
@@ -297,7 +312,7 @@ pub(crate) fn encode_into(
 }
 
 /// Appends `data` to `dst` as one phrase-codec buffer coded with `mode`, or stored if it
-/// does not shrink. Returns the codec and the method used ([`Mode::Phrase`] or
+/// does not shrink or is over the codec's 4 GiB limit. Returns the codec and the method used ([`Mode::Phrase`] or
 /// [`Mode::Trie`]; `None` when stored).
 ///
 /// [`Mode::Phrase`]: phrase_codec::Mode::Phrase
@@ -307,6 +322,10 @@ pub(crate) fn phrase_encode_into(
     data: &[u8],
     mode: phrase_codec::Mode,
 ) -> (Codec, Option<phrase_codec::Mode>) {
+    if u32::try_from(data.len()).is_err() {
+        dst.extend_from_slice(data); // `encode_with` would panic
+        return (Codec::Stored, None);
+    }
     let start = dst.len();
     let opts = phrase_codec::Options {
         mode,
@@ -335,13 +354,14 @@ pub(crate) fn phrase_encode_into(
 /// Decodes the phrase-codec buffer `src` into `dst`, replacing its contents with exactly
 /// `expected` bytes. The declared length is checked before anything is allocated.
 pub(crate) fn phrase_decode_into(
+    attribute: Attribute,
     src: &[u8],
     dst: &mut Vec<u8>,
     expected: usize,
     decoder: &mut phrase_codec::Decoder,
 ) -> Result<()> {
     let mismatch = |found: usize| CbqError::ColumnLengthMismatch {
-        attribute: Attribute::Quality,
+        attribute,
         expected: expected as u64,
         found: found as u64,
     };
@@ -376,7 +396,7 @@ pub(crate) fn decode_into(
         Codec::Zstd => dctx
             .decompress(dst, src)
             .map_err(|e| io::Error::other(zstd_safe::get_error_name(e)))?,
-        Codec::Phrase | Codec::NameTok => {
+        Codec::Phrase | Codec::NameTok | Codec::TagCols => {
             return Err(CbqError::UnsupportedCodec {
                 attribute,
                 codec: codec as u8,
@@ -406,13 +426,13 @@ mod tests {
         assert_eq!(
             attrs,
             [
-                "seq_len", "seq", "npos", "flags", "headers", "quality", "nchar"
+                "seq_len", "seq", "npos", "flags", "headers", "quality", "nchar", "tags"
             ]
         );
-        let codecs: Vec<String> = (0..=3)
+        let codecs: Vec<String> = (0..=4)
             .map(|id| Codec::from_u8(id).unwrap().to_string())
             .collect();
-        assert_eq!(codecs, ["stored", "zstd", "phrase", "name_tok"]);
+        assert_eq!(codecs, ["stored", "zstd", "phrase", "name_tok", "tag_cols"]);
     }
 
     /// zstd is kept only when it saves more than `min_saving` percent; else the column
@@ -464,7 +484,14 @@ mod tests {
 
         let mut dec = Vec::new();
         let mut decoder = phrase_codec::Decoder::default();
-        phrase_decode_into(expected, &mut dec, INPUT.len(), &mut decoder).unwrap();
+        phrase_decode_into(
+            Attribute::Quality,
+            expected,
+            &mut dec,
+            INPUT.len(),
+            &mut decoder,
+        )
+        .unwrap();
         assert_eq!(dec, INPUT);
     }
 

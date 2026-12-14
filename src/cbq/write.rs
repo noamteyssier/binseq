@@ -122,6 +122,15 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
         self.block.policies[attribute as usize]
     }
 
+    /// A headless writer into a new buffer that codes as this one does (zstd level, codec
+    /// policies and settled tag codings), for a worker thread of a parallel write.
+    pub(crate) fn new_headless_buffer(&self) -> Result<ColumnarBlockWriter<Vec<u8>>> {
+        let mut writer = ColumnarBlockWriter::new_headless(Vec::new(), self.header())?;
+        writer.set_compression_level(self.compression_level())?;
+        writer.block.copy_policies(&self.block);
+        Ok(writer)
+    }
+
     /// Push a record to the writer.
     ///
     /// Always returns `Ok(true)` on success: CBQ encodes N's explicitly, so records are never skipped.
@@ -164,7 +173,7 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
         if !self.sampling && self.has_records() {
             return Err(WriteError::CodecSampleAfterRecords.into());
         }
-        self.block.settle_quality_policy(&mut self.cctx)?;
+        self.block.settle_policies(&mut self.cctx)?;
         self.sampling = false;
         Ok(())
     }
@@ -709,6 +718,75 @@ mod tests {
             }
             assert_eq!(i, 64);
         }
+        Ok(())
+    }
+
+    /// Tags round-trip under every tags codec, through a merged local writer, with
+    /// blocks that hold no tags at all, and when only tags are decoded.
+    #[test]
+    fn test_tags_roundtrip() -> Result<()> {
+        use crate::cbq::{AttributeSet, Codec, CodecPolicy};
+        use crate::{TagBuf, TagValue};
+        let tags = |i: usize| {
+            let mut b = TagBuf::new();
+            // records 100..200 have none, so some blocks carry no tags column
+            if !(100..200).contains(&i) {
+                b.push_str(b"CB", format!("AAAC{}", i % 13).as_bytes())
+                    .push_int(b"NM", i64::try_from(i).unwrap() * 7);
+                if i.is_multiple_of(4) {
+                    b.push_array(b"ML", &[i as u8; 5]);
+                }
+            }
+            b
+        };
+        let policies = [
+            CodecPolicy::Auto,
+            CodecPolicy::Fixed(Codec::TagCols),
+            CodecPolicy::Fixed(Codec::Zstd),
+            CodecPolicy::Fixed(Codec::Stored),
+        ];
+        for policy in policies {
+            let mut writer = ColumnarBlockWriter::new(Vec::new(), header(1024))?;
+            writer.set_codec_policy(Attribute::Tags, policy)?;
+            let mut local = ColumnarBlockWriter::new_headless(Vec::new(), header(1024))?;
+            for i in 0..300 {
+                let t = tags(i);
+                let seq = b"ACGTACGT";
+                let rec = record!(seq).tags(t.as_bytes());
+                if i < 150 {
+                    writer.push(rec)?
+                } else {
+                    local.push(rec)?
+                };
+            }
+            writer.ingest(&mut local)?;
+            writer.finish()?;
+
+            for only_tags in [false, true] {
+                let mut reader = Reader::new(Cursor::new(writer.inner.clone()))?;
+                if only_tags {
+                    reader.set_decode(AttributeSet::new(&[Attribute::Tags]));
+                }
+                let mut i = 0;
+                while let Some(block) = reader.next_block()? {
+                    for rec in block.records() {
+                        assert_eq!(rec.tags().as_bytes(), tags(i).as_bytes(), "{policy:?} {i}");
+                        i += 1;
+                    }
+                }
+                assert_eq!(i, 300);
+            }
+            let mut reader = Reader::new(Cursor::new(writer.inner))?;
+            let block = reader.next_block()?.unwrap();
+            let rec = block.records().nth(3).unwrap();
+            assert_eq!(rec.tags().get(b"NM"), Some(TagValue::Int(21)));
+        }
+
+        // malformed tags are refused at push and leave the writer usable
+        let mut writer = ColumnarBlockWriter::new(Vec::new(), header(1024))?;
+        assert!(writer.push(record!(b"ACGT").tags(b"CBZno-nul")).is_err());
+        writer.push(record!(b"ACGT"))?;
+        writer.finish()?;
         Ok(())
     }
 

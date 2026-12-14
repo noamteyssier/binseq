@@ -51,6 +51,10 @@ pub enum Error {
     #[error("Generic error: {0}")]
     AnyhowError(#[from] anyhow::Error),
 
+    /// Tag bytes that are not well-formed SAM/BAM aux fields
+    #[error("Malformed tags: {0}")]
+    MalformedTags(&'static str),
+
     /// Generic errors for other unexpected situations
     #[error("Generic error: {0}")]
     GenericError(#[from] Box<dyn StdError + Send + Sync>),
