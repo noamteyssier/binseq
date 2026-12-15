@@ -319,4 +319,60 @@ mod tests {
             0
         );
     }
+
+    /// `decode` accepts its own encoding and rejects each kind of inconsistency.
+    #[test]
+    fn test_index_decode_rejects_inconsistent_headers() {
+        let file = FileHeader::default();
+        let start = file.data_start();
+        let index = Index {
+            ranges: vec![
+                BlockRange::new(start, 10),
+                BlockRange::new(start + 200, 25),
+                BlockRange::new(start + 500, 30),
+            ],
+        };
+        let z = index.encoded().unwrap();
+        let header = IndexHeader::new(index.size(), &z);
+        let data_end = start + 1000;
+        let decoded = header.decode(&z, &file, data_end).unwrap();
+        assert_eq!(decoded.ranges, index.ranges);
+        assert_eq!((decoded.num_records(), decoded.num_blocks()), (30, 3));
+        assert!((decoded.average_block_size() - 250.0).abs() < 1e-9);
+
+        let malformed = |r: Result<Index>, msg: &str| match r {
+            Err(crate::Error::CbqError(CbqError::MalformedIndex(m))) => assert_eq!(m, msg),
+            Err(e) => panic!("{msg}: got {e:?}"),
+            Ok(_) => panic!("{msg}: decoded"),
+        };
+        malformed(
+            header.decode(&z[..z.len() - 1], &file, data_end),
+            "compressed size mismatch",
+        );
+        let mut longer = header;
+        longer.u_bytes += 16;
+        malformed(
+            longer.decode(&z, &file, data_end),
+            "uncompressed size mismatch",
+        );
+        malformed(
+            header.decode(&z, &file, start + 400),
+            "block offset out of order or out of bounds",
+        );
+
+        let mut bytes = header.to_bytes(2).to_vec();
+        bytes[0] ^= 1;
+        assert!(matches!(
+            IndexHeader::from_bytes(&bytes, 2),
+            Err(crate::Error::CbqError(CbqError::InvalidIndexHeaderMagic))
+        ));
+        assert!(matches!(
+            Index::from_bytes(&[0; 15]),
+            Err(crate::Error::CbqError(CbqError::IndexCastingError))
+        ));
+        let one = Index {
+            ranges: vec![BlockRange::new(start, 1)],
+        };
+        assert!(one.average_block_size().abs() < f64::EPSILON);
+    }
 }
