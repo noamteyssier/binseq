@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CBQ streaming readers apply changes to selective decoding and fallback qualities at the next block boundary. Changing settings between records no longer invalidates the current block.
 - CBQ parallel range reads skip empty intersections, including the block starting at the exclusive end of a range.
 - VBQ parallel reads use the reader's default quality score (`set_default_quality_score`) for records without qualities; they always used `?`.
-- Truncated or corrupted VBQ files are read as errors (`ReadError::FileTruncation`) instead of panicking: files shorter than the header, a bad index, and record lengths that run past their block.
+- Truncated or corrupted VBQ files are read as errors (`ReadError::FileTruncation`) instead of panicking or aborting: files shorter than the header, a bad index, record lengths that run past their block, and a corrupt block size (no longer reserved up front when decompressing).
 
 ### Changed
 
