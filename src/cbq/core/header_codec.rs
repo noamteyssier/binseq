@@ -2099,6 +2099,9 @@ mod tests {
             (0..n)
                 .map(|_| [5, 900, 31000, 7][lcg(&mut s) as usize % 4])
                 .collect(), // dict
+            // short and non-decreasing: the only shape cheap enough to price the
+            // dictionary with the running-count lookup (longer sorted runs delta-code)
+            vec![0, 0, 1 << 40],
             (0..n).map(|_| lcg(&mut s) << 31 | lcg(&mut s)).collect(), // wide
             (0..n)
                 .map(|i| if i % 50 == 0 { 1 << 40 } else { i })
