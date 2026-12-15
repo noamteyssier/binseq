@@ -93,7 +93,8 @@ pub struct ColumnarBlock {
     /// The quality codec settled on by this writer's first block under `Auto` / `Fixed(Phrase)`
     qual_choice: Option<QualChoice>,
     /// Each tag stream's codec, settled by the first block where it appears
-    tag_settled: tag_codec::Settled,
+    /// (boxed: inline, it slowed short-read decode by ~5-9% at low thread counts)
+    tag_settled: Box<tag_codec::Settled>,
     /// Phrase decoder (~84 KiB), created on first use
     phrase: PhraseDecoder,
 
@@ -152,7 +153,7 @@ impl ColumnarBlock {
         self.policies[attribute as usize] = policy;
         match attribute {
             Attribute::Quality => self.qual_choice = None,
-            Attribute::Tags => self.tag_settled = tag_codec::Settled::default(),
+            Attribute::Tags => *self.tag_settled = tag_codec::Settled::default(),
             _ => {}
         }
         Ok(())
@@ -161,7 +162,7 @@ impl ColumnarBlock {
     /// Code as `other` does from now on: its codec policies and settled tag codings.
     pub(crate) fn copy_policies(&mut self, other: &Self) {
         self.policies = other.policies;
-        self.tag_settled = other.tag_settled.clone();
+        self.tag_settled.clone_from(&other.tag_settled);
     }
 
     /// Decode only `attributes` (and their dependencies) from blocks read from now on;
