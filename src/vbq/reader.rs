@@ -6,6 +6,7 @@
 //! access and parallel processing.
 
 use std::fs::File;
+use std::io::Read;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
@@ -201,17 +202,19 @@ impl RecordBlock {
         has_header: bool,
         has_flags: bool,
     ) -> Result<()> {
-        // Clear and ensure capacity
         self.rbuf.clear();
-        if self.rbuf.capacity() < self.block_size {
-            self.rbuf.reserve(self.block_size - self.rbuf.capacity());
-        }
-
-        // Reuse the decompression context - avoids allocation!
-        let bytes_read = self
-            .dctx
-            .decompress(&mut self.rbuf, bytes)
-            .map_err(|code| std::io::Error::other(zstd_safe::get_error_name(code)))?;
+        let bytes_read = if self.rbuf.capacity() >= self.block_size {
+            // Reuse the decompression context - avoids allocation!
+            self.dctx
+                .decompress(&mut self.rbuf, bytes)
+                .map_err(|code| std::io::Error::other(zstd_safe::get_error_name(code)))?
+        } else {
+            // First block: grow with the data instead of reserving a block size read
+            // from a possibly corrupt header
+            zstd::stream::read::Decoder::new(bytes)?
+                .take(self.block_size as u64 + 1)
+                .read_to_end(&mut self.rbuf)?
+        };
 
         if bytes_read != self.block_size {
             return Err(ReadError::PartialRecord(bytes_read).into());
@@ -772,7 +775,9 @@ impl ParallelReader for MmapReader {
             .iter()
             .filter(|r| {
                 let iv_start = r.cumulative_records as usize;
-                let iv_end = (r.cumulative_records + u64::from(r.block_records)) as usize;
+                let iv_end =
+                    r.cumulative_records
+                        .saturating_add(u64::from(r.block_records)) as usize;
                 iv_start < range.end && iv_end > range.start
             })
             .copied()
