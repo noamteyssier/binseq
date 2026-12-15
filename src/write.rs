@@ -1383,4 +1383,100 @@ mod tests {
         writer.finish()?;
         Ok(())
     }
+
+    #[test]
+    fn test_format_from_str() {
+        for (names, format) in [
+            (["bq", "BQ", "b"], Format::Bq),
+            (["vbq", "VBQ", "v"], Format::Vbq),
+            (["cbq", "CBQ", "c"], Format::Cbq),
+        ] {
+            for name in names {
+                assert_eq!(name.parse::<Format>(), Ok(format));
+            }
+        }
+        assert!("fastq".parse::<Format>().is_err());
+    }
+
+    /// Bytes of an empty file written by `builder`.
+    fn empty_file(builder: BinseqWriterBuilder) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        builder.build(&mut out)?.finish()?;
+        Ok(out)
+    }
+
+    /// A builder made from a file's header writes the same header.
+    #[test]
+    #[allow(deprecated)]
+    fn test_from_header_round_trips() -> Result<()> {
+        let bq_file = empty_file(
+            BinseqWriterBuilder::new(Format::Bq)
+                .paired(true)
+                .slen(31)
+                .xlen(17)
+                .bitsize(BitSize::Four)
+                .flags(true)
+                .policy(Policy::SetToA),
+        )?;
+        let bq = bq::FileHeader::from_buffer(&bq_file)?;
+        let again = empty_file(BinseqWriterBuilder::from_bq_header(bq))?;
+        assert_eq!(bq::FileHeader::from_buffer(&again)?, bq);
+        assert_eq!((bq.slen, bq.xlen, bq.bits), (31, 17, BitSize::Four));
+
+        let vbq_file = empty_file(
+            BinseqWriterBuilder::new(Format::Vbq)
+                .segments(2)
+                .quality(false)
+                .headers(true)
+                .flags(true)
+                .compression(false)
+                .block_size(8192)
+                .bitsize(BitSize::Four),
+        )?;
+        let read_vbq = |b: &[u8]| vbq::FileHeader::from_reader(&mut &b[..]);
+        let vbq = read_vbq(&vbq_file)?;
+        assert_eq!(
+            read_vbq(&empty_file(BinseqWriterBuilder::from_vbq_header(vbq))?)?,
+            vbq
+        );
+        assert!(!vbq.compressed && !vbq.qual && vbq.headers && vbq.paired);
+        assert_eq!(vbq.block, 8192);
+
+        let cbq_file = empty_file(
+            BinseqWriterBuilder::new(Format::Cbq)
+                .segments(3)
+                .quality(false)
+                .flags(true)
+                .block_size(1 << 16),
+        )?;
+        let cbq = cbq::FileHeader::from_bytes(&cbq_file)?;
+        let again = empty_file(BinseqWriterBuilder::from_cbq_header(cbq))?;
+        assert_eq!(cbq::FileHeader::from_bytes(&again)?, cbq);
+        assert_eq!(cbq.num_segments(), 3);
+        Ok(())
+    }
+
+    /// Records survive `flush` and `ingest_completed` (an `ingest` outside CBQ).
+    #[test]
+    fn test_flush_and_ingest_completed_all_formats() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for format in [Format::Bq, Format::Vbq, Format::Cbq] {
+            let path = dir.path().join(format!("x{}", format.extension()));
+            let mut global = BinseqWriterBuilder::new(format)
+                .slen(12)
+                .build(std::fs::File::create(&path)?)?;
+            let rec = || SequencingRecord::new().segment(SequencingSegment::new(b"ACGTACGTACGT"));
+            global.push(rec())?;
+            global.flush()?;
+            let mut local = global.new_headless_buffer()?;
+            local.push(rec())?;
+            global.ingest_completed(&mut local)?;
+            global.ingest(&mut local)?; // drains whatever ingest_completed left
+            global.push(rec())?;
+            global.finish()?;
+            let reader = crate::BinseqReader::new(&path)?;
+            assert_eq!(reader.num_records()?, Some(3), "{format:?}");
+        }
+        Ok(())
+    }
 }
