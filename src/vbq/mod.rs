@@ -3,9 +3,9 @@
 //! VBQ is a binary format for variable-length nucleotide sequences with optional
 //! quality scores, headers, and per-block ZSTD compression.
 //!
-//! **Writing VBQ is deprecated since 0.12.0.** [`cbq`](crate::cbq) supersedes it
+//! **Writing VBQ is deprecated since 0.12.0.** [`crate::cbq`] supersedes it
 //! with better compression and read throughput. Reading VBQ files
-//! ([`MmapReader`](crate::vbq::MmapReader), [`BinseqReader`](crate::BinseqReader)) stays supported;
+//! ([`MmapReader`](crate::vbq::MmapReader), [`crate::BinseqReader`]) stays supported;
 //! [`Writer`](crate::vbq::Writer) and [`WriterBuilder`](crate::vbq::WriterBuilder) will be removed in a future release.
 //!
 //! Records are row-based: each record stores its fields contiguously

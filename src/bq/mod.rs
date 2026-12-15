@@ -3,12 +3,12 @@
 //! BQ (`*.bq`) is the BINSEQ variant for **fixed-length** records without
 //! quality scores. Its uniform record size gives constant-time random access
 //! with minimal overhead. For variable-length records and optional quality
-//! scores use [`cbq`](crate::cbq).
+//! scores use [`crate::cbq`].
 //!
 //! **Writing BQ is deprecated since 0.12.0.** BQ cannot store qualities, headers or
-//! `N` bases, so it is not lossless; write [`cbq`](crate::cbq) instead. Reading BQ files
+//! `N` bases, so it is not lossless; write [`crate::cbq`] instead. Reading BQ files
 //! ([`MmapReader`](crate::bq::MmapReader), [`StreamReader`](crate::bq::StreamReader),
-//! [`BinseqReader`](crate::BinseqReader)) stays supported;
+//! [`crate::BinseqReader`]) stays supported;
 //! [`Writer`](crate::bq::Writer) and [`WriterBuilder`](crate::bq::WriterBuilder) will be removed in a future release.
 //!
 //! For detailed information on the file format, see our [paper](https://www.biorxiv.org/content/10.1101/2025.04.08.647863v1).
@@ -81,7 +81,7 @@
 //!
 //! Nucleotides are 2-bit encoded (A=00, C=01, G=10, T=11) into little-endian
 //! u64 words of 32 bases each, zero-padded in the final word. Non-ACGT characters
-//! are unsupported; see [`Policy`](crate::Policy) for handling options and
+//! are unsupported; see [`crate::Policy`] for handling options and
 //! [`bitnuc`] for implementation details.
 
 mod header;

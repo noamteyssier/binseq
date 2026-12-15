@@ -211,7 +211,8 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
 
     /// Writes the last block and the index, then flushes the inner writer.
     ///
-    /// Must be called: a stream without its index reads as truncated.
+    /// Call once after the last write. A stream without its index reads as truncated.
+    /// Use [`flush`](Self::flush) to make records visible while continuing to write.
     pub fn finish(&mut self) -> Result<()> {
         self.flush_block()?;
         self.write_index()?;
