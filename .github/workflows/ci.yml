@@ -37,9 +37,14 @@ jobs:
         with:
           tool: cargo-llvm-cov
       - name: Coverage
-        run: cargo llvm-cov --all-features --lcov --output-path lcov.info
+        # release + ignored: the slow randomized and corrupt-file tests run nowhere else.
+        # Skipped: the RSS test needs its own process, the header codec ones need data.
+        run: >
+          cargo llvm-cov --release --all-features --lcov --output-path lcov.info --
+          --include-ignored --skip bug_crafted_name_tok_amplifies_memory
+          --skip header_codec_profile --skip header_codec_bench
       - name: Summary
-        run: cargo llvm-cov report --summary-only
+        run: cargo llvm-cov report --release --summary-only
       - uses: actions/upload-artifact@v4
         with:
           name: lcov
