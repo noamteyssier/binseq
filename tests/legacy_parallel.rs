@@ -259,3 +259,53 @@ fn corrupt_legacy_files_never_panic() {
     }
     assert!(panics.is_empty(), "{}", panics.join("\n"));
 }
+
+/// The packed sequences of BQ and VBQ records decode to what was written.
+#[test]
+fn packed_sequences_decode_to_written() {
+    let dir = tempfile::tempdir().unwrap();
+    for bitsize in [binseq::BitSize::Two, binseq::BitSize::Four] {
+        let path = dir.path().join("x.bq");
+        let builder = BinseqWriterBuilder::new(Format::Bq)
+            .segments(2)
+            .slen(50)
+            .xlen(40)
+            .flags(true)
+            .bitsize(bitsize);
+        let expected = write(&path, builder, 100, 2, true, false);
+        let reader = binseq::bq::MmapReader::new(&path).unwrap();
+        for (i, e) in expected.iter().enumerate() {
+            let rec = reader.get(i).unwrap();
+            let (mut s, mut x) = (Vec::new(), Vec::new());
+            rec.decode_s(&mut s).unwrap();
+            rec.decode_x(&mut x).unwrap();
+            assert_eq!((&s, &x), (&e[0].0, &e[1].0), "bq {bitsize:?} record {i}");
+            let mut buf = Vec::new();
+            bitsize.decode(rec.xbuf(), 40, &mut buf).unwrap();
+            assert_eq!(buf, e[1].0, "bq {bitsize:?} record {i}");
+        }
+
+        let path = dir.path().join("x.vbq");
+        let builder = BinseqWriterBuilder::new(Format::Vbq)
+            .segments(2)
+            .bitsize(bitsize)
+            .block_size(4096);
+        let expected = write(&path, builder, 100, 2, false, false);
+        let mut reader = binseq::vbq::MmapReader::new(&path).unwrap();
+        let mut block = reader.new_block();
+        let mut i = 0;
+        while reader.read_block_into(&mut block).unwrap() {
+            for rec in block.iter() {
+                assert_eq!(rec.bitsize(), bitsize);
+                for (seg, packed) in [(0, rec.sbuf()), (1, rec.xbuf())] {
+                    let mut buf = Vec::new();
+                    let want = &expected[i][seg].0;
+                    bitsize.decode(packed, want.len(), &mut buf).unwrap();
+                    assert_eq!(&buf, want, "vbq {bitsize:?} record {i}");
+                }
+                i += 1;
+            }
+        }
+        assert_eq!(i, expected.len());
+    }
+}
