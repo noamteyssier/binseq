@@ -1,0 +1,148 @@
+//! BQ and VBQ read back through `BinseqReader::process_parallel` exactly what was written.
+#![allow(deprecated)] // writing BQ and VBQ is deprecated, reading them is not
+
+use std::sync::{Arc, Mutex};
+
+use binseq::write::Format;
+use binseq::{
+    BinseqReader, BinseqRecord, BinseqWriterBuilder, ParallelProcessor, ParallelReader, Result,
+    SequencingRecord, SequencingSegment,
+};
+
+/// (seq, qual, header) per segment
+type Seg = (Vec<u8>, Vec<u8>, Vec<u8>);
+type Record = (u64, Vec<Seg>);
+
+#[derive(Clone, Default)]
+struct Collect(Arc<Mutex<Vec<Record>>>);
+impl ParallelProcessor for Collect {
+    fn process_record<R: BinseqRecord>(&mut self, r: R) -> Result<()> {
+        let segs = (0..r.num_segments())
+            .map(|i| {
+                let s = r.seg_seq(i).to_vec();
+                let q = r.seg_qual(i).to_vec();
+                let h = r.seg_header(i).to_vec();
+                (s, q, h)
+            })
+            .collect();
+        self.0.lock().unwrap().push((r.index(), segs));
+        Ok(())
+    }
+}
+
+fn seq(i: usize, len: usize) -> Vec<u8> {
+    (0..len).map(|j| b"ACGT"[(i * 7 + j * 3) % 4]).collect()
+}
+
+/// Writes `n` records of `segments` segments, returns what was written.
+fn write(
+    path: &std::path::Path,
+    builder: BinseqWriterBuilder,
+    n: usize,
+    segments: usize,
+    fixed: bool,
+) -> Vec<Vec<Seg>> {
+    let mut w = builder.build(std::fs::File::create(path).unwrap()).unwrap();
+    let expected: Vec<Vec<Seg>> = (0..n)
+        .map(|i| {
+            (0..segments)
+                .map(|s| {
+                    let len = if fixed {
+                        50 - s * 10
+                    } else {
+                        20 + (i * 13 + s) % 80
+                    };
+                    let q = vec![b'!' + (i % 40) as u8; len];
+                    (seq(i, len), q, format!("r{i}/{}", s + 1).into_bytes())
+                })
+                .collect()
+        })
+        .collect();
+    for rec in &expected {
+        let segs: Vec<_> = rec
+            .iter()
+            .map(|(s, q, h)| SequencingSegment::new(s).qual(q).header(h))
+            .collect();
+        assert!(
+            w.push(SequencingRecord::from_segments(&segs, None))
+                .unwrap()
+        );
+    }
+    w.finish().unwrap();
+    expected
+}
+
+fn read(path: &std::path::Path, threads: usize) -> (BinseqReader, Vec<Vec<Seg>>) {
+    let open = || {
+        let mut r = BinseqReader::new(path).unwrap();
+        r.set_default_quality_score(b'#');
+        r
+    };
+    let out = Collect::default();
+    open().process_parallel(out.clone(), threads).unwrap();
+    let reader = open();
+    let mut got = std::mem::take(&mut *out.0.lock().unwrap());
+    got.sort_by_key(|(i, _)| *i);
+    assert!(got.iter().enumerate().all(|(i, (idx, _))| *idx == i as u64));
+    (reader, got.into_iter().map(|(_, s)| s).collect())
+}
+
+#[test]
+fn vbq_parallel_matches_written() {
+    let dir = tempfile::tempdir().unwrap();
+    for segments in [1, 2] {
+        for (quality, headers) in [(true, true), (false, false)] {
+            let path = dir.path().join("x.vbq");
+            let builder = BinseqWriterBuilder::new(Format::Vbq)
+                .segments(segments as u8)
+                .quality(quality)
+                .headers(headers)
+                .block_size(4096); // many blocks
+            let expected = write(&path, builder, 500, segments, false);
+            let (reader, got) = read(&path, 3);
+            assert_eq!(reader.num_segments(), segments);
+            assert_eq!(reader.num_records().unwrap(), Some(500));
+            assert!(reader.metadata().is_none());
+            assert_eq!(got.len(), expected.len());
+            for (i, (g, e)) in got.iter().zip(&expected).enumerate() {
+                for ((gs, gq, gh), (es, eq, eh)) in g.iter().zip(e) {
+                    assert_eq!(gs, es, "record {i}");
+                    if quality {
+                        assert_eq!(gq, eq, "record {i}");
+                    } else {
+                        assert_eq!(*gq, vec![b'#'; es.len()], "record {i}");
+                    }
+                    if headers {
+                        assert_eq!(gh, eh, "record {i}");
+                    } else {
+                        assert_eq!(gh, i.to_string().as_bytes());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn bq_parallel_matches_written() {
+    let dir = tempfile::tempdir().unwrap();
+    for segments in [1, 2] {
+        let path = dir.path().join("x.bq");
+        let builder = BinseqWriterBuilder::new(Format::Bq)
+            .segments(segments as u8)
+            .slen(50)
+            .xlen(if segments == 2 { 40 } else { 0 });
+        let expected = write(&path, builder, 300, segments, true);
+        let (reader, got) = read(&path, 3);
+        assert_eq!(reader.num_segments(), segments);
+        assert_eq!(reader.num_records().unwrap(), Some(300));
+        for (i, (g, e)) in got.iter().zip(&expected).enumerate() {
+            assert_eq!(g.len(), segments);
+            for ((gs, gq, gh), (es, _, _)) in g.iter().zip(e) {
+                assert_eq!(gs, es, "record {i}");
+                assert_eq!(*gq, vec![b'#'; es.len()], "record {i}");
+                assert_eq!(gh, i.to_string().as_bytes());
+            }
+        }
+    }
+}
