@@ -443,6 +443,21 @@ mod tests {
         assert_eq!(a.iter().collect::<Vec<_>>(), [1.5, -2.0]);
         assert_eq!(tags.iter().count(), 11);
         assert_eq!(tags.get(b"zz"), None);
+        assert_eq!((&tags).into_iter().count(), 11);
+        let Some(TagValue::Array(a)) = tags.get(b"fi") else {
+            panic!()
+        };
+        assert_eq!(a.as_bytes(), [1, 2, 3]);
+        assert!(!a.is_empty());
+        // hex strings, which TagBuf does not write, read like strings
+        let hex = Tags::parse(b"XHH1AE3\0").unwrap();
+        assert_eq!(hex.get(b"XH"), Some(TagValue::Hex(b"1AE3")));
+    }
+
+    #[test]
+    #[should_panic(expected = "out of range")]
+    fn push_int_out_of_range_panics() {
+        TagBuf::new().push_int(b"NM", i64::from(u32::MAX) + 1);
     }
 
     #[test]
@@ -455,6 +470,9 @@ mod tests {
             b"CBQ\0",              // unknown type
             b"NMi\x01\0\0",        // short int
             b"fiBC\x05\0\0\0\x01", // short array
+            b"fiB",                // no array subtype
+            b"fiBC\x05",           // short array count
+            b"fiBA\x01\0\0\0x",    // char arrays are not BAM
             b"fiBZ\x00\0\0\0",     // bad array type
             b"fiBC\xff\xff\xff\xff",
             b"NMC\x01CBZ\0NMC\x02", // duplicate key
