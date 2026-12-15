@@ -72,6 +72,9 @@ pub struct Reader<R: io::Read> {
     current: Option<(BlockHeader, BlockRange)>,
     /// Next record of the current block for [`next_record`](Self::next_record)
     cursor: usize,
+    // Never mutate buffers or the projection of a partially consumed block.
+    pending_decode: Option<AttributeSet>,
+    pending_quality: Option<u8>,
     /// Records read so far
     num_records: u64,
     index: Option<Index>,
@@ -109,6 +112,8 @@ impl<R: io::Read> Reader<R> {
             dctx: zstd_safe::DCtx::create(),
             current: None,
             cursor: 0,
+            pending_decode: None,
+            pending_quality: None,
             num_records: 0,
             index: None,
             allow_truncated: false,
@@ -129,14 +134,24 @@ impl<R: io::Read> Reader<R> {
         &self.metadata
     }
 
-    /// Update the default quality score for this reader
+    /// Set the fallback quality for files without qualities, starting with the next block.
     pub fn set_default_quality_score(&mut self, score: u8) {
-        self.block.set_default_quality_score(score);
+        self.pending_quality = Some(score);
     }
 
     /// Decode only `attributes` (and their dependencies); see [`AttributeSet`].
+    /// Changes take effect when the next block is decoded.
     pub fn set_decode(&mut self, attributes: AttributeSet) {
-        self.block.set_decode(attributes);
+        self.pending_decode = Some(attributes);
+    }
+
+    fn apply_pending_settings(&mut self) {
+        if let Some(attributes) = self.pending_decode.take() {
+            self.block.set_decode(attributes);
+        }
+        if let Some(score) = self.pending_quality.take() {
+            self.block.set_default_quality_score(score);
+        }
     }
 
     /// End quietly at the last complete block when the stream ends without its index
@@ -161,6 +176,7 @@ impl<R: io::Read> Reader<R> {
         // a block that fails to decode leaves no current block, so `next_record` moves on
         // to the next one instead of reading a half-decoded block
         self.current = None;
+        self.apply_pending_settings();
         self.block
             .decompress_from_bytes(&self.zbuf, header, &mut self.dctx)?;
         self.current = Some((header, range));
@@ -210,7 +226,7 @@ impl<R: io::Read> Reader<R> {
     ///
     /// Returns the stream's record count if it was read to its end.
     fn process_stream<P: ParallelProcessor>(
-        self,
+        mut self,
         processor: &P,
         num_threads: usize,
         range: Range<usize>,
@@ -227,6 +243,7 @@ impl<R: io::Read> Reader<R> {
         }
 
         let num_threads = crate::parallel::clamp_threads(num_threads);
+        self.apply_pending_settings();
         let template = self.block.clone(); // carries the decode settings
         let shared = Mutex::new(Shared {
             reader: self,
@@ -259,7 +276,9 @@ impl<R: io::Read> Reader<R> {
                                             break;
                                         };
                                         let end = b_range.cumulative_records as usize;
-                                        if end - header.num_records as usize >= range.end {
+                                        if end - header.num_records as usize >= range.end
+                                            || (range.is_empty() && end >= range.end)
+                                        {
                                             g.stop = true;
                                             break;
                                         }
@@ -606,13 +625,16 @@ impl ParallelReader for MmapReader {
         let total_records = self.num_records();
         crate::parallel::validate_range(total_records, &range)?;
 
+        if range.is_empty() {
+            return Ok(());
+        }
         let mut iv_start = 0;
         let relevant_blocks = self
             .index
             .iter_blocks()
             .filter(|block| {
                 let iv_end = block.cumulative_records as usize;
-                let relevant = iv_start <= range.end && iv_end > range.start;
+                let relevant = iv_start < range.end && iv_end > range.start;
                 iv_start = iv_end;
                 relevant
             })
@@ -670,6 +692,136 @@ mod tests {
     use crate::BinseqRecord;
 
     const TEST_CBQ_FILE: &str = "./data/subset.cbq";
+
+    fn two_blocks() -> Result<Vec<u8>> {
+        use crate::{
+            SequencingRecord, SequencingSegment, TagBuf,
+            cbq::{ColumnarBlockWriter, FileHeaderBuilder},
+        };
+
+        let header = FileHeaderBuilder::new().qualities(false).build();
+        let mut writer = ColumnarBlockWriter::new(Vec::new(), header)?;
+        let mut tags = TagBuf::new();
+        tags.push_str(b"CB", b"ACGT");
+        for _ in 0..2 {
+            for _ in 0..3 {
+                writer.push(
+                    SequencingRecord::new()
+                        .segment(SequencingSegment::new(b"ACTNG!").header(b"read"))
+                        .tags(tags.as_bytes()),
+                )?;
+            }
+            writer.flush()?;
+        }
+        writer.finish()?;
+        Ok(writer.inner_data().to_vec())
+    }
+
+    #[test]
+    fn test_v2_projection_changes_at_block_boundary() -> Result<()> {
+        let bytes = two_blocks()?;
+        for initially_enabled in [false, true] {
+            let mut reader = Reader::new(bytes.as_slice())?;
+            let projection = |enabled| {
+                if enabled {
+                    AttributeSet::ALL
+                } else {
+                    AttributeSet::new(&[])
+                }
+            };
+            reader.set_decode(projection(initially_enabled));
+            for i in 0..6 {
+                if i == 1 {
+                    reader.set_decode(projection(!initially_enabled));
+                }
+                let r = reader.next_record()?.unwrap();
+                let enabled = (i < 3) == initially_enabled;
+                let expected: &[u8] = if enabled { b"read" } else { b"" };
+                assert_eq!(r.seg_header(0), expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_v2_quality_changes_at_block_boundary() -> Result<()> {
+        let bytes = two_blocks()?;
+        let mut reader = Reader::new(bytes.as_slice())?;
+        reader.set_default_quality_score(b'A');
+        for i in 0..6 {
+            if i == 1 {
+                reader.set_default_quality_score(b'B');
+            }
+            let r = reader.next_record()?.unwrap();
+            assert_eq!(r.seg_qual(0), &[if i < 3 { b'A' } else { b'B' }; 6]);
+        }
+        let bytes = make_small_cbq();
+        let mut reader = Reader::new(bytes.as_slice())?;
+        reader.next_record()?;
+        reader.set_default_quality_score(b'B');
+        while let Some(r) = reader.next_record()? {
+            assert_eq!(r.seg_qual(0), &[b'I'; 30]);
+        }
+        Ok(())
+    }
+
+    #[derive(Clone, Default)]
+    struct CheckV2 {
+        ids: Arc<Mutex<Vec<u64>>>,
+        batches: Arc<AtomicUsize>,
+    }
+    impl ParallelProcessor for CheckV2 {
+        fn process_record<R: BinseqRecord>(&mut self, r: R) -> Result<()> {
+            assert_eq!(r.seg_seq(0), b"ACTNG!");
+            assert_eq!(r.seg_header(0), b"read");
+            assert_eq!(r.tags().as_bytes(), b"CBZACGT\0");
+            self.ids.lock().unwrap().push(r.index());
+            Ok(())
+        }
+        fn on_batch_complete(&mut self) -> Result<()> {
+            self.batches.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_v2_ranges() -> Result<()> {
+        let bytes = two_blocks()?;
+        let mapped = mmap(&bytes)?;
+        assert_eq!(mapped.num_blocks(), 2);
+        for (range, batches) in [
+            (0..3, 1),
+            (2..4, 2),
+            (3..6, 1),
+            (0..0, 0),
+            (2..2, 0),
+            (6..6, 0),
+        ] {
+            for stream in [false, true] {
+                let check = CheckV2::default();
+                if stream {
+                    Reader::new(bytes.as_slice())?.process_parallel_range(
+                        check.clone(),
+                        2,
+                        range.clone(),
+                    )?;
+                } else {
+                    mapped
+                        .clone()
+                        .process_parallel_range(check.clone(), 2, range.clone())?;
+                }
+                let mut ids = check.ids.lock().unwrap();
+                ids.sort_unstable();
+                assert!(ids.iter().copied().eq(range.clone().map(|i| i as u64)));
+                assert_eq!(
+                    check.batches.load(Ordering::Relaxed),
+                    batches,
+                    "{range:?}, stream={stream}"
+                );
+            }
+        }
+        Ok(())
+    }
 
     // ==================== Version 1 compatibility ====================
 
