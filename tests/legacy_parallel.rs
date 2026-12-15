@@ -35,12 +35,16 @@ fn seq(i: usize, len: usize) -> Vec<u8> {
 }
 
 /// Writes `n` records of `segments` segments, returns what was written.
+///
+/// With `ingest`, records go through headless writers in uneven batches, each ingested
+/// into the file's writer: their partial blocks must merge without losing a record.
 fn write(
     path: &std::path::Path,
     builder: BinseqWriterBuilder,
     n: usize,
     segments: usize,
     fixed: bool,
+    ingest: bool,
 ) -> Vec<Vec<Seg>> {
     let mut w = builder.build(std::fs::File::create(path).unwrap()).unwrap();
     let expected: Vec<Vec<Seg>> = (0..n)
@@ -58,16 +62,23 @@ fn write(
                 .collect()
         })
         .collect();
+    let mut local = w.new_headless_buffer().unwrap();
+    let mut batches = [37, 5, 120, 61, 1].into_iter().cycle();
+    let mut left = batches.next().unwrap();
     for rec in &expected {
         let segs: Vec<_> = rec
             .iter()
             .map(|(s, q, h)| SequencingSegment::new(s).qual(q).header(h))
             .collect();
-        assert!(
-            w.push(SequencingRecord::from_segments(&segs, None))
-                .unwrap()
-        );
+        let rec = SequencingRecord::from_segments(&segs, None);
+        if ingest { local.push(rec) } else { w.push(rec) }.unwrap();
+        left -= 1;
+        if ingest && left == 0 {
+            w.ingest(&mut local).unwrap();
+            left = batches.next().unwrap();
+        }
     }
+    w.ingest(&mut local).unwrap();
     w.finish().unwrap();
     expected
 }
@@ -98,7 +109,7 @@ fn vbq_parallel_matches_written() {
                 .quality(quality)
                 .headers(headers)
                 .block_size(4096); // many blocks
-            let expected = write(&path, builder, 500, segments, false);
+            let expected = write(&path, builder, 500, segments, false, false);
             let (reader, got) = read(&path, 3);
             assert_eq!(reader.num_segments(), segments);
             assert_eq!(reader.num_records().unwrap(), Some(500));
@@ -132,7 +143,7 @@ fn bq_parallel_matches_written() {
             .segments(segments as u8)
             .slen(50)
             .xlen(if segments == 2 { 40 } else { 0 });
-        let expected = write(&path, builder, 300, segments, true);
+        let expected = write(&path, builder, 300, segments, true, false);
         let (reader, got) = read(&path, 3);
         assert_eq!(reader.num_segments(), segments);
         assert_eq!(reader.num_records().unwrap(), Some(300));
@@ -143,6 +154,26 @@ fn bq_parallel_matches_written() {
                 assert_eq!(*gq, vec![b'#'; es.len()], "record {i}");
                 assert_eq!(gh, i.to_string().as_bytes());
             }
+        }
+    }
+}
+
+#[test]
+fn vbq_ingested_batches_match_written() {
+    let dir = tempfile::tempdir().unwrap();
+    for compression in [false, true] {
+        let path = dir.path().join("x.vbq");
+        let builder = BinseqWriterBuilder::new(Format::Vbq)
+            .segments(2)
+            .quality(true)
+            .headers(true)
+            .compression(compression)
+            .block_size(4096);
+        let expected = write(&path, builder, 2000, 2, false, true);
+        let (_, got) = read(&path, 4);
+        assert_eq!(got.len(), expected.len(), "compression {compression}");
+        for (i, (g, e)) in got.iter().zip(&expected).enumerate() {
+            assert!(g == e, "compression {compression}: record {i} differs");
         }
     }
 }
