@@ -177,3 +177,64 @@ fn vbq_ingested_batches_match_written() {
         }
     }
 }
+
+/// Reads every record of `path` both ways, ignoring errors.
+fn read_all(path: &std::path::Path) {
+    if let Ok(mut r) = binseq::vbq::MmapReader::new(path) {
+        let mut block = r.new_block();
+        while let Ok(true) = r.read_block_into(&mut block) {
+            for rec in block.iter() {
+                for i in 0..rec.num_segments() {
+                    let _ = (rec.seg_seq(i), rec.seg_qual(i), rec.seg_header(i));
+                }
+            }
+        }
+    }
+    if let Ok(r) = BinseqReader::new(path) {
+        let _ = r.process_parallel(Collect::default(), 2);
+    }
+}
+
+/// Truncated and corrupted BQ and VBQ files are errors, never panics.
+#[test]
+fn corrupt_legacy_files_never_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, corrupt) = (dir.path().join("x"), dir.path().join("c"));
+    let builders = [
+        BinseqWriterBuilder::new(Format::Bq)
+            .segments(2)
+            .slen(50)
+            .xlen(40)
+            .flags(true),
+        BinseqWriterBuilder::new(Format::Vbq)
+            .segments(2)
+            .flags(true)
+            .compression(false),
+        BinseqWriterBuilder::new(Format::Vbq)
+            .segments(2)
+            .flags(true)
+            .compression(true),
+    ];
+    let mut panics = Vec::new();
+    for builder in builders {
+        let builder = builder.quality(true).headers(true).block_size(4096);
+        write(&path, builder, 200, 2, true, false);
+        let bytes = std::fs::read(&path).unwrap();
+        let mut check = |b: &[u8], what: String| {
+            std::fs::write(&corrupt, b).unwrap();
+            if std::panic::catch_unwind(|| read_all(&corrupt)).is_err() {
+                panics.push(what);
+            }
+        };
+        let step = (bytes.len() / 400).max(1);
+        for cut in (0..bytes.len()).step_by(step) {
+            check(&bytes[..cut], format!("truncated at {cut}/{}", bytes.len()));
+        }
+        for i in (0..bytes.len()).step_by(step) {
+            let mut b = bytes.clone();
+            b[i] ^= 0xff;
+            check(&b, format!("flipped {i}/{}", bytes.len()));
+        }
+    }
+    assert!(panics.is_empty(), "{}", panics.join("\n"));
+}

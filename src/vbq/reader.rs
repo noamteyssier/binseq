@@ -190,8 +190,7 @@ impl RecordBlock {
         }
         self.rbuf.clear();
         self.rbuf.extend_from_slice(bytes);
-        self.parse_records(has_quality, has_header, has_flags);
-        Ok(())
+        self.parse_records(has_quality, has_header, has_flags)
     }
 
     /// Decompresses the given bytes and ingests them into the record block.
@@ -218,16 +217,33 @@ impl RecordBlock {
             return Err(ReadError::PartialRecord(bytes_read).into());
         }
 
-        self.parse_records(has_quality, has_header, has_flags);
-        Ok(())
+        self.parse_records(has_quality, has_header, has_flags)
     }
-    /// Parse records from rbuf, storing spans for all data
-    fn parse_records(&mut self, has_quality: bool, has_header: bool, has_flags: bool) {
+    /// Parse records from rbuf, storing spans for all data.
+    ///
+    /// VBQ blocks carry no checksum, so a corrupt length is an error rather than a read
+    /// past the block.
+    fn parse_records(
+        &mut self,
+        has_quality: bool,
+        has_header: bool,
+        has_flags: bool,
+    ) -> Result<()> {
         self.records.clear();
         self.sequences.clear();
 
         let mut pos = 0;
         let bytes = &self.rbuf;
+        // the next `n` bytes as a span, advancing `pos`
+        let take = |pos: &mut usize, n: usize| -> Result<Span> {
+            let start = *pos;
+            *pos = start
+                .checked_add(n)
+                .filter(|&end| end <= bytes.len())
+                .ok_or(ReadError::FileTruncation(start))?;
+            Ok(Span::new(start, n))
+        };
+        let take_u64 = |pos: &mut usize| take(pos, 8).map(|span| read_u64_le(span.slice(bytes)));
 
         loop {
             // Check if we have enough bytes for the minimum record header
@@ -236,84 +252,59 @@ impl RecordBlock {
                 break;
             }
 
-            // Read flag
             let flag = if has_flags {
-                let flag = read_u64_le(&bytes[pos..pos + 8]);
-                pos += 8;
-                Some(flag)
+                Some(take_u64(&mut pos)?)
             } else {
                 None
             };
-
-            // Read lengths
-            let slen = read_u64_le(&bytes[pos..pos + 8]);
-            pos += 8;
-            let xlen = read_u64_le(&bytes[pos..pos + 8]);
-            pos += 8;
+            let slen = take_u64(&mut pos)?;
+            let xlen = take_u64(&mut pos)?;
 
             // Check for end of records
             if slen == 0 {
                 break;
             }
 
-            // Calculate sizes
-            let s_seq_words = encoded_sequence_len(slen, self.bitsize);
-            let x_seq_words = encoded_sequence_len(xlen, self.bitsize);
+            let mut take_seq = |pos: &mut usize, len: u64| -> Result<Span> {
+                let words = encoded_sequence_len(len, self.bitsize);
+                let span = take(pos, words.saturating_mul(8))?;
+                let offset = self.sequences.len();
+                self.sequences.extend(
+                    span.slice(bytes)
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|w| u64::from_le_bytes(*w)),
+                );
+                Ok(Span::new(offset, words))
+            };
+            let take_header = |pos: &mut usize| -> Result<Span> {
+                let len = take_u64(pos)?;
+                take(pos, usize::try_from(len).unwrap_or(usize::MAX))
+            };
+            let empty = Span::new(0, 0);
 
-            // Primary sequence - store span into sequences Vec
-            let s_seq_span = Span::new(self.sequences.len(), s_seq_words);
-            for _ in 0..s_seq_words {
-                let val = read_u64_le(&bytes[pos..pos + 8]);
-                self.sequences.push(val);
-                pos += 8;
-            }
-
-            // Primary quality - store span into rbuf
+            let s_seq_span = take_seq(&mut pos, slen)?;
             let s_qual_span = if has_quality {
-                let span = Span::new(pos, slen as usize);
-                pos += slen as usize;
-                span
+                take(&mut pos, slen as usize)?
             } else {
-                Span::new(0, 0)
+                empty
             };
-
-            // Primary header - store span into rbuf
             let s_header_span = if has_header {
-                let header_len = read_u64_le(&bytes[pos..pos + 8]) as usize;
-                pos += 8;
-                let span = Span::new(pos, header_len);
-                pos += header_len;
-                span
+                take_header(&mut pos)?
             } else {
-                Span::new(0, 0)
+                empty
             };
-
-            // Extended sequence - store span into sequences Vec
-            let x_seq_span = Span::new(self.sequences.len(), x_seq_words);
-            for _ in 0..x_seq_words {
-                let val = read_u64_le(&bytes[pos..pos + 8]);
-                self.sequences.push(val);
-                pos += 8;
-            }
-
-            // Extended quality - store span into rbuf
+            let x_seq_span = take_seq(&mut pos, xlen)?;
             let x_qual_span = if has_quality {
-                let span = Span::new(pos, xlen as usize);
-                pos += xlen as usize;
-                span
+                take(&mut pos, xlen as usize)?
             } else {
-                Span::new(0, 0)
+                empty
             };
-
-            // Extended header - store span into rbuf
             let x_header_span = if has_header && xlen > 0 {
-                let header_len = read_u64_le(&bytes[pos..pos + 8]) as usize;
-                pos += 8;
-                let span = Span::new(pos, header_len);
-                pos += header_len;
-                span
+                take_header(&mut pos)?
             } else {
-                Span::new(0, 0)
+                empty
             };
 
             // Update qbuf size
@@ -338,6 +329,7 @@ impl RecordBlock {
                 has_quality,
             });
         }
+        Ok(())
     }
 
     /// Decodes all sequences in the block at once.
@@ -603,9 +595,10 @@ impl MmapReader {
 
         // Read header from mapped memory
         let header = {
-            let mut header_bytes = [0u8; SIZE_HEADER];
-            header_bytes.copy_from_slice(&mmap[..SIZE_HEADER]);
-            FileHeader::from_bytes(&header_bytes)?
+            let header_bytes = mmap
+                .first_chunk::<SIZE_HEADER>()
+                .ok_or(ReadError::FileTruncation(mmap.len()))?;
+            FileHeader::from_bytes(header_bytes)?
         };
 
         Ok(Self {
@@ -711,8 +704,9 @@ impl MmapReader {
 
     /// Loads the embedded block index from the end of the file.
     pub fn load_index(&self) -> Result<BlockIndex> {
-        let start_pos_magic = self.mmap.len() - 8;
-        let start_pos_index_size = start_pos_magic - 8;
+        let truncated = || ReadError::FileTruncation(self.mmap.len());
+        let start_pos_index_size = self.mmap.len().checked_sub(16).ok_or_else(truncated)?;
+        let start_pos_magic = start_pos_index_size + 8;
 
         // Validate the magic number
         let magic = read_u64_le(&self.mmap[start_pos_magic..]);
@@ -724,7 +718,10 @@ impl MmapReader {
         let index_size = read_u64_le(&self.mmap[start_pos_index_size..start_pos_magic]);
 
         // Determine the start position of the index bytes
-        let start_pos_index = start_pos_index_size - index_size as usize;
+        let start_pos_index = usize::try_from(index_size)
+            .ok()
+            .and_then(|size| start_pos_index_size.checked_sub(size))
+            .ok_or_else(truncated)?;
 
         // Slice into the index bytes
         let index_bytes = &self.mmap[start_pos_index..start_pos_index_size];
@@ -822,7 +819,11 @@ impl ParallelReader for MmapReader {
 
                         // Skip the block header to get to data
                         let block_start = block_range.start_offset as usize + SIZE_BLOCK_HEADER;
-                        let block_data = &mmap[block_start..block_start + block_range.len as usize];
+                        // a corrupt index may point past the file
+                        let block_data = mmap
+                            .get(block_start..)
+                            .and_then(|b| b.get(..block_range.len as usize))
+                            .ok_or(ReadError::FileTruncation(block_start))?;
 
                         // Ingest data according to the compression setting
                         if header.compressed {
