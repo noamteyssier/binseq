@@ -427,4 +427,35 @@ mod tests {
         );
         assert!(!header.has_headers() && !header.has_qualities());
     }
+
+    #[test]
+    #[allow(deprecated)]
+    fn test_flags_segments_and_display() {
+        let mut header = FileHeaderBuilder::default()
+            .segments(3)
+            .qualities(false)
+            .headers(false)
+            .block_size(4096)
+            .build();
+        assert!(header.is_paired() && !header.has_flags());
+        header.set_qualities();
+        header.set_headers();
+        header.set_flags();
+        assert!(header.has_qualities() && header.has_headers() && header.has_flags());
+        assert_eq!(
+            header.to_string(),
+            format!(
+                "CBQ {{ version: {FILE_VERSION}, segments: 3, qualities: true, headers: true, \
+                 flags: true, block_size: 4096, writer: {WRITER} }}"
+            )
+        );
+
+        header.writer = [0; 32];
+        header.version = 1; // segments come from the paired flag
+        header.presence_flags &= !PRESENCE_PAIRED;
+        assert_eq!(header.num_segments(), 1);
+        assert!(header.to_string().ends_with("writer: unknown }"));
+        header.presence_flags |= PRESENCE_PAIRED;
+        assert_eq!(header.num_segments(), 2);
+    }
 }
