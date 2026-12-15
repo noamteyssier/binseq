@@ -308,12 +308,18 @@ mod tests {
         let record = triple();
         assert_eq!(record.sseq(), b"ACGT");
         assert_eq!(record.xseq(), b"TT");
+        assert_eq!(record.squal(), b"IIII");
         assert_eq!(record.xqual(), b"FF");
-        assert_eq!(record.xlen(), 2);
+        assert_eq!(record.sheader(), b"7");
+        assert_eq!(record.xheader(), b"7");
+        assert_eq!((record.slen(), record.xlen()), (4, 2));
+        assert_eq!(record.decode_x_alloc().unwrap(), b"TT");
         assert!(record.is_paired());
         let mut buf = Vec::new();
+        record.decode_s(&mut buf).unwrap();
         record.decode_x(&mut buf).unwrap();
-        assert_eq!(buf, b"TT");
+        assert_eq!(buf, b"ACGTTT");
+        assert!(record.tags().is_empty());
 
         let record = single();
         assert_eq!(record.xseq(), b"");
@@ -321,5 +327,6 @@ mod tests {
         assert_eq!(record.xlen(), 0);
         assert!(!record.is_paired());
         assert_eq!(record.decode_s_alloc().unwrap(), b"ACGT");
+        assert_eq!(record.decode_x_alloc().unwrap(), b"");
     }
 }
