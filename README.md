@@ -21,6 +21,9 @@ Two earlier variants remain readable:
 
 BQ and VBQ store single or paired sequences. CBQ stores any number of segments per record (for example R1, R2 and an index read), and a key-value metadata section such as segment names.
 
+CBQ records can also carry ordered SAM/BAM auxiliary fields shared by their segments.
+See the [CBQ tag specification](https://github.com/noamteyssier/binseq/blob/main/docs/cbq-tags.md) for types, validation and storage.
+
 ## Compatibility
 
 binseq 0.12 writes CBQ format version 2, which records the codec of every column and lets new codecs be added without another format change.

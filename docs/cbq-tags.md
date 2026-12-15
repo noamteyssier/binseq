@@ -1,6 +1,6 @@
 # CBQ per-record tags
 
-Status: draft for binseq 0.12.0. This document is normative for the `Tags` attribute and
+CBQ v2, binseq 0.12.0. This document is normative for the `Tags` attribute and
 the `TagCols` codec. The rest of the
 CBQ format is described in the `cbq` module docs.
 

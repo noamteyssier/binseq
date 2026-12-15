@@ -98,9 +98,10 @@ impl std::fmt::Display for Attribute {
 ///   counts and `nuclen` of the block header and the paired flag of the file header, which are
 ///   always read.
 ///
-/// Fields of an attribute that was not decoded read as empty: `sseq`/`xseq`, `squal`/`xqual`
-/// and `sheader`/`xheader` return empty slices (not the default quality score or the record
-/// index used when the file lacks the attribute), and `flag` returns `None`.
+/// For columns present in the file but skipped during decode, `seg_seq`, `seg_qual`
+/// and `seg_header` return empty slices, `flag` returns `None` and `tags` is empty.
+/// If the file lacks qualities or headers, records supply the default quality
+/// score or the record index, respectively.
 /// [`has_quality`](crate::BinseqRecord::has_quality) still reports the file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AttributeSet(u16);

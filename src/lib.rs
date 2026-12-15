@@ -13,6 +13,23 @@
 //! - [`ParallelProcessor`] — parallel processing of records with arbitrary per-record logic
 //! - [`Policy`] — configurable handling of invalid nucleotides when encoding BQ/VBQ (CBQ stores `N` natively)
 //!
+//! # CBQ tags
+//!
+//! Each record can carry ordered SAM/BAM auxiliary fields shared by its segments.
+//! Pass existing BAM auxiliary bytes to [`SequencingRecord::tags`] or build them with [`TagBuf`].
+//!
+//! ```rust
+//! use binseq::{SequencingRecord, SequencingSegment, TagBuf};
+//!
+//! let mut tags = TagBuf::new();
+//! tags.push_str(b"CB", b"ACGT").push_int(b"NM", 2);
+//! let record = SequencingRecord::new()
+//!     .segment(SequencingSegment::new(b"ACGT"))
+//!     .tags(tags.as_bytes());
+//! ```
+//!
+//! Read a field with `record.tags().get(b"CB")` on a decoded `BinseqRecord`.
+//!
 //! # Example: Parallel Processing
 //!
 //! ```

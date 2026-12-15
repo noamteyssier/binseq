@@ -6,21 +6,21 @@
 //! ## Overview
 //!
 //! Records are grouped into blocks; within each block every record attribute
-//! (lengths, sequences, quality scores, headers, flags) is stored as a separate
+//! (lengths, sequences, quality scores, headers, flags, tags) is stored as a separate
 //! column, and each column is compressed independently with its own codec. Compared to the
 //! row-based VBQ this gives better compression ratios, faster reads
 //! (pay-per-use decompression), and simpler record parsing.
 //!
 //! Sequences are two-bit encoded and lossless by default: the positions of
-//! ambiguous nucleotides (`N`) are tracked in an Elias-Fano encoded column and
-//! backfilled on decode.
+//! non-`ACGT` bytes are tracked in an Elias-Fano encoded column. When any such
+//! byte differs from `N`, the NChar column preserves the original bytes.
 //!
 //! ## Usage
 //!
-//! Write CBQ files through [`BinseqWriterBuilder`](crate::BinseqWriterBuilder)
+//! Write CBQ files through [`crate::BinseqWriterBuilder`]
 //! (or [`ColumnarBlockWriter`](crate::cbq::ColumnarBlockWriter) directly), and read
 //! them with [`MmapReader`](crate::cbq::MmapReader) via the
-//! [`ParallelProcessor`](crate::ParallelProcessor) trait — see the crate-level example.
+//! [`crate::ParallelProcessor`] trait — see the crate-level example.
 //!
 //! ## File Structure
 //!
@@ -89,7 +89,9 @@
 //! file header ([`FileHeader::num_segments`](crate::cbq::FileHeader::num_segments)). The
 //! per-sequence columns (`SeqLen`, `Seq`, `NPos`, `Headers`, `Quality`) hold every segment
 //! of a record in order, so record `r`'s segment `i` is entry `r * num_segments + i`;
-//! `Flags` has one entry per record.
+//! `Flags` and `Tags` have one entry per record. See the
+//! [tag specification](https://github.com/noamteyssier/binseq/blob/main/docs/cbq-tags.md)
+//! for the auxiliary field layout and the TagCols codec.
 //!
 //! Version 1 files (seven fixed zstd columns, no checksums) remain readable.
 
