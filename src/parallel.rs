@@ -478,4 +478,44 @@ mod testing {
             assert_eq!(*processor.n_records.lock(), num_records);
         }
     }
+
+    /// `set_decode` limits what CBQ decodes (file and stream) and changes nothing for BQ
+    /// and VBQ, which always decode everything.
+    #[test]
+    #[allow(deprecated)]
+    fn test_set_decode_every_reader() {
+        #[derive(Clone, Default)]
+        struct Lens(Arc<Mutex<(usize, usize)>>); // (bases, quality scores)
+        impl ParallelProcessor for Lens {
+            fn process_record<R: BinseqRecord>(&mut self, r: R) -> Result<()> {
+                let mut l = self.0.lock();
+                l.0 += r.seg_seq(0).len();
+                l.1 += r.seg_qual(0).len();
+                Ok(())
+            }
+        }
+        let seq_only = cbq::AttributeSet::new(&[cbq::Attribute::Seq]);
+        let lens = |mut reader: BinseqReader, attributes: Option<cbq::AttributeSet>| {
+            assert_eq!(reader.is_paired(), reader.num_segments() > 1);
+            if let Some(a) = attributes {
+                reader.set_decode(a);
+            }
+            let lens = Lens::default();
+            reader.process_parallel(lens.clone(), 2).unwrap();
+            *lens.0.lock()
+        };
+        for ext in ["bq", "vbq", "cbq"] {
+            let path = format!("./data/subset.{ext}");
+            let all = lens(BinseqReader::new(&path).unwrap(), None);
+            let some = lens(BinseqReader::new(&path).unwrap(), Some(seq_only));
+            assert!(all.0 > 0 && all.1 > 0, "{ext}");
+            if ext == "cbq" {
+                assert_eq!(some, (all.0, 0), "{ext}");
+                let stream = BinseqReader::from_reader(File::open(&path).unwrap()).unwrap();
+                assert_eq!(lens(stream, Some(seq_only)), some);
+            } else {
+                assert_eq!(some, all, "{ext}");
+            }
+        }
+    }
 }
