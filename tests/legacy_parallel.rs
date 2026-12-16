@@ -11,7 +11,7 @@ use binseq::{
 
 /// (seq, qual, header) per segment
 type Seg = (Vec<u8>, Vec<u8>, Vec<u8>);
-type Record = (u64, Vec<Seg>);
+type Record = (u64, Option<u64>, Vec<Seg>);
 
 #[derive(Clone, Default)]
 struct Collect(Arc<Mutex<Vec<Record>>>);
@@ -25,16 +25,21 @@ impl ParallelProcessor for Collect {
                 (s, q, h)
             })
             .collect();
-        self.0.lock().unwrap().push((r.index(), segs));
+        self.0.lock().unwrap().push((r.index(), r.flag(), segs));
         Ok(())
     }
+}
+
+fn flag(i: usize) -> u64 {
+    3 * i as u64
 }
 
 fn seq(i: usize, len: usize) -> Vec<u8> {
     (0..len).map(|j| b"ACGT"[(i * 7 + j * 3) % 4]).collect()
 }
 
-/// Writes `n` records of `segments` segments, returns what was written.
+/// Writes `n` records of `segments` segments (record `i` flagged `3 * i`), returns what
+/// was written.
 ///
 /// With `ingest`, records go through headless writers in uneven batches, each ingested
 /// into the file's writer: their partial blocks must merge without losing a record.
@@ -65,12 +70,12 @@ fn write(
     let mut local = w.new_headless_buffer().unwrap();
     let mut batches = [37, 5, 120, 61, 1].into_iter().cycle();
     let mut left = batches.next().unwrap();
-    for rec in &expected {
+    for (i, rec) in expected.iter().enumerate() {
         let segs: Vec<_> = rec
             .iter()
             .map(|(s, q, h)| SequencingSegment::new(s).qual(q).header(h))
             .collect();
-        let rec = SequencingRecord::from_segments(&segs, None);
+        let rec = SequencingRecord::from_segments(&segs, Some(flag(i)));
         if ingest { local.push(rec) } else { w.push(rec) }.unwrap();
         left -= 1;
         if ingest && left == 0 {
@@ -83,7 +88,8 @@ fn write(
     expected
 }
 
-fn read(path: &std::path::Path, threads: usize) -> (BinseqReader, Vec<Vec<Seg>>) {
+/// Records of `path` read in parallel: the reader, their segments and their flags.
+fn read(path: &std::path::Path, threads: usize) -> (BinseqReader, Vec<Vec<Seg>>, Vec<Option<u64>>) {
     let open = || {
         let mut r = BinseqReader::new(path).unwrap();
         r.set_default_quality_score(b'#');
@@ -93,9 +99,14 @@ fn read(path: &std::path::Path, threads: usize) -> (BinseqReader, Vec<Vec<Seg>>)
     open().process_parallel(out.clone(), threads).unwrap();
     let reader = open();
     let mut got = std::mem::take(&mut *out.0.lock().unwrap());
-    got.sort_by_key(|(i, _)| *i);
-    assert!(got.iter().enumerate().all(|(i, (idx, _))| *idx == i as u64));
-    (reader, got.into_iter().map(|(_, s)| s).collect())
+    got.sort_by_key(|(i, ..)| *i);
+    assert!(
+        got.iter()
+            .enumerate()
+            .all(|(i, (idx, ..))| *idx == i as u64)
+    );
+    let flags = got.iter().map(|(_, f, _)| *f).collect();
+    (reader, got.into_iter().map(|(.., s)| s).collect(), flags)
 }
 
 #[test]
@@ -110,7 +121,7 @@ fn vbq_parallel_matches_written() {
                 .headers(headers)
                 .block_size(4096); // many blocks
             let expected = write(&path, builder, 500, segments, false, false);
-            let (reader, got) = read(&path, 3);
+            let (reader, got, _) = read(&path, 3);
             assert_eq!(reader.num_segments(), segments);
             assert_eq!(reader.num_records().unwrap(), Some(500));
             assert!(reader.metadata().is_none());
@@ -138,21 +149,30 @@ fn vbq_parallel_matches_written() {
 fn bq_parallel_matches_written() {
     let dir = tempfile::tempdir().unwrap();
     for segments in [1, 2] {
-        let path = dir.path().join("x.bq");
-        let builder = BinseqWriterBuilder::new(Format::Bq)
-            .segments(segments as u8)
-            .slen(50)
-            .xlen(if segments == 2 { 40 } else { 0 });
-        let expected = write(&path, builder, 300, segments, true, false);
-        let (reader, got) = read(&path, 3);
-        assert_eq!(reader.num_segments(), segments);
-        assert_eq!(reader.num_records().unwrap(), Some(300));
-        for (i, (g, e)) in got.iter().zip(&expected).enumerate() {
-            assert_eq!(g.len(), segments);
-            for ((gs, gq, gh), (es, _, _)) in g.iter().zip(e) {
-                assert_eq!(gs, es, "record {i}");
-                assert_eq!(*gq, vec![b'#'; es.len()], "record {i}");
-                assert_eq!(gh, i.to_string().as_bytes());
+        for flags in [false, true] {
+            for bitsize in [binseq::BitSize::Two, binseq::BitSize::Four] {
+                let path = dir.path().join("x.bq");
+                let builder = BinseqWriterBuilder::new(Format::Bq)
+                    .segments(segments as u8)
+                    .slen(50)
+                    .xlen(if segments == 2 { 40 } else { 0 })
+                    .flags(flags)
+                    .bitsize(bitsize);
+                let expected = write(&path, builder, 300, segments, true, false);
+                let (reader, got, got_flags) = read(&path, 3);
+                assert_eq!(reader.num_segments(), segments);
+                assert_eq!(reader.num_records().unwrap(), Some(300));
+                for (i, (g, e)) in got.iter().zip(&expected).enumerate() {
+                    let what =
+                        format!("{segments} segments, flags {flags}, {bitsize:?}: record {i}");
+                    assert_eq!(got_flags[i], flags.then(|| flag(i)), "{what}");
+                    assert_eq!(g.len(), segments, "{what}");
+                    for ((gs, gq, gh), (es, _, _)) in g.iter().zip(e) {
+                        assert_eq!(gs, es, "{what}");
+                        assert_eq!(*gq, vec![b'#'; es.len()], "{what}");
+                        assert_eq!(gh, i.to_string().as_bytes(), "{what}");
+                    }
+                }
             }
         }
     }
@@ -170,7 +190,7 @@ fn vbq_ingested_batches_match_written() {
             .compression(compression)
             .block_size(4096);
         let expected = write(&path, builder, 2000, 2, false, true);
-        let (_, got) = read(&path, 4);
+        let (_, got, _) = read(&path, 4);
         assert_eq!(got.len(), expected.len(), "compression {compression}");
         for (i, (g, e)) in got.iter().zip(&expected).enumerate() {
             assert!(g == e, "compression {compression}: record {i} differs");
@@ -230,7 +250,8 @@ fn corrupt_legacy_files_never_panic() {
         for cut in (0..bytes.len()).step_by(step) {
             check(&bytes[..cut], format!("truncated at {cut}/{}", bytes.len()));
         }
-        for i in (0..bytes.len()).step_by(step) {
+        // every header byte, then a sample of the rest
+        for i in (0..64.min(bytes.len())).chain((64..bytes.len()).step_by(step)) {
             let mut b = bytes.clone();
             b[i] ^= 0xff;
             check(&b, format!("flipped {i}/{}", bytes.len()));
