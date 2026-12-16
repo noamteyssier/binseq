@@ -641,11 +641,6 @@ impl BlockWriter {
             .drain(..)
             .for_each(|start| self.starts.push(start + self.pos));
 
-        // Left shift all remaining starts in other
-        other.starts.iter_mut().for_each(|x| {
-            *x -= n_bytes;
-        });
-
         // Shift position cursors
         self.pos += n_bytes;
 
@@ -1148,6 +1143,24 @@ mod tests {
             }
         }
         assert_eq!(n, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn test_record_larger_than_block_is_error() -> super::Result<()> {
+        let header = FileHeaderBuilder::new().block(64).build();
+        let mut writer = WriterBuilder::default().header(header).build(Vec::new())?;
+        let long = vec![b'A'; 1000];
+        let err = writer
+            .push(SequencingRecord::new().segment(SequencingSegment::new(&long)))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::Error::WriteError(WriteError::RecordSizeExceedsMaximumBlockSize(_, 64))
+            ),
+            "{err:?}"
+        );
         Ok(())
     }
 }
