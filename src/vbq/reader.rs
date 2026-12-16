@@ -812,10 +812,9 @@ impl ParallelReader for MmapReader {
                 // Get block ranges for this thread
                 let thread_blocks = &relevant_blocks[start_block_idx..end_block_idx];
 
+                // Block reused for processing within the thread
+                let mut record_block = self.new_block();
                 let handle = s.spawn(move || -> Result<()> {
-                    // Create block to reuse for processing (within thread)
-                    let mut record_block = RecordBlock::new(header.bits, header.block as usize);
-
                     // Process each assigned block
                     for &block_range in thread_blocks {
                         // Clear the block for reuse
