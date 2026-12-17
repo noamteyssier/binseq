@@ -56,3 +56,8 @@ required-features = ["paraseq"]
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
+
+# ponytail: temporary, until a paraseq release has `on_batch_released` (branch perf/encode-parallel);
+# then drop this and require that version.
+[patch.crates-io]
+paraseq = { path = "../paraseq-encode-par" }

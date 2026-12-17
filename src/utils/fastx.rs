@@ -282,7 +282,7 @@ impl<'a> Encoder<'a> {
     /// Runs in batch order when ordered, so it only moves records: an ordered CBQ batch
     /// hands its block encoding back to this thread (see `compress_pending`).
     fn flush_batch(&mut self) -> paraseq::Result<()> {
-        self.compress_pending()?; // a no-op unless a batch held no records
+        self.compress_pending()?; // a no-op: on_batch_released did it
         let mut writer = self.writer.lock();
         match (&mut *writer, &mut self.thread_writer) {
             (BinseqWriter::Cbq(w), BinseqWriter::Cbq(t)) if self.ordered => {
@@ -293,8 +293,8 @@ impl<'a> Encoder<'a> {
         }
         .map_err(IntoParaseqError::into_paraseq_error)
     }
-    /// Encodes the block `flush_batch` left this thread, outside the writer's lock, and
-    /// hands it back to be written in turn.
+    /// Encodes the block `flush_batch` left this thread, outside the writer's lock and
+    /// after the order gate let later batches through, and hands it back to be written in turn.
     fn compress_pending(&mut self) -> paraseq::Result<()> {
         let (Some(turn), BinseqWriter::Cbq(t)) = (self.pending.take(), &mut self.thread_writer)
         else {
@@ -318,7 +318,6 @@ impl<'a> Encoder<'a> {
 
 impl<Rf: Record> ParallelProcessor<Rf> for Encoder<'_> {
     fn process_record(&mut self, record: Rf) -> paraseq::Result<()> {
-        self.compress_pending()?;
         let seq = record.seq();
         let seq_record = SequencingRecord::new().segment(
             SequencingSegment::new(&seq)
@@ -335,6 +334,10 @@ impl<Rf: Record> ParallelProcessor<Rf> for Encoder<'_> {
         self.flush_batch()
     }
 
+    fn on_batch_released(&mut self) -> paraseq::Result<()> {
+        self.compress_pending()
+    }
+
     fn on_thread_complete(&mut self) -> paraseq::Result<()> {
         self.complete_thread()
     }
@@ -346,7 +349,6 @@ impl<Rf: Record> ParallelProcessor<Rf> for Encoder<'_> {
 
 impl<Rf: Record> PairedParallelProcessor<Rf> for Encoder<'_> {
     fn process_record_pair(&mut self, record1: Rf, record2: Rf) -> paraseq::Result<()> {
-        self.compress_pending()?;
         let sseq = record1.seq();
         let xseq = record2.seq();
         let seq_record = SequencingRecord::new()
@@ -371,6 +373,10 @@ impl<Rf: Record> PairedParallelProcessor<Rf> for Encoder<'_> {
         self.flush_batch()
     }
 
+    fn on_batch_released(&mut self) -> paraseq::Result<()> {
+        self.compress_pending()
+    }
+
     fn on_thread_complete(&mut self) -> paraseq::Result<()> {
         self.complete_thread()
     }
@@ -382,13 +388,16 @@ impl<Rf: Record> PairedParallelProcessor<Rf> for Encoder<'_> {
 
 impl<Rf: Record> MultiParallelProcessor<Rf> for Encoder<'_> {
     fn process_multi_record(&mut self, records: &[Rf]) -> paraseq::Result<()> {
-        self.compress_pending()?;
         with_record(records, |record| self.thread_writer.push(record).map(drop))
             .map_err(IntoParaseqError::into_paraseq_error)
     }
 
     fn on_batch_complete(&mut self) -> paraseq::Result<()> {
         self.flush_batch()
+    }
+
+    fn on_batch_released(&mut self) -> paraseq::Result<()> {
+        self.compress_pending()
     }
 
     fn on_thread_complete(&mut self) -> paraseq::Result<()> {
