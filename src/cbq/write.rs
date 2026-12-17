@@ -1,4 +1,6 @@
-use std::{collections::BTreeMap, io};
+#[cfg(feature = "paraseq")]
+use std::collections::BTreeMap;
+use std::io;
 
 use zstd::zstd_safe;
 
@@ -40,8 +42,10 @@ struct Reorder {
     /// The next turn to write
     written: usize,
     /// Compressed blocks (bytes and headers) that came back before their turn
+    #[cfg(feature = "paraseq")]
     ready: BTreeMap<usize, (Vec<u8>, Vec<BlockHeader>)>,
 }
+#[cfg(feature = "paraseq")]
 impl Reorder {
     fn take_turn(&mut self) -> usize {
         self.next += 1;
@@ -327,6 +331,7 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
     }
 }
 
+#[cfg(feature = "paraseq")]
 impl<W: io::Write> ColumnarBlockWriter<W> {
     /// Ingests all of `other` after the records already here, like [`ingest`](Self::ingest),
     /// but leaves the block encoding to the caller, so it can run outside a shared lock.
