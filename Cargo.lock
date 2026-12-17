@@ -547,6 +547,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 [[package]]
 name = "paraseq"
 version = "0.6.3"
+source = "git+https://github.com/noamteyssier/paraseq?branch=perf%2Fencode-parallel#e2bed6dcec45b2fd859000e3312a4d931f6460bf"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
