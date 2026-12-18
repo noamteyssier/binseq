@@ -420,7 +420,7 @@ impl<R: io::Read + Send> ParallelReader for Reader<R> {
     }
 }
 
-/// A decoded block from a [`Reader`].
+/// A decoded block from a [`Reader`] or [`MmapReader`].
 #[derive(Clone, Copy)]
 pub struct BlockRef<'a> {
     block: &'a ColumnarBlock,
@@ -554,19 +554,40 @@ impl MmapReader {
         &self.index
     }
 
-    fn load_block(&mut self, range: BlockRange) -> Result<()> {
+    /// Decode zero-based block `i` using the current [`Self::set_decode`] projection.
+    /// Records retain their absolute IDs. The returned block borrows the reader's
+    /// buffers until the next mutable access. Reads may repeat or arrive in any order.
+    /// Use [`Index::block_for_record`] to locate a record before decoding.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid block number, inconsistent record counts,
+    /// a malformed header or a failure decoding the requested columns.
+    pub fn read_block(&mut self, i: usize) -> Result<BlockRef<'_>> {
+        let records = self.index.record_range(i).ok_or(CbqError::MalformedIndex(
+            "invalid block number or record range",
+        ))?;
+        let range = self.index.ranges[i];
         let header_start = range.offset as usize;
         let truncated = || CbqError::MalformedBlock("truncated block");
-        let block_header =
+        let header =
             BlockHeader::from_bytes(self.inner.get(header_start..).ok_or_else(truncated)?)?;
-        let header_end = header_start + block_header.encoded_len();
+        if header.num_records != records.end - records.start
+            || usize::try_from(records.end).is_err()
+        {
+            return Err(CbqError::MalformedIndex("block and index record counts differ").into());
+        }
+        let header_end = header_start + header.encoded_len();
         let block_data_slice = header_end
-            .checked_add(block_header.block_len())
+            .checked_add(header.block_len())
             .and_then(|end| self.inner.get(header_end..end))
             .ok_or_else(truncated)?;
         self.block
-            .decompress_from_bytes(block_data_slice, block_header, &mut self.dctx)?;
-        Ok(())
+            .decompress_from_bytes(block_data_slice, header, &mut self.dctx)?;
+        Ok(BlockRef {
+            block: &self.block,
+            header,
+            range,
+        })
     }
 
     /// Parses the header of block `i` (in index order) without decoding the block.
@@ -628,25 +649,17 @@ impl ParallelReader for MmapReader {
         if range.is_empty() {
             return Ok(());
         }
-        let mut iv_start = 0;
-        let relevant_blocks = self
-            .index
-            .iter_blocks()
-            .filter(|block| {
-                let iv_end = block.cumulative_records as usize;
-                let relevant = iv_start < range.end && iv_end > range.start;
-                iv_start = iv_end;
-                relevant
-            })
-            .collect::<Vec<_>>();
-        let num_blocks = relevant_blocks.len();
-
-        if relevant_blocks.is_empty() {
-            return Ok(()); // nothing to do
-        }
-
+        // The range is nonempty and half-open. Locate both endpoints without
+        // visiting or allocating entries for the rest of the index.
+        let locate = |id: usize| {
+            self.index
+                .block_for_record(id as u64)
+                .ok_or(CbqError::MalformedIndex("missing record range"))
+        };
+        let first = locate(range.start)?;
+        let last = locate(range.end - 1)?;
+        let num_blocks = last - first + 1;
         let range = &range;
-        let relevant_blocks = &relevant_blocks;
         // Threads claim blocks one at a time, so a slow thread (e.g. sharing a core
         // under SMT) takes fewer blocks instead of finishing last.
         let next_block = AtomicUsize::new(0);
@@ -658,11 +671,12 @@ impl ParallelReader for MmapReader {
                 let mut t_proc = processor.clone();
 
                 let thread_handle = s.spawn(move || -> crate::Result<()> {
-                    while let Some(&b_range) =
-                        relevant_blocks.get(next_block.fetch_add(1, Ordering::Relaxed))
-                    {
-                        t_reader.load_block(b_range)?;
-                        for record in t_reader.block.iter_records(b_range) {
+                    loop {
+                        let offset = next_block.fetch_add(1, Ordering::Relaxed);
+                        if offset >= num_blocks {
+                            break;
+                        }
+                        for record in t_reader.read_block(first + offset)?.records() {
                             let global_record_idx = record.index() as usize;
 
                             // Only process records within our specified range
@@ -823,6 +837,49 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn indexed_projection_and_order() -> Result<()> {
+        use crate::cbq::{Attribute, AttributeSet, ColumnarBlockWriter, FileHeaderBuilder};
+        let mut empty = ColumnarBlockWriter::new(Vec::new(), FileHeaderBuilder::new().build())?;
+        empty.finish()?;
+        assert!(mmap(empty.inner_data())?.read_block(0).is_err());
+        let bytes = two_blocks()?;
+        for mut reader in [mmap(&bytes)?, MmapReader::new(TEST_CBQ_FILE)?] {
+            let last = reader.num_blocks() - 1;
+            for i in [last, 0, last, last, 0] {
+                let range = reader.index().record_range(i).unwrap();
+                reader.set_decode(AttributeSet::new(&[Attribute::SeqLen]));
+                let block = reader.read_block(i)?;
+                assert!(block.records().map(|r| r.index()).eq(range.clone()));
+                assert!(block.records().all(|r| r.seg_seq(0).is_empty()));
+                reader.set_decode(AttributeSet::new(&[Attribute::Seq]));
+                let block = reader.read_block(i)?;
+                assert!(block.records().map(|r| r.index()).eq(range.clone()));
+                assert!(
+                    block
+                        .records()
+                        .all(|r| r.seg_seq(0).len() == r.seg_len(0) && !r.seg_seq(0).is_empty())
+                );
+                assert_eq!(reader.index().block_for_record(range.start), Some(i));
+                assert_eq!(reader.index().block_for_record(range.end - 1), Some(i));
+            }
+            assert!(reader.read_block(last + 1).is_err());
+            assert!(reader.read_block(usize::MAX).is_err());
+        }
+        let mut damaged = bytes;
+        let reader = mmap(&damaged)?;
+        let offset = reader.index().iter_blocks().nth(1).unwrap().offset() as usize;
+        damaged[offset + reader.block_header(1)?.encoded_len()] ^= 1;
+        let mut reader = mmap(&damaged)?;
+        assert!(reader.read_block(1).is_err());
+        assert_eq!(reader.read_block(0)?.num_records(), 3);
+        let mut inconsistent = MmapReader::new(TEST_CBQ_FILE)?;
+        Arc::make_mut(&mut inconsistent.index).ranges[0].cumulative_records += 1;
+        assert!(inconsistent.read_block(0).is_err());
+        assert!(inconsistent.read_block(1).is_err());
+        Ok(())
+    }
+
     // ==================== Version 1 compatibility ====================
 
     /// The fixture is a version 1 file: pin its decoded contents so the legacy read
@@ -868,14 +925,12 @@ mod tests {
         let mut full = MmapReader::new(TEST_CBQ_FILE).unwrap();
         let mut seq = full.clone();
         seq.set_decode(AttributeSet::new(&[crate::cbq::Attribute::Seq]));
-        let ranges: Vec<_> = full.index.iter_blocks().collect();
-        for range in ranges {
-            full.load_block(range).unwrap();
-            seq.load_block(range).unwrap();
+        for i in 0..full.num_blocks() {
             let pairs = full
-                .block
-                .iter_records(range)
-                .zip(seq.block.iter_records(range));
+                .read_block(i)
+                .unwrap()
+                .records()
+                .zip(seq.read_block(i).unwrap().records());
             for (f, s) in pairs {
                 assert_eq!((f.seg_seq(0), f.seg_seq(1)), (s.seg_seq(0), s.seg_seq(1)));
                 assert!(s.seg_qual(0).is_empty() && s.seg_header(0).is_empty());
