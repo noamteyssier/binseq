@@ -259,6 +259,8 @@ struct Encoder<'a> {
     thread_writer: BinseqWriter<Vec<u8>>,
     /// Whether the output should follow same order as input
     ordered: bool,
+    /// Turn of the CBQ block in `thread_writer` this thread still has to compress
+    pending: Option<usize>,
 }
 
 impl<'a> Encoder<'a> {
@@ -269,6 +271,7 @@ impl<'a> Encoder<'a> {
             writer: Arc::new(Mutex::new(writer)),
             thread_writer,
             ordered,
+            pending: None,
         })
     }
     /// Finish the stream on the global writer
@@ -276,15 +279,40 @@ impl<'a> Encoder<'a> {
         self.writer.lock().finish()?;
         Ok(())
     }
+    /// Runs in batch order when ordered, so it only moves records: an ordered CBQ batch
+    /// hands its block encoding back to this thread (see `compress_pending`).
     fn flush_batch(&mut self) -> paraseq::Result<()> {
+        self.compress_pending()?; // a no-op: on_batch_released did it
         let mut writer = self.writer.lock();
-        if self.ordered {
-            // can't take full advantage of parallelism if we have to order the output
-            writer.ingest(&mut self.thread_writer)
-        } else {
-            writer.ingest_completed(&mut self.thread_writer)
+        match (&mut *writer, &mut self.thread_writer) {
+            (BinseqWriter::Cbq(w), BinseqWriter::Cbq(t)) if self.ordered => {
+                w.ingest_deferred(t).map(|turn| self.pending = turn)
+            }
+            (w, t) if self.ordered => w.ingest(t),
+            (w, t) => w.ingest_completed(t),
         }
         .map_err(IntoParaseqError::into_paraseq_error)
+    }
+    /// Encodes the block `flush_batch` left this thread, outside the writer's lock and
+    /// after the order gate let later batches through, and hands it back to be written in turn.
+    fn compress_pending(&mut self) -> paraseq::Result<()> {
+        let (Some(turn), BinseqWriter::Cbq(t)) = (self.pending.take(), &mut self.thread_writer)
+        else {
+            return Ok(());
+        };
+        t.flush_block()
+            .and_then(|()| match &mut *self.writer.lock() {
+                BinseqWriter::Cbq(w) => w.submit(turn, t),
+                _ => unreachable!("pending turns come from CBQ writers"),
+            })
+            .map_err(IntoParaseqError::into_paraseq_error)
+    }
+    fn complete_thread(&mut self) -> paraseq::Result<()> {
+        self.compress_pending()?;
+        self.writer
+            .lock()
+            .ingest(&mut self.thread_writer)
+            .map_err(IntoParaseqError::into_paraseq_error)
     }
 }
 
@@ -306,12 +334,12 @@ impl<Rf: Record> ParallelProcessor<Rf> for Encoder<'_> {
         self.flush_batch()
     }
 
+    fn on_batch_released(&mut self) -> paraseq::Result<()> {
+        self.compress_pending()
+    }
+
     fn on_thread_complete(&mut self) -> paraseq::Result<()> {
-        self.writer
-            .lock()
-            .ingest(&mut self.thread_writer)
-            .map_err(IntoParaseqError::into_paraseq_error)?;
-        Ok(())
+        self.complete_thread()
     }
 
     fn requires_ordering(&self) -> bool {
@@ -345,12 +373,12 @@ impl<Rf: Record> PairedParallelProcessor<Rf> for Encoder<'_> {
         self.flush_batch()
     }
 
+    fn on_batch_released(&mut self) -> paraseq::Result<()> {
+        self.compress_pending()
+    }
+
     fn on_thread_complete(&mut self) -> paraseq::Result<()> {
-        self.writer
-            .lock()
-            .ingest(&mut self.thread_writer)
-            .map_err(IntoParaseqError::into_paraseq_error)?;
-        Ok(())
+        self.complete_thread()
     }
 
     fn requires_ordering(&self) -> bool {
@@ -368,12 +396,12 @@ impl<Rf: Record> MultiParallelProcessor<Rf> for Encoder<'_> {
         self.flush_batch()
     }
 
+    fn on_batch_released(&mut self) -> paraseq::Result<()> {
+        self.compress_pending()
+    }
+
     fn on_thread_complete(&mut self) -> paraseq::Result<()> {
-        self.writer
-            .lock()
-            .ingest(&mut self.thread_writer)
-            .map_err(IntoParaseqError::into_paraseq_error)?;
-        Ok(())
+        self.complete_thread()
     }
 
     fn requires_ordering(&self) -> bool {

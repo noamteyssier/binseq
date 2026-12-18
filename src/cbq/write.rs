@@ -1,3 +1,5 @@
+#[cfg(feature = "paraseq")]
+use std::collections::BTreeMap;
 use std::io;
 
 use zstd::zstd_safe;
@@ -27,6 +29,30 @@ pub struct ColumnarBlockWriter<W: io::Write> {
 
     /// Whether the block holds a codec sample (see [`push_sample`](Self::push_sample))
     sampling: bool,
+
+    /// Blocks compressed off-lock, waiting for their turn (see [`ingest_deferred`](Self::ingest_deferred))
+    reorder: Reorder,
+}
+
+/// Turn bookkeeping for blocks compressed by other threads in an ordered encode.
+#[derive(Clone, Default)]
+struct Reorder {
+    /// The next turn to hand out
+    next: usize,
+    /// The next turn to write
+    written: usize,
+    /// Compressed blocks (bytes and headers) that came back before their turn.
+    /// Each thread holds at most one open turn, so this holds at most the blocks other
+    /// threads finished while one compresses: a few blocks, unless a thread stalls.
+    #[cfg(feature = "paraseq")]
+    ready: BTreeMap<usize, (Vec<u8>, Vec<BlockHeader>)>,
+}
+#[cfg(feature = "paraseq")]
+impl Reorder {
+    fn take_turn(&mut self) -> usize {
+        self.next += 1;
+        self.next - 1
+    }
 }
 impl<W: io::Write + Clone> Clone for ColumnarBlockWriter<W> {
     fn clone(&self) -> Self {
@@ -36,6 +62,7 @@ impl<W: io::Write + Clone> Clone for ColumnarBlockWriter<W> {
             headers: self.headers.clone(),
             cctx: zstd_safe::CCtx::create(),
             sampling: self.sampling,
+            reorder: self.reorder.clone(),
         };
         writer
             .init_compressor()
@@ -70,6 +97,7 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
             headers: Vec::default(),
             cctx: zstd_safe::CCtx::create(),
             sampling: false,
+            reorder: Reorder::default(),
         };
 
         // Set the compression level for this writer
@@ -201,7 +229,7 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
     }
 
     /// Writes the current block, if it holds any records.
-    fn flush_block(&mut self) -> Result<()> {
+    pub(crate) fn flush_block(&mut self) -> Result<()> {
         self.ensure_not_sampling("flush")?;
         if let Some(header) = self.block.flush_to(&mut self.inner, &mut self.cctx)? {
             self.headers.push(header);
@@ -214,6 +242,10 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
     /// Call once after the last write. A stream without its index reads as truncated.
     /// Use [`flush`](Self::flush) to make records visible while continuing to write.
     pub fn finish(&mut self) -> Result<()> {
+        let missing = self.reorder.next - self.reorder.written;
+        if missing > 0 {
+            return Err(WriteError::DeferredBlocksPending(missing).into());
+        }
         self.flush_block()?;
         self.write_index()?;
         self.inner.flush()?;
@@ -297,6 +329,61 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
         }
         self.ingest_completed(other)?;
         self.ingest_incompleted(other)?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "paraseq")]
+impl<W: io::Write> ColumnarBlockWriter<W> {
+    /// Ingests all of `other` after the records already here, like [`ingest`](Self::ingest),
+    /// but leaves the block encoding to the caller, so it can run outside a shared lock.
+    ///
+    /// When this writer's open block must be written first, it is swapped into
+    /// `other`'s block and its turn is returned: compress it there with `flush_block`,
+    /// then hand it back with [`submit`](Self::submit). Blocks are written in turn order,
+    /// so the output is byte-identical to `ingest`. Both writers must code alike
+    /// (settled codec policies), as the blocks change hands.
+    pub(crate) fn ingest_deferred(
+        &mut self,
+        other: &mut ColumnarBlockWriter<Vec<u8>>,
+    ) -> Result<Option<usize>> {
+        self.ensure_not_sampling("ingest into")?;
+        other.ensure_not_sampling("ingest from")?;
+        let completed = !other.headers.is_empty();
+        // the same block boundaries `ingest` makes
+        let flush = !self.block.is_empty() && (completed || !self.block.can_ingest(&other.block));
+        let turn = flush.then(|| self.reorder.take_turn());
+        if completed {
+            let t = self.reorder.take_turn();
+            self.submit(t, other)?;
+        }
+        if flush || self.block.is_empty() {
+            // no copy: `other`'s records become the open block
+            std::mem::swap(&mut self.block, &mut other.block);
+        } else {
+            self.block.take_incomplete(&other.block)?;
+            other.clear_incomplete_data();
+        }
+        Ok(turn)
+    }
+
+    /// Takes `other`'s completed blocks as `turn` (from [`ingest_deferred`](Self::ingest_deferred))
+    /// and writes every block whose turn has come.
+    pub(crate) fn submit(
+        &mut self,
+        turn: usize,
+        other: &mut ColumnarBlockWriter<Vec<u8>>,
+    ) -> Result<()> {
+        let done = (
+            std::mem::take(&mut other.inner),
+            std::mem::take(&mut other.headers),
+        );
+        self.reorder.ready.insert(turn, done);
+        while let Some((bytes, headers)) = self.reorder.ready.remove(&self.reorder.written) {
+            self.inner.write_all(&bytes)?;
+            self.headers.extend_from_slice(&headers);
+            self.reorder.written += 1;
+        }
         Ok(())
     }
 }
@@ -602,6 +689,38 @@ mod tests {
             "records lost, duplicated or reordered on merge"
         );
 
+        Ok(())
+    }
+
+    /// `ingest_deferred` + `flush_block` + `submit` (the ordered encode's path) writes the
+    /// same bytes as `ingest`, for batches smaller and larger than a block.
+    #[cfg(feature = "paraseq")]
+    #[test]
+    fn test_ingest_deferred_matches_ingest() -> Result<()> {
+        let seqs = sample_sequences();
+        for (block_size, batch) in [(64, 3), (64, 40), (4096, 7)] {
+            let mut plain = ColumnarBlockWriter::new(Vec::new(), header(block_size))?;
+            let mut deferred = ColumnarBlockWriter::new(Vec::new(), header(block_size))?;
+            for group in seqs.chunks(batch) {
+                let mut a = ColumnarBlockWriter::new_headless(Vec::new(), header(block_size))?;
+                let mut b = ColumnarBlockWriter::new_headless(Vec::new(), header(block_size))?;
+                for seq in group {
+                    a.push(record!(seq))?;
+                    b.push(record!(seq))?;
+                }
+                plain.ingest(&mut a)?;
+                if let Some(turn) = deferred.ingest_deferred(&mut b)? {
+                    b.flush_block()?;
+                    deferred.submit(turn, &mut b)?;
+                }
+            }
+            plain.finish()?;
+            deferred.finish()?;
+            assert!(
+                plain.inner == deferred.inner,
+                "block size {block_size}, batch {batch}: deferred output differs from ingest"
+            );
+        }
         Ok(())
     }
 
