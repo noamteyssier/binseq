@@ -1,4 +1,3 @@
-#[cfg(feature = "paraseq")]
 use std::collections::BTreeMap;
 use std::io;
 
@@ -42,10 +41,8 @@ struct Reorder {
     /// The next turn to write
     written: usize,
     /// Compressed blocks (bytes and headers) that came back before their turn
-    #[cfg(feature = "paraseq")]
     ready: BTreeMap<usize, (Vec<u8>, Vec<BlockHeader>)>,
 }
-#[cfg(feature = "paraseq")]
 impl Reorder {
     fn take_turn(&mut self) -> usize {
         self.next += 1;
@@ -331,17 +328,19 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
     }
 }
 
-#[cfg(feature = "paraseq")]
 impl<W: io::Write> ColumnarBlockWriter<W> {
     /// Ingests all of `other` after the records already here, like [`ingest`](Self::ingest),
     /// but leaves the block encoding to the caller, so it can run outside a shared lock.
     ///
     /// When this writer's open block must be written first, it is swapped into
-    /// `other`'s block and its turn is returned: compress it there with `flush_block`,
+    /// `other`'s block and its turn is returned: compress it there with [`flush`](Self::flush),
     /// then hand it back with [`submit`](Self::submit). Blocks are written in turn order,
     /// so the output is byte-identical to `ingest`. Both writers must code alike
     /// (settled codec policies), as the blocks change hands.
-    pub(crate) fn ingest_deferred(
+    ///
+    /// # Errors
+    /// If either writer holds a codec sample, or writing a block whose turn came fails.
+    pub fn ingest_deferred(
         &mut self,
         other: &mut ColumnarBlockWriter<Vec<u8>>,
     ) -> Result<Option<usize>> {
@@ -367,7 +366,10 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
 
     /// Takes `other`'s completed blocks as `turn` (from [`ingest_deferred`](Self::ingest_deferred))
     /// and writes every block whose turn has come.
-    pub(crate) fn submit(
+    ///
+    /// # Errors
+    /// If writing a block whose turn came fails.
+    pub fn submit(
         &mut self,
         turn: usize,
         other: &mut ColumnarBlockWriter<Vec<u8>>,
