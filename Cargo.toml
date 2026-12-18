@@ -57,7 +57,7 @@ required-features = ["paraseq"]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
-# Temporary: paraseq PR #104 (`on_batch_released`), until a paraseq release has it;
+# Temporary: paraseq 0.6.4 (`on_batch_released`) from its tag, until it is on crates.io;
 # then drop this and require that version.
 [patch.crates-io]
-paraseq = { git = "https://github.com/noamteyssier/paraseq", branch = "perf/encode-parallel" }
+paraseq = { git = "https://github.com/noamteyssier/paraseq", tag = "paraseq-0.6.4" }
