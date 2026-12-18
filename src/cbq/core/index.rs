@@ -249,6 +249,7 @@ impl Index {
         let start = block
             .checked_sub(1)
             .map_or(0, |i| self.ranges[i].cumulative_records);
+        // defensive: `from_bytes` and `from_block_headers` already guarantee order
         (start <= end).then_some(start..end)
     }
 

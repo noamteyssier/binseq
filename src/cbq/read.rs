@@ -560,23 +560,17 @@ impl MmapReader {
     /// Use [`Index::block_for_record`] to locate a record before decoding.
     ///
     /// # Errors
-    /// Returns an error for an invalid block number, inconsistent record counts,
-    /// a malformed header or a failure decoding the requested columns.
+    /// As [`Self::block_header`] for an invalid block number or header, plus
+    /// [`CbqError::MalformedIndex`] if the block and index record counts differ,
+    /// or a failure decoding the requested columns.
     pub fn read_block(&mut self, i: usize) -> Result<BlockRef<'_>> {
-        let records = self.index.record_range(i).ok_or(CbqError::MalformedIndex(
-            "invalid block number or record range",
-        ))?;
+        let header = self.block_header(i)?;
         let range = self.index.ranges[i];
-        let header_start = range.offset as usize;
-        let truncated = || CbqError::MalformedBlock("truncated block");
-        let header =
-            BlockHeader::from_bytes(self.inner.get(header_start..).ok_or_else(truncated)?)?;
-        if header.num_records != records.end - records.start
-            || usize::try_from(records.end).is_err()
-        {
+        if self.index.record_range(i).map(|r| r.end - r.start) != Some(header.num_records) {
             return Err(CbqError::MalformedIndex("block and index record counts differ").into());
         }
-        let header_end = header_start + header.encoded_len();
+        let truncated = || CbqError::MalformedBlock("truncated block");
+        let header_end = range.offset as usize + header.encoded_len();
         let block_data_slice = header_end
             .checked_add(header.block_len())
             .and_then(|end| self.inner.get(header_end..end))
@@ -598,7 +592,11 @@ impl MmapReader {
     /// [`CbqError::MalformedBlock`] if `i` is out of range or the header is truncated.
     pub fn block_header(&self, i: usize) -> Result<BlockHeader> {
         let truncated = || CbqError::MalformedBlock("truncated block");
-        let range = self.index.ranges.get(i).ok_or_else(truncated)?;
+        let range = self
+            .index
+            .ranges
+            .get(i)
+            .ok_or(CbqError::MalformedBlock("block number out of range"))?;
         BlockHeader::from_bytes(
             self.inner
                 .get(range.offset as usize..)
