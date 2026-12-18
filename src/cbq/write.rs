@@ -31,6 +31,10 @@ pub struct ColumnarBlockWriter<W: io::Write> {
 
     /// Blocks compressed off-lock, waiting for their turn (see [`ingest_deferred`](Self::ingest_deferred))
     reorder: Reorder,
+
+    /// The turn of another writer's block this writer holds for compression, until it is
+    /// handed back with [`submit`](Self::submit)
+    held: Option<usize>,
 }
 
 /// Turn bookkeeping for blocks compressed by other threads in an ordered encode.
@@ -60,6 +64,7 @@ impl<W: io::Write + Clone> Clone for ColumnarBlockWriter<W> {
             cctx: zstd_safe::CCtx::create(),
             sampling: self.sampling,
             reorder: self.reorder.clone(),
+            held: self.held,
         };
         writer
             .init_compressor()
@@ -95,6 +100,7 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
             cctx: zstd_safe::CCtx::create(),
             sampling: false,
             reorder: Reorder::default(),
+            held: None,
         };
 
         // Set the compression level for this writer
@@ -161,6 +167,7 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
     /// Always returns `Ok(true)` on success: CBQ encodes N's explicitly, so records are never skipped.
     pub fn push(&mut self, record: SequencingRecord) -> Result<bool> {
         self.ensure_not_sampling("push to")?;
+        self.ensure_not_held()?;
         if !self.block.can_fit(&record) {
             self.flush_block()?;
         }
@@ -207,6 +214,28 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
         !self.block.is_empty() || !self.headers.is_empty()
     }
 
+    /// A writer holding another writer's block may only `flush` it, then go to `submit`.
+    fn ensure_not_held(&self) -> Result<()> {
+        if self.held.is_some() {
+            return Err(WriteError::DeferredMisuse(
+                "this writer holds a block from ingest_deferred; flush it and submit it first",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Writing straight to a writer with turns out would put records ahead of earlier ones.
+    fn ensure_no_open_turns(&self) -> Result<()> {
+        if self.reorder.next != self.reorder.written {
+            return Err(WriteError::DeferredMisuse(
+                "blocks from ingest_deferred are not all submitted yet",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     fn ensure_not_sampling(&self, action: &'static str) -> Result<()> {
         if self.sampling {
             return Err(WriteError::CodecSamplePending(action).into());
@@ -228,6 +257,9 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
     /// Writes the current block, if it holds any records.
     pub(crate) fn flush_block(&mut self) -> Result<()> {
         self.ensure_not_sampling("flush")?;
+        if !self.block.is_empty() {
+            self.ensure_no_open_turns()?;
+        }
         if let Some(header) = self.block.flush_to(&mut self.inner, &mut self.cctx)? {
             self.headers.push(header);
         }
@@ -239,7 +271,7 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
     /// Call once after the last write. A stream without its index reads as truncated.
     /// Use [`flush`](Self::flush) to make records visible while continuing to write.
     pub fn finish(&mut self) -> Result<()> {
-        let missing = self.reorder.next - self.reorder.written;
+        let missing = self.reorder.next.saturating_sub(self.reorder.written);
         if missing > 0 {
             return Err(WriteError::DeferredBlocksPending(missing).into());
         }
@@ -276,9 +308,11 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
     pub fn ingest_completed(&mut self, other: &mut ColumnarBlockWriter<Vec<u8>>) -> Result<()> {
         self.ensure_not_sampling("ingest into")?;
         other.ensure_not_sampling("ingest from")?;
+        other.ensure_not_held()?;
         if other.headers.is_empty() {
             return Ok(()); // short-circuit
         }
+        self.ensure_no_open_turns()?;
 
         // Write all completed blocks from the other
         self.inner.write_all(other.inner_data())?;
@@ -334,27 +368,50 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
     /// Ingests all of `other` after the records already here, like [`ingest`](Self::ingest),
     /// but leaves the block encoding to the caller, so it can run outside a shared lock.
     ///
-    /// When this writer's open block must be written first, it is swapped into
-    /// `other`'s block and its turn is returned: compress it there with [`flush`](Self::flush),
-    /// then hand it back with [`submit`](Self::submit). Blocks are written in turn order,
-    /// so the output is byte-identical to `ingest`. Both writers must code alike
-    /// (settled codec policies), as the blocks change hands.
+    /// When this writer's open block must be written first, it is swapped into `other`'s
+    /// block and its turn is returned. Blocks are written in turn order, so the output is
+    /// byte-identical to `ingest`.
+    ///
+    /// # Protocol
+    /// - `self` is the shared writer (behind the lock); `other` is a worker's headless buffer
+    ///   made with the same header, compression level and codec policies (e.g. from
+    ///   [`BinseqWriter::new_headless_buffer`](crate::BinseqWriter::new_headless_buffer)).
+    ///   Policies should be settled ([`settle_codec_policies`](Self::settle_codec_policies)),
+    ///   as blocks change hands and `Auto` trial state would follow them.
+    /// - `Ok(None)`: nothing to compress; `other` is empty and ready for the next batch.
+    /// - `Ok(Some(turn))`: `other` now holds an earlier block. Call [`flush`](Self::flush) on
+    ///   `other` (outside the lock), then [`submit`](Self::submit) it with that `turn`. Until
+    ///   then `other` refuses `push` and further ingests.
+    /// - While turns are out, `self` refuses `push`, `flush`, `ingest` and `ingest_completed`
+    ///   (they would write ahead of earlier records), and `finish` reports the missing blocks.
     ///
     /// # Errors
-    /// If either writer holds a codec sample, or writing a block whose turn came fails.
+    /// If either writer holds a codec sample, `other` still holds an unsubmitted block, the
+    /// writers' header, level or codec policies differ, or writing a block whose turn came fails.
     pub fn ingest_deferred(
         &mut self,
         other: &mut ColumnarBlockWriter<Vec<u8>>,
     ) -> Result<Option<usize>> {
         self.ensure_not_sampling("ingest into")?;
         other.ensure_not_sampling("ingest from")?;
+        self.ensure_not_held()?;
+        other.ensure_not_held()?;
+        if self.block.header != other.block.header
+            || self.block.level != other.block.level
+            || self.block.policies != other.block.policies
+        {
+            return Err(WriteError::DeferredMisuse(
+                "the writers' header, compression level or codec policies differ",
+            )
+            .into());
+        }
         let completed = !other.headers.is_empty();
         // the same block boundaries `ingest` makes
         let flush = !self.block.is_empty() && (completed || !self.block.can_ingest(&other.block));
         let turn = flush.then(|| self.reorder.take_turn());
         if completed {
             let t = self.reorder.take_turn();
-            self.submit(t, other)?;
+            self.write_turn(t, other)?;
         }
         if flush || self.block.is_empty() {
             // no copy: `other`'s records become the open block
@@ -363,19 +420,44 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
             self.block.take_incomplete(&other.block)?;
             other.clear_incomplete_data();
         }
+        other.held = turn;
         Ok(turn)
     }
 
-    /// Takes `other`'s completed blocks as `turn` (from [`ingest_deferred`](Self::ingest_deferred))
-    /// and writes every block whose turn has come.
+    /// Hands back the block `other` held for `turn` (from [`ingest_deferred`](Self::ingest_deferred)),
+    /// after `other` was flushed, and writes every block whose turn has come.
     ///
     /// # Errors
-    /// If writing a block whose turn came fails.
-    pub fn submit(
-        &mut self,
-        turn: usize,
-        other: &mut ColumnarBlockWriter<Vec<u8>>,
-    ) -> Result<()> {
+    /// If `other` holds no block, holds a different turn or was not flushed, if `turn` is
+    /// not one this writer has out, or if writing a block whose turn came fails.
+    pub fn submit(&mut self, turn: usize, other: &mut ColumnarBlockWriter<Vec<u8>>) -> Result<()> {
+        if other.held != Some(turn) {
+            return Err(WriteError::DeferredMisuse(
+                "submit: this turn is not the one the writer holds from ingest_deferred",
+            )
+            .into());
+        }
+        if !other.block.is_empty() {
+            return Err(WriteError::DeferredMisuse(
+                "submit: flush the held block before submitting it",
+            )
+            .into());
+        }
+        if turn < self.reorder.written
+            || turn >= self.reorder.next
+            || self.reorder.ready.contains_key(&turn)
+        {
+            return Err(WriteError::DeferredMisuse(
+                "submit: this turn was not handed out by this writer, or was already submitted",
+            )
+            .into());
+        }
+        other.held = None;
+        self.write_turn(turn, other)
+    }
+
+    /// Takes `other`'s completed blocks as `turn` and writes every block whose turn has come.
+    fn write_turn(&mut self, turn: usize, other: &mut ColumnarBlockWriter<Vec<u8>>) -> Result<()> {
         let done = (
             std::mem::take(&mut other.inner),
             std::mem::take(&mut other.headers),
@@ -722,6 +804,67 @@ mod tests {
                 "block size {block_size}, batch {batch}: deferred output differs from ingest"
             );
         }
+        Ok(())
+    }
+
+    /// Every out-of-protocol use of `ingest_deferred` / `submit` is an error, not a silent
+    /// loss or reorder of records.
+    #[test]
+    fn test_ingest_deferred_misuse_is_an_error() -> Result<()> {
+        let misuse = |r: Result<()>| {
+            assert!(
+                matches!(
+                    r,
+                    Err(crate::Error::WriteError(WriteError::DeferredMisuse(_)))
+                ),
+                "expected DeferredMisuse, got {r:?}"
+            );
+        };
+        let seqs = sample_sequences();
+        let worker = |range: std::ops::Range<usize>| -> Result<ColumnarBlockWriter<Vec<u8>>> {
+            let mut w = ColumnarBlockWriter::new_headless(Vec::new(), header(64))?;
+            for seq in &seqs[range] {
+                w.push(record!(seq))?;
+            }
+            Ok(w)
+        };
+
+        // a turn never handed out
+        let mut g = ColumnarBlockWriter::new(Vec::new(), header(64))?;
+        let mut w = ColumnarBlockWriter::new_headless(Vec::new(), header(64))?;
+        misuse(g.submit(0, &mut w));
+
+        // fill the open block, then a batch that must start a new one hands out a turn
+        assert!(g.ingest_deferred(&mut worker(0..3)?)?.is_none());
+        let mut w = worker(3..40)?;
+        let turn = g
+            .ingest_deferred(&mut w)?
+            .expect("open block must be handed out");
+
+        misuse(g.ingest_deferred(&mut w).map(drop)); // held worker: no further ingest
+        misuse(w.push(record!(&seqs[40])).map(drop)); // held worker: no push
+        misuse(g.submit(turn, &mut w)); // not flushed yet
+        misuse(g.flush()); // turns out: writing straight to g would reorder records
+        assert!(matches!(
+            g.finish(),
+            Err(crate::Error::WriteError(WriteError::DeferredBlocksPending(
+                _
+            )))
+        ));
+        misuse(g.submit(turn + 1, &mut w)); // a turn w does not hold
+
+        w.flush_block()?;
+        g.submit(turn, &mut w)?;
+        misuse(g.submit(turn, &mut w)); // twice
+
+        // a worker built with another header
+        let mut other = ColumnarBlockWriter::new_headless(Vec::new(), header(128))?;
+        other.push(record!(&seqs[40]))?;
+        misuse(g.ingest_deferred(&mut other).map(drop));
+
+        // the protocol followed through still round-trips
+        g.finish()?;
+        assert_eq!(read_all_sequences(g.inner), seqs[..40].to_vec());
         Ok(())
     }
 

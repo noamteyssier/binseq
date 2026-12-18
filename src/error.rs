@@ -203,6 +203,10 @@ pub enum WriteError {
     #[error("CBQ writer finished with {0} deferred blocks never submitted")]
     DeferredBlocksPending(usize),
 
+    /// `ingest_deferred` / `submit` were called out of protocol (see `ColumnarBlockWriter::ingest_deferred`)
+    #[error("CBQ deferred ingest misuse: {0}")]
+    DeferredMisuse(&'static str),
+
     /// A CBQ writer was sampled for codecs after records were pushed to it
     #[error("Cannot sample codecs on a CBQ writer that already holds records")]
     CodecSampleAfterRecords,
