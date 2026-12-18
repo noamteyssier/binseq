@@ -41,7 +41,9 @@ struct Reorder {
     next: usize,
     /// The next turn to write
     written: usize,
-    /// Compressed blocks (bytes and headers) that came back before their turn
+    /// Compressed blocks (bytes and headers) that came back before their turn.
+    /// Each thread holds at most one open turn, so this holds at most the blocks other
+    /// threads finished while one compresses: a few blocks, unless a thread stalls.
     #[cfg(feature = "paraseq")]
     ready: BTreeMap<usize, (Vec<u8>, Vec<BlockHeader>)>,
 }
@@ -687,6 +689,38 @@ mod tests {
             "records lost, duplicated or reordered on merge"
         );
 
+        Ok(())
+    }
+
+    /// `ingest_deferred` + `flush_block` + `submit` (the ordered encode's path) writes the
+    /// same bytes as `ingest`, for batches smaller and larger than a block.
+    #[cfg(feature = "paraseq")]
+    #[test]
+    fn test_ingest_deferred_matches_ingest() -> Result<()> {
+        let seqs = sample_sequences();
+        for (block_size, batch) in [(64, 3), (64, 40), (4096, 7)] {
+            let mut plain = ColumnarBlockWriter::new(Vec::new(), header(block_size))?;
+            let mut deferred = ColumnarBlockWriter::new(Vec::new(), header(block_size))?;
+            for group in seqs.chunks(batch) {
+                let mut a = ColumnarBlockWriter::new_headless(Vec::new(), header(block_size))?;
+                let mut b = ColumnarBlockWriter::new_headless(Vec::new(), header(block_size))?;
+                for seq in group {
+                    a.push(record!(seq))?;
+                    b.push(record!(seq))?;
+                }
+                plain.ingest(&mut a)?;
+                if let Some(turn) = deferred.ingest_deferred(&mut b)? {
+                    b.flush_block()?;
+                    deferred.submit(turn, &mut b)?;
+                }
+            }
+            plain.finish()?;
+            deferred.finish()?;
+            assert!(
+                plain.inner == deferred.inner,
+                "block size {block_size}, batch {batch}: deferred output differs from ingest"
+            );
+        }
         Ok(())
     }
 

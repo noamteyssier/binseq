@@ -199,10 +199,11 @@ pub enum WriteError {
     #[error("Cannot {0} a CBQ writer holding a codec sample; call settle_codec_policies first")]
     CodecSamplePending(&'static str),
 
-    /// A CBQ writer was sampled for codecs after records were pushed to it
+    /// A CBQ writer was finished while blocks handed out by `ingest_deferred` were not yet submitted
     #[error("CBQ writer finished with {0} deferred blocks never submitted")]
     DeferredBlocksPending(usize),
 
+    /// A CBQ writer was sampled for codecs after records were pushed to it
     #[error("Cannot sample codecs on a CBQ writer that already holds records")]
     CodecSampleAfterRecords,
 
