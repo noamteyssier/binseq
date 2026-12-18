@@ -37,6 +37,14 @@ pub struct ColumnarBlockWriter<W: io::Write> {
     held: Option<usize>,
 }
 
+/// A block's place in the output, handed out by
+/// [`ColumnarBlockWriter::ingest_deferred`] and consumed by [`ColumnarBlockWriter::submit`].
+///
+/// Opaque and not `Clone`: only `ingest_deferred` makes one, and it can be submitted once.
+#[must_use = "a deferred block must be flushed and submitted, or `finish` fails"]
+#[derive(Debug, PartialEq, Eq)]
+pub struct DeferredTurn(usize);
+
 /// Turn bookkeeping for blocks compressed by other threads in an ordered encode.
 #[derive(Clone, Default)]
 struct Reorder {
@@ -391,7 +399,7 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
     pub fn ingest_deferred(
         &mut self,
         other: &mut ColumnarBlockWriter<Vec<u8>>,
-    ) -> Result<Option<usize>> {
+    ) -> Result<Option<DeferredTurn>> {
         self.ensure_not_sampling("ingest into")?;
         other.ensure_not_sampling("ingest from")?;
         self.ensure_not_held()?;
@@ -421,7 +429,7 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
             other.clear_incomplete_data();
         }
         other.held = turn;
-        Ok(turn)
+        Ok(turn.map(DeferredTurn))
     }
 
     /// Hands back the block `other` held for `turn` (from [`ingest_deferred`](Self::ingest_deferred)),
@@ -430,7 +438,13 @@ impl<W: io::Write> ColumnarBlockWriter<W> {
     /// # Errors
     /// If `other` holds no block, holds a different turn or was not flushed, if `turn` is
     /// not one this writer has out, or if writing a block whose turn came fails.
-    pub fn submit(&mut self, turn: usize, other: &mut ColumnarBlockWriter<Vec<u8>>) -> Result<()> {
+    #[allow(clippy::needless_pass_by_value)] // taken by value so each turn is submitted once
+    pub fn submit(
+        &mut self,
+        turn: DeferredTurn,
+        other: &mut ColumnarBlockWriter<Vec<u8>>,
+    ) -> Result<()> {
+        let DeferredTurn(turn) = turn;
         if other.held != Some(turn) {
             return Err(WriteError::DeferredMisuse(
                 "submit: this turn is not the one the writer holds from ingest_deferred",
@@ -832,7 +846,7 @@ mod tests {
         // a turn never handed out
         let mut g = ColumnarBlockWriter::new(Vec::new(), header(64))?;
         let mut w = ColumnarBlockWriter::new_headless(Vec::new(), header(64))?;
-        misuse(g.submit(0, &mut w));
+        misuse(g.submit(DeferredTurn(0), &mut w));
 
         // fill the open block, then a batch that must start a new one hands out a turn
         assert!(g.ingest_deferred(&mut worker(0..3)?)?.is_none());
@@ -843,7 +857,8 @@ mod tests {
 
         misuse(g.ingest_deferred(&mut w).map(drop)); // held worker: no further ingest
         misuse(w.push(record!(&seqs[40])).map(drop)); // held worker: no push
-        misuse(g.submit(turn, &mut w)); // not flushed yet
+        let n = turn.0; // forged copies below stand in for stale or reused turns
+        misuse(g.submit(DeferredTurn(n), &mut w)); // not flushed yet
         misuse(g.flush()); // turns out: writing straight to g would reorder records
         assert!(matches!(
             g.finish(),
@@ -851,11 +866,11 @@ mod tests {
                 _
             )))
         ));
-        misuse(g.submit(turn + 1, &mut w)); // a turn w does not hold
+        misuse(g.submit(DeferredTurn(n + 1), &mut w)); // a turn w does not hold
 
         w.flush_block()?;
         g.submit(turn, &mut w)?;
-        misuse(g.submit(turn, &mut w)); // twice
+        misuse(g.submit(DeferredTurn(n), &mut w)); // twice
 
         // a worker built with another header
         let mut other = ColumnarBlockWriter::new_headless(Vec::new(), header(128))?;
