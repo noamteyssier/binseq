@@ -252,6 +252,16 @@ pub trait ParallelProcessor: Send + Clone {
         Ok(())
     }
 
+    /// Called once on a worker's processor when its thread stops with an error
+    /// (from the reader or from this processor), before the error is returned.
+    ///
+    /// The other workers stop at their next block or batch, but the run only
+    /// returns once they all have. A processor sharing state with them (say,
+    /// a queue they may block on) can use this to release them. The error that
+    /// [`ParallelReader::process_parallel_range`] returns is the first in thread
+    /// order, which may not be this one. Default implementation does nothing.
+    fn on_thread_error(&mut self, _err: &crate::Error) {}
+
     /// Set the thread ID for this processor
     ///
     /// Each thread should call this method with its own unique ID.
@@ -268,7 +278,7 @@ pub trait ParallelProcessor: Send + Clone {
 #[cfg(test)]
 mod testing {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use parking_lot::Mutex;
 
@@ -407,6 +417,82 @@ mod testing {
             let reader = BinseqReader::new(format!("./data/subset.{ext}")).unwrap();
             assert!(reader.process_parallel(FailingProcessor, 0).is_err());
         }
+    }
+
+    /// Fails on record 0. Every other worker waits after each batch until the
+    /// failure is reported, so a record it processes after that wait means the
+    /// reader handed out more work after the failure.
+    #[derive(Clone, Default)]
+    struct StopProcessor {
+        errors: Arc<AtomicUsize>,
+        completes: Arc<AtomicUsize>,
+        failed: Arc<AtomicBool>,
+        late: Arc<AtomicUsize>,
+        waited: bool,
+        /// Fail on record 0 and wait after each batch (otherwise only count).
+        fail: bool,
+    }
+    impl ParallelProcessor for StopProcessor {
+        fn process_record<R: BinseqRecord>(&mut self, record: R) -> Result<()> {
+            if self.fail && record.index() == 0 {
+                return Err(std::io::Error::other("record 0").into());
+            }
+            if self.waited {
+                self.late.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        }
+        fn on_batch_complete(&mut self) -> Result<()> {
+            let start = std::time::Instant::now();
+            while self.fail && !self.failed.load(Ordering::Acquire) {
+                assert!(start.elapsed().as_secs() < 10, "failure never reported");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            self.waited = true;
+            Ok(())
+        }
+        fn on_thread_complete(&mut self) -> Result<()> {
+            self.completes.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        fn on_thread_error(&mut self, err: &crate::Error) {
+            assert!(err.to_string().contains("record 0"), "{err}");
+            self.errors.fetch_add(1, Ordering::Relaxed);
+            self.failed.store(true, Ordering::Release);
+        }
+    }
+
+    /// A failed worker gets `on_thread_error` once, and the others stop at
+    /// their next block or batch instead of reading to the end of the range.
+    #[test]
+    fn test_parallel_error_stops_other_threads() {
+        let cbq_stream =
+            || BinseqReader::from_reader(File::open("./data/subset.cbq").unwrap()).unwrap();
+        for (name, reader) in [
+            ("bq", BinseqReader::new("./data/subset.bq").unwrap()),
+            ("vbq", BinseqReader::new("./data/subset.vbq").unwrap()),
+            ("cbq", BinseqReader::new("./data/subset.cbq").unwrap()),
+            ("cbq stream", cbq_stream()),
+        ] {
+            let p = StopProcessor {
+                fail: true,
+                ..Default::default()
+            };
+            let err = reader.process_parallel(p.clone(), 2).unwrap_err();
+            assert!(err.to_string().contains("record 0"), "{name}: {err}");
+            assert_eq!(p.errors.load(Ordering::Relaxed), 1, "{name}");
+            assert_eq!(p.late.load(Ordering::Relaxed), 0, "{name}: not stopped");
+        }
+    }
+
+    /// BQ calls `on_thread_complete` even on a thread with no records in the range.
+    #[test]
+    fn test_bq_thread_complete_without_records() {
+        let reader = BinseqReader::new("./data/subset.bq").unwrap();
+        let p = StopProcessor::default();
+        // 4 threads over 5 records: 2 per thread, so the last thread gets none
+        reader.process_parallel_range(p.clone(), 4, 1..6).unwrap();
+        assert_eq!(p.completes.load(Ordering::Relaxed), 4);
     }
 
     #[test]

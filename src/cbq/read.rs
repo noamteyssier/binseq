@@ -1,6 +1,6 @@
 use std::io::Read as _;
 use std::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::{fs, io, path::Path, sync::Arc, thread};
 
@@ -251,6 +251,8 @@ impl<R: io::Read> Reader<R> {
             exhausted: false,
         });
         let lock = || shared.lock().unwrap_or_else(PoisonError::into_inner);
+        // Set with `stop` on an error; checked per block, as a claim may hold many.
+        let failed = &AtomicBool::new(false);
         let range = &range;
 
         thread::scope(|s| -> Result<()> {
@@ -295,6 +297,9 @@ impl<R: io::Read> Reader<R> {
                                     return Ok(());
                                 }
                                 for (header, b_range, zbuf) in batch.drain(..) {
+                                    if failed.load(Ordering::Relaxed) {
+                                        return Ok(());
+                                    }
                                     block.decompress_from_bytes(&zbuf, header, &mut dctx)?;
                                     spare.push(zbuf);
                                     for record in block.iter_records(b_range) {
@@ -306,11 +311,13 @@ impl<R: io::Read> Reader<R> {
                                 }
                             }
                         };
-                        if let Err(e) = work() {
-                            lock().stop = true; // the other threads stop at their next block
-                            return Err(e);
+                        let res = work().and_then(|()| proc.on_thread_complete());
+                        if let Err(e) = &res {
+                            failed.store(true, Ordering::Relaxed); // the other threads stop at their next block
+                            lock().stop = true;
+                            proc.on_thread_error(e);
                         }
-                        proc.on_thread_complete()
+                        res
                     })
                 })
                 .collect();
@@ -669,23 +676,31 @@ impl ParallelReader for MmapReader {
                 let mut t_proc = processor.clone();
 
                 let thread_handle = s.spawn(move || -> crate::Result<()> {
-                    loop {
-                        let offset = next_block.fetch_add(1, Ordering::Relaxed);
-                        if offset >= num_blocks {
-                            break;
-                        }
-                        for record in t_reader.read_block(first + offset)?.records() {
-                            let global_record_idx = record.index() as usize;
-
-                            // Only process records within our specified range
-                            if global_record_idx >= range.start && global_record_idx < range.end {
-                                t_proc.process_record(record)?;
+                    let res = (|| -> crate::Result<()> {
+                        loop {
+                            let offset = next_block.fetch_add(1, Ordering::Relaxed);
+                            if offset >= num_blocks {
+                                break;
                             }
+                            for record in t_reader.read_block(first + offset)?.records() {
+                                let global_record_idx = record.index() as usize;
+
+                                // Only process records within our specified range
+                                if global_record_idx >= range.start && global_record_idx < range.end
+                                {
+                                    t_proc.process_record(record)?;
+                                }
+                            }
+                            t_proc.on_batch_complete()?;
                         }
-                        t_proc.on_batch_complete()?;
+                        t_proc.on_thread_complete()
+                    })();
+                    if let Err(e) = &res {
+                        // the other threads stop at their next claim
+                        next_block.store(num_blocks, Ordering::Relaxed);
+                        t_proc.on_thread_error(e);
                     }
-                    t_proc.on_thread_complete()?;
-                    Ok(())
+                    res
                 });
                 handles.push(thread_handle);
             }
