@@ -108,7 +108,7 @@ pub use core::{
 #[doc(hidden)]
 pub use core::{fuzz_name_tok_decode, fuzz_tag_cols_decode};
 pub use read::{BlockRef, MmapReader, Reader};
-pub use write::ColumnarBlockWriter;
+pub use write::{ColumnarBlockWriter, DeferredTurn};
 
 /// The magic number for CBQ files.
 pub const FILE_MAGIC: &[u8; 7] = b"CBQFILE";

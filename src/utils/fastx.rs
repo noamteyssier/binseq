@@ -251,7 +251,6 @@ fn seq_len(rset: &fastx::RecordSet, n: usize) -> Result<usize> {
 }
 
 /// Parallel encoder implementing `paraseq`'s processor traits
-#[derive(Clone)]
 struct Encoder<'a> {
     /// Global writer (shared across threads)
     writer: Arc<Mutex<BinseqWriter<BoxedWrite<'a>>>>,
@@ -260,7 +259,18 @@ struct Encoder<'a> {
     /// Whether the output should follow same order as input
     ordered: bool,
     /// Turn of the CBQ block in `thread_writer` this thread still has to compress
-    pending: Option<usize>,
+    pending: Option<crate::cbq::DeferredTurn>,
+}
+/// paraseq clones each worker from a template; a turn belongs to one thread, so clones start without one.
+impl Clone for Encoder<'_> {
+    fn clone(&self) -> Self {
+        Self {
+            writer: Arc::clone(&self.writer),
+            thread_writer: self.thread_writer.clone(),
+            ordered: self.ordered,
+            pending: None,
+        }
+    }
 }
 
 impl<'a> Encoder<'a> {
