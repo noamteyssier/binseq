@@ -180,10 +180,13 @@ impl Index {
         if !rest.is_empty() {
             return Err(CbqError::IndexCastingError.into());
         }
-        let ranges = ranges
+        let ranges: Vec<BlockRange> = ranges
             .iter()
             .map(|r| bytemuck::pod_read_unaligned(r))
             .collect();
+        if !ranges.is_sorted_by_key(|r| r.cumulative_records) {
+            return Err(CbqError::MalformedIndex("record counts out of order").into());
+        }
         Ok(Self { ranges })
     }
 
@@ -237,6 +240,25 @@ impl Index {
     #[must_use]
     pub fn num_blocks(&self) -> usize {
         self.ranges.len()
+    }
+
+    /// The half-open range of absolute record IDs in a zero-based block.
+    #[must_use]
+    pub fn record_range(&self, block: usize) -> Option<std::ops::Range<u64>> {
+        let end = self.ranges.get(block)?.cumulative_records;
+        let start = block
+            .checked_sub(1)
+            .map_or(0, |i| self.ranges[i].cumulative_records);
+        (start <= end).then_some(start..end)
+    }
+
+    /// Locate an absolute record ID, skipping any empty blocks at the boundary.
+    #[must_use]
+    pub fn block_for_record(&self, id: u64) -> Option<usize> {
+        let block = self
+            .ranges
+            .partition_point(|range| range.cumulative_records <= id);
+        (block < self.ranges.len()).then_some(block)
     }
 
     pub fn iter_blocks(&self) -> impl Iterator<Item = BlockRange> + '_ {
@@ -296,6 +318,32 @@ impl BlockRange {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_boundaries() {
+        let index = Index::from_bytes(&[]).unwrap();
+        assert_eq!(index.record_range(0), None);
+        assert_eq!(index.block_for_record(0), None);
+        let index = Index {
+            ranges: [0, 3, 3, 7, 9, 9]
+                .into_iter()
+                .enumerate()
+                .map(|(i, n)| BlockRange::new(i as u64, n))
+                .collect(),
+        };
+        for (block, expected) in [0..0, 0..3, 3..3, 3..7, 7..9, 9..9].into_iter().enumerate() {
+            assert_eq!(index.record_range(block), Some(expected.clone()));
+            for id in expected {
+                assert_eq!(index.block_for_record(id), Some(block));
+            }
+        }
+        assert_eq!(index.record_range(6), None);
+        assert_eq!(index.record_range(usize::MAX), None);
+        assert_eq!(index.block_for_record(9), None);
+        assert_eq!(index.block_for_record(u64::MAX), None);
+        let bad = [BlockRange::new(1, 3), BlockRange::new(2, 2)];
+        assert!(Index::from_bytes(bytemuck::cast_slice(&bad)).is_err());
+    }
 
     /// Pins the version 2 index header layout.
     #[test]
