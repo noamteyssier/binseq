@@ -6,6 +6,9 @@ pub mod fastx;
 #[cfg(feature = "paraseq")]
 pub use fastx::FastxEncoderBuilder;
 
+pub mod sequence;
+pub use sequence::{complement, reverse_complement};
+
 /// Read a little-endian u64 from the start of a byte slice
 pub(crate) fn read_u64_le(b: &[u8]) -> u64 {
     u64::from_le_bytes(b[..8].try_into().unwrap())
