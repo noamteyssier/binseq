@@ -7,7 +7,7 @@ pub mod fastx;
 pub use fastx::FastxEncoderBuilder;
 
 pub mod sequence;
-pub use sequence::{complement, reverse_complement};
+pub use sequence::{BASES, BaseComposition, complement, reverse_complement};
 
 /// Read a little-endian u64 from the start of a byte slice
 pub(crate) fn read_u64_le(b: &[u8]) -> u64 {
