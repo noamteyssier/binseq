@@ -5,6 +5,7 @@ use std::io::Read;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bitnuc_deprec::BitSize;
 use bytemuck::cast_slice;
@@ -617,6 +618,7 @@ impl ParallelReader for MmapReader {
         let records_per_thread = range_size.div_ceil(num_threads);
 
         let reader = &self;
+        let failed = &AtomicBool::new(false);
 
         std::thread::scope(|s| -> Result<()> {
             // Build thread handles
@@ -626,90 +628,94 @@ impl ParallelReader for MmapReader {
                 processor.set_tid(tid);
 
                 let handle = s.spawn(move || -> Result<()> {
-                    let start_idx = range.start + tid * records_per_thread;
-                    let end_idx = (start_idx + records_per_thread).min(range.end);
+                    let res = (|| -> Result<()> {
+                        let start_idx = range.start + tid * records_per_thread;
+                        let end_idx = (start_idx + records_per_thread).min(range.end);
 
-                    if start_idx >= end_idx {
-                        return Ok(()); // No records for this thread
-                    }
+                        // create a reusable buffer for translating record IDs
+                        let mut translater = core::fmt::NumBuffer::new();
 
-                    // create a reusable buffer for translating record IDs
-                    let mut translater = core::fmt::NumBuffer::new();
+                        // initialize a decoding buffer
+                        let mut dbuf = Vec::new();
 
-                    // initialize a decoding buffer
-                    let mut dbuf = Vec::new();
+                        // initialize a quality score buffer
+                        let qbuf = reader.build_qbuf();
 
-                    // initialize a quality score buffer
-                    let qbuf = reader.build_qbuf();
+                        // calculate the size of a record in the cast u64 slice
+                        let rsize_u64 = reader.config.record_size_bytes() / 8;
 
-                    // calculate the size of a record in the cast u64 slice
-                    let rsize_u64 = reader.config.record_size_bytes() / 8;
+                        // determine the required scalar size
+                        let scalar = reader.config.scalar();
 
-                    // determine the required scalar size
-                    let scalar = reader.config.scalar();
-
-                    // calculate the size of a record in the batch decoded buffer
-                    let mut dbuf_rsize =
-                        { (reader.config.schunk() + reader.config.xchunk()) * scalar };
-                    if reader.config.flags {
-                        dbuf_rsize += scalar;
-                    }
-
-                    // iterate over the range of indices
-                    for range_start in (start_idx..end_idx).step_by(BATCH_SIZE) {
-                        let range_end = (range_start + BATCH_SIZE).min(end_idx);
-
-                        // clear the decoded buffer
-                        dbuf.clear();
-
-                        // get the encoded buffer slice
-                        let ebuf = reader.get_buffer_slice(range_start..range_end)?;
-
-                        // decode the entire buffer at once (with flags and extra bases)
-                        reader
-                            .config
-                            .bitsize
-                            .decode(ebuf, ebuf.len() * scalar, &mut dbuf)?;
-
-                        // iterate over each index in the range
-                        for (inner_idx, idx) in (range_start..range_end).enumerate() {
-                            // translate the index
-                            let id_str = idx.format_into(&mut translater);
-
-                            // create the index buffer
-                            let mut header_buf = [0; 20];
-                            let header_len = id_str.len();
-                            header_buf[..header_len].copy_from_slice(id_str.as_bytes());
-
-                            // find the buffer starts
-                            let ebuf_start = inner_idx * rsize_u64;
-                            let dbuf_start = inner_idx * dbuf_rsize;
-
-                            // initialize the record
-                            let record = BatchRecord {
-                                inner: RefRecord {
-                                    buffer: &ebuf[ebuf_start..(ebuf_start + rsize_u64)],
-                                    qbuf: &qbuf,
-                                    id: idx as u64,
-                                    config: reader.config,
-                                    header_buf,
-                                    header_len,
-                                },
-                                dbuf: &dbuf[dbuf_start..(dbuf_start + dbuf_rsize)],
-                            };
-
-                            // process the record
-                            processor.process_record(record)?;
+                        // calculate the size of a record in the batch decoded buffer
+                        let mut dbuf_rsize =
+                            { (reader.config.schunk() + reader.config.xchunk()) * scalar };
+                        if reader.config.flags {
+                            dbuf_rsize += scalar;
                         }
 
-                        // process the batch
-                        processor.on_batch_complete()?;
+                        // iterate over the range of indices
+                        for range_start in (start_idx..end_idx).step_by(BATCH_SIZE) {
+                            let range_end = (range_start + BATCH_SIZE).min(end_idx);
+                            if failed.load(Ordering::Relaxed) {
+                                break;
+                            }
+
+                            // clear the decoded buffer
+                            dbuf.clear();
+
+                            // get the encoded buffer slice
+                            let ebuf = reader.get_buffer_slice(range_start..range_end)?;
+
+                            // decode the entire buffer at once (with flags and extra bases)
+                            reader
+                                .config
+                                .bitsize
+                                .decode(ebuf, ebuf.len() * scalar, &mut dbuf)?;
+
+                            // iterate over each index in the range
+                            for (inner_idx, idx) in (range_start..range_end).enumerate() {
+                                // translate the index
+                                let id_str = idx.format_into(&mut translater);
+
+                                // create the index buffer
+                                let mut header_buf = [0; 20];
+                                let header_len = id_str.len();
+                                header_buf[..header_len].copy_from_slice(id_str.as_bytes());
+
+                                // find the buffer starts
+                                let ebuf_start = inner_idx * rsize_u64;
+                                let dbuf_start = inner_idx * dbuf_rsize;
+
+                                // initialize the record
+                                let record = BatchRecord {
+                                    inner: RefRecord {
+                                        buffer: &ebuf[ebuf_start..(ebuf_start + rsize_u64)],
+                                        qbuf: &qbuf,
+                                        id: idx as u64,
+                                        config: reader.config,
+                                        header_buf,
+                                        header_len,
+                                    },
+                                    dbuf: &dbuf[dbuf_start..(dbuf_start + dbuf_rsize)],
+                                };
+
+                                // process the record
+                                processor.process_record(record)?;
+                            }
+
+                            // process the batch
+                            processor.on_batch_complete()?;
+                        }
+
+                        // process the thread (also one with no records in the range)
+                        processor.on_thread_complete()
+                    })();
+                    if let Err(e) = &res {
+                        failed.store(true, Ordering::Relaxed); // the other threads stop at their next batch
+                        processor.on_thread_error(e);
                     }
-
-                    // process the thread
-                    processor.on_thread_complete()?;
-
-                    Ok(())
+                    res
                 });
 
                 handles.push(handle);

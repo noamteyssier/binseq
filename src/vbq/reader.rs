@@ -10,6 +10,7 @@ use std::io::Read;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::utils::read_u64_le;
 use bitnuc_deprec::BitSize;
@@ -793,6 +794,7 @@ impl ParallelReader for MmapReader {
         // Create shared resources
         let mmap: &[u8] = &self.mmap;
         let header = self.header;
+        let failed = &AtomicBool::new(false);
 
         std::thread::scope(|s| -> Result<()> {
             // Spawn worker threads
@@ -817,61 +819,70 @@ impl ParallelReader for MmapReader {
                 // Block reused for processing within the thread
                 let mut record_block = self.new_block();
                 let handle = s.spawn(move || -> Result<()> {
-                    // Process each assigned block
-                    for &block_range in thread_blocks {
-                        // Clear the block for reuse
-                        record_block.clear();
-
-                        // Skip the block header to get to data
-                        let block_start = block_range.start_offset as usize + SIZE_BLOCK_HEADER;
-                        // a corrupt index may point past the file
-                        let block_data = mmap
-                            .get(block_start..)
-                            .and_then(|b| b.get(..block_range.len as usize))
-                            .ok_or(ReadError::FileTruncation(block_start))?;
-
-                        // Ingest data according to the compression setting
-                        if header.compressed {
-                            record_block.ingest_compressed_bytes(
-                                block_data,
-                                header.qual,
-                                header.headers,
-                                header.flags,
-                            )?;
-                        } else {
-                            record_block.ingest_bytes(
-                                block_data,
-                                header.qual,
-                                header.headers,
-                                header.flags,
-                            )?;
-                        }
-
-                        // Update the record block index
-                        record_block.update_index(block_range.cumulative_records as usize);
-
-                        // decode the data
-                        record_block.paired = header.is_paired();
-                        record_block.decode_all()?;
-
-                        // Process records in this block that fall within our range
-                        for record in record_block.iter() {
-                            let global_record_idx = record.index as usize;
-
-                            // Only process records within our specified range
-                            if global_record_idx >= range.start && global_record_idx < range.end {
-                                proc.process_record(record)?;
+                    let res = (|| -> Result<()> {
+                        // Process each assigned block
+                        for &block_range in thread_blocks {
+                            if failed.load(Ordering::Relaxed) {
+                                break;
                             }
+                            // Clear the block for reuse
+                            record_block.clear();
+
+                            // Skip the block header to get to data
+                            let block_start = block_range.start_offset as usize + SIZE_BLOCK_HEADER;
+                            // a corrupt index may point past the file
+                            let block_data = mmap
+                                .get(block_start..)
+                                .and_then(|b| b.get(..block_range.len as usize))
+                                .ok_or(ReadError::FileTruncation(block_start))?;
+
+                            // Ingest data according to the compression setting
+                            if header.compressed {
+                                record_block.ingest_compressed_bytes(
+                                    block_data,
+                                    header.qual,
+                                    header.headers,
+                                    header.flags,
+                                )?;
+                            } else {
+                                record_block.ingest_bytes(
+                                    block_data,
+                                    header.qual,
+                                    header.headers,
+                                    header.flags,
+                                )?;
+                            }
+
+                            // Update the record block index
+                            record_block.update_index(block_range.cumulative_records as usize);
+
+                            // decode the data
+                            record_block.paired = header.is_paired();
+                            record_block.decode_all()?;
+
+                            // Process records in this block that fall within our range
+                            for record in record_block.iter() {
+                                let global_record_idx = record.index as usize;
+
+                                // Only process records within our specified range
+                                if global_record_idx >= range.start && global_record_idx < range.end
+                                {
+                                    proc.process_record(record)?;
+                                }
+                            }
+
+                            // Signal batch completion
+                            proc.on_batch_complete()?;
                         }
 
-                        // Signal batch completion
-                        proc.on_batch_complete()?;
+                        // Signal thread completion
+                        proc.on_thread_complete()
+                    })();
+                    if let Err(e) = &res {
+                        failed.store(true, Ordering::Relaxed); // the other threads stop at their next batch
+                        proc.on_thread_error(e);
                     }
-
-                    // Signal thread completion
-                    proc.on_thread_complete()?;
-
-                    Ok(())
+                    res
                 });
 
                 handles.push(handle);
