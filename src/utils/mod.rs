@@ -4,7 +4,7 @@
 pub mod fastx;
 
 #[cfg(feature = "paraseq")]
-pub use fastx::{EncodeCounts, FastxEncoderBuilder};
+pub use fastx::FastxEncoderBuilder;
 
 pub mod sequence;
 pub use sequence::{BASES, BaseComposition, complement, reverse_complement};

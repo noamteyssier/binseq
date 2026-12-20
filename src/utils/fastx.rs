@@ -191,10 +191,7 @@ impl<'a> FastxEncoderBuilder<'a> {
     ///
     /// FASTA input has no quality scores, so FASTA turns quality off. All inputs must be
     /// FASTA, or all FASTQ.
-    ///
-    /// Returns how many records were written, and how many the writer skipped (see
-    /// [`Policy`](crate::Policy)).
-    pub fn run(mut self) -> Result<EncodeCounts> {
+    pub fn run(mut self) -> Result<()> {
         let mut groups = std::mem::take(&mut self.input).into_iter();
         let first = groups.next().filter(|g| !g.is_empty());
         let Some(first) = first else {
@@ -283,24 +280,7 @@ impl<'a> FastxEncoderBuilder<'a> {
         process(pending, n, interleaved, &mut encoder, self.threads)?;
         encoder.finish()?;
 
-        Ok(*encoder.totals.lock())
-    }
-}
-
-/// Records written and skipped by [`FastxEncoderBuilder::run`]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct EncodeCounts {
-    /// Records written to the output
-    pub written: usize,
-    /// Records the writer's [`Policy`](crate::Policy) skipped
-    pub skipped: usize,
-}
-impl EncodeCounts {
-    /// Adds `other` into `self` and zeroes `other`.
-    fn drain(&mut self, other: &mut Self) {
-        self.written += other.written;
-        self.skipped += other.skipped;
-        *other = Self::default();
+        Ok(())
     }
 }
 
@@ -418,10 +398,6 @@ struct Encoder<'a> {
     ordered: bool,
     /// Turn of the CBQ block in `thread_writer` this thread still has to compress
     pending: Option<crate::cbq::DeferredTurn>,
-    /// This thread's counts since its last batch
-    counts: EncodeCounts,
-    /// Counts of every finished batch
-    totals: Arc<Mutex<EncodeCounts>>,
 }
 /// paraseq clones each worker from a template; a turn belongs to one thread, so clones start without one.
 impl Clone for Encoder<'_> {
@@ -431,8 +407,6 @@ impl Clone for Encoder<'_> {
             thread_writer: self.thread_writer.clone(),
             ordered: self.ordered,
             pending: None,
-            counts: EncodeCounts::default(),
-            totals: Arc::clone(&self.totals),
         }
     }
 }
@@ -446,22 +420,14 @@ impl<'a> Encoder<'a> {
             thread_writer,
             ordered,
             pending: None,
-            counts: EncodeCounts::default(),
-            totals: Arc::default(),
         })
     }
-    /// Pushes a record into the thread-local writer, counting it as written or skipped.
+    /// Pushes a record into the thread-local writer.
     fn push(&mut self, record: &SequencingRecord) -> paraseq::Result<()> {
-        let written = self
-            .thread_writer
+        self.thread_writer
             .push(*record)
-            .map_err(IntoParaseqError::into_paraseq_error)?;
-        if written {
-            self.counts.written += 1;
-        } else {
-            self.counts.skipped += 1;
-        }
-        Ok(())
+            .map(drop)
+            .map_err(IntoParaseqError::into_paraseq_error)
     }
     /// Finish the stream on the global writer
     pub fn finish(&mut self) -> Result<()> {
@@ -472,7 +438,6 @@ impl<'a> Encoder<'a> {
     /// hands its block encoding back to this thread (see `compress_pending`).
     fn flush_batch(&mut self) -> paraseq::Result<()> {
         self.compress_pending()?; // a no-op: on_batch_released did it
-        self.totals.lock().drain(&mut self.counts);
         let mut writer = self.writer.lock();
         match (&mut *writer, &mut self.thread_writer) {
             (BinseqWriter::Cbq(w), BinseqWriter::Cbq(t)) if self.ordered => {
@@ -499,7 +464,6 @@ impl<'a> Encoder<'a> {
     }
     fn complete_thread(&mut self) -> paraseq::Result<()> {
         self.compress_pending()?;
-        self.totals.lock().drain(&mut self.counts);
         self.writer
             .lock()
             .ingest(&mut self.thread_writer)
@@ -959,32 +923,27 @@ mod tests {
         ));
     }
 
-    /// `run` counts written and skipped records, across groups and with tiny batches.
+    /// Concurrent groups with tiny batches encode every record.
     #[test]
-    fn test_run_counts() {
+    fn test_unordered_groups_small_batches() {
+        use crate::BinseqReader;
         let dir = tempfile::tempdir().unwrap();
         let fq = dir.path().join("a.fq");
-        // the N record is skipped by BQ's IgnoreSequence policy
+        let out = dir.path().join("a.cbq");
         std::fs::write(
             &fq,
             "@a\nACGT\n+\nFFFF\n@b\nACNT\n+\nFFFF\n@c\nGGCC\n+\nFFFF\n",
         )
         .unwrap();
-        let counts = BinseqWriterBuilder::new(Format::Bq)
-            .policy(crate::Policy::IgnoreSequence)
-            .encode_fastx(Vec::new())
+        BinseqWriterBuilder::new(Format::Cbq)
+            .encode_fastx(std::fs::File::create(&out).unwrap())
             .input_groups([[&fq], [&fq]])
             .batch_size(1)
             .threads(2)
             .run()
             .unwrap();
-        assert_eq!(
-            counts,
-            EncodeCounts {
-                written: 4,
-                skipped: 2
-            }
-        );
+        let reader = BinseqReader::new(out.to_str().unwrap()).unwrap();
+        assert_eq!(reader.num_records().unwrap(), Some(6));
     }
 
     /// Three FASTQ files and one file with the three interleaved encode the same records
