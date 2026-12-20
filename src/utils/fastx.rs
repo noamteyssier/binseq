@@ -23,16 +23,15 @@ use crate::{
 type BoxedRead = Box<dyn Read + Send>;
 type BoxedWrite<'a> = Box<dyn Write + Send + 'a>;
 
-/// Input source for FASTX encoding
+/// One FASTX input
 #[derive(Debug, Clone)]
-enum FastxInput {
-    /// Read from stdin
+enum Source {
     Stdin,
-    /// Read from a single file
-    Single(PathBuf),
-    /// Read one file per segment (R1, R2, ...)
-    Multi(Vec<PathBuf>),
+    Path(PathBuf),
 }
+
+/// Files read together into one record each: one per segment, or one interleaved file.
+type Group = Vec<Source>;
 
 /// Builder for encoding FASTX files to BINSEQ format
 ///
@@ -62,7 +61,7 @@ enum FastxInput {
 pub struct FastxEncoderBuilder<'a> {
     builder: BinseqWriterBuilder,
     output: BoxedWrite<'a>,
-    input: Option<FastxInput>,
+    input: Vec<Group>,
     ordered: bool,
     threads: usize,
 }
@@ -73,7 +72,7 @@ impl<'a> FastxEncoderBuilder<'a> {
         Self {
             builder,
             output,
-            input: None,
+            input: Vec::new(),
             threads: 0,     // 0 means use all available cores
             ordered: false, // default to unordered for speed
         }
@@ -82,14 +81,14 @@ impl<'a> FastxEncoderBuilder<'a> {
     /// Read from a single FASTX file
     #[must_use]
     pub fn input<P: AsRef<Path>>(mut self, path: P) -> Self {
-        self.input = Some(FastxInput::Single(path.as_ref().to_path_buf()));
+        self.input = vec![vec![Source::Path(path.as_ref().to_path_buf())]];
         self
     }
 
     /// Read from stdin
     #[must_use]
     pub fn input_stdin(mut self) -> Self {
-        self.input = Some(FastxInput::Stdin);
+        self.input = vec![vec![Source::Stdin]];
         self
     }
 
@@ -106,15 +105,47 @@ impl<'a> FastxEncoderBuilder<'a> {
     /// For one interleaved file, use [`input`](Self::input) with
     /// [`BinseqWriterBuilder::segments`] instead.
     #[must_use]
-    pub fn inputs<P: AsRef<Path>>(mut self, paths: impl IntoIterator<Item = P>) -> Self {
-        let paths: Vec<_> = paths
+    pub fn inputs<P: AsRef<Path>>(self, paths: impl IntoIterator<Item = P>) -> Self {
+        self.input_groups([paths])
+    }
+
+    /// Read several groups of FASTX files into one output, one group after another
+    /// and in order: for example the R1/R2 pairs of several lanes or samples.
+    ///
+    /// Each group is what [`inputs`](Self::inputs) takes: one file per segment, read in
+    /// lockstep. Every group must hold the same number of files. Groups of more than one
+    /// file set the writer's segment count to the group size; groups of one file are
+    /// interleaved when [`BinseqWriterBuilder::segments`] is above one.
+    ///
+    /// ```rust,no_run
+    /// use binseq::write::{BinseqWriterBuilder, Format};
+    /// use std::fs::File;
+    ///
+    /// BinseqWriterBuilder::new(Format::Cbq)
+    ///     .quality(true)
+    ///     .headers(true)
+    ///     .encode_fastx(File::create("lanes.cbq")?)
+    ///     .input_groups([["L1_R1.fq.gz", "L1_R2.fq.gz"], ["L2_R1.fq.gz", "L2_R2.fq.gz"]])
+    ///     .ordered(true)
+    ///     .run()?;
+    /// # Ok::<(), binseq::Error>(())
+    /// ```
+    #[must_use]
+    pub fn input_groups<P: AsRef<Path>, G: IntoIterator<Item = P>>(
+        mut self,
+        groups: impl IntoIterator<Item = G>,
+    ) -> Self {
+        self.input = groups
             .into_iter()
-            .map(|p| p.as_ref().to_path_buf())
+            .map(|g| {
+                g.into_iter()
+                    .map(|p| Source::Path(p.as_ref().to_path_buf()))
+                    .collect()
+            })
             .collect();
-        self.builder = self
-            .builder
-            .segments(u8::try_from(paths.len()).unwrap_or(u8::MAX));
-        self.input = Some(FastxInput::Multi(paths));
+        if let Some(n) = self.input.first().map(Vec::len).filter(|&n| n > 1) {
+            self.builder = self.builder.segments(u8::try_from(n).unwrap_or(u8::MAX));
+        }
         self
     }
 
@@ -140,27 +171,26 @@ impl<'a> FastxEncoderBuilder<'a> {
     /// settings and binseq version (recorded in CBQ file headers) give byte-identical
     /// files for any thread count. CBQ's [`CodecPolicy::Auto`](crate::cbq::CodecPolicy::Auto)
     /// is decided once, from the first block's worth of input, for every thread.
+    ///
+    /// FASTA input has no quality scores, so FASTA turns quality off. All inputs must be
+    /// FASTA, or all FASTQ.
     pub fn run(mut self) -> Result<()> {
-        let build =
-            |builder: ReaderBuilder| builder.build().map_err(IntoBinseqError::into_binseq_error);
-        let mut readers = match self.input {
-            Some(FastxInput::Single(path)) => vec![build(ReaderBuilder::path(path))?],
-            Some(FastxInput::Stdin) => vec![build(ReaderBuilder::stdin())?],
-            Some(FastxInput::Multi(paths)) if !paths.is_empty() => paths
-                .into_iter()
-                .map(|path| build(ReaderBuilder::path(path)))
-                .collect::<Result<_>>()?,
-            _ => return Err(WriteError::MissingInput.into()),
+        let mut groups = std::mem::take(&mut self.input).into_iter();
+        let first = groups.next().filter(|g| !g.is_empty());
+        let Some(first) = first else {
+            return Err(WriteError::MissingInput.into());
         };
+        let width = first.len();
         // a single input with more than one segment configured is interleaved
         let n = usize::from(self.builder.segments);
-        let interleaved = readers.len() == 1 && n > 1;
-        if interleaved && n > 2 {
-            // paraseq splits interleaved batches into whole records
-            let batch = paraseq::DEFAULT_MAX_RECORDS / n * n;
-            readers[0]
-                .set_batch_size(batch)
-                .map_err(IntoBinseqError::into_binseq_error)?;
+        let interleaved = width == 1 && n > 1;
+        let mut readers = open(&first, n, interleaved)?;
+        let format = readers[0].format();
+        if readers.iter().any(|r| r.format() != format) {
+            return Err(WriteError::MixedFastxFormats.into());
+        }
+        if format == fastx::Format::Fasta {
+            self.builder = self.builder.quality(false);
         }
 
         // Read ahead the first batch of records, for lengths and codec decisions.
@@ -196,21 +226,71 @@ impl<'a> FastxEncoderBuilder<'a> {
                 .map_err(IntoBinseqError::into_binseq_error)?;
         }
 
+        // Groups run one after another through one encoder, so ordered output stays in
+        // input order across groups.
         let mut encoder = Encoder::new(writer, self.ordered)?;
-        let r1 = readers.remove(0);
-        let threads = self.threads;
-        match (n, interleaved) {
-            (1, _) => r1.process_parallel(&mut encoder, threads),
-            (2, true) => r1.process_parallel_interleaved(&mut encoder, threads),
-            (2, false) => r1.process_parallel_paired(readers.remove(0), &mut encoder, threads),
-            (_, true) => r1.process_parallel_multi_interleaved(n, &mut encoder, threads),
-            (_, false) => r1.process_parallel_multi(readers, &mut encoder, threads),
+        process(readers, n, interleaved, &mut encoder, self.threads)?;
+        for (i, group) in groups.enumerate() {
+            if group.len() != width {
+                return Err(WriteError::InputGroupSize {
+                    group: i + 1,
+                    expected: width,
+                    found: group.len(),
+                }
+                .into());
+            }
+            let readers = open(&group, n, interleaved)?;
+            if readers.iter().any(|r| r.format() != format) {
+                return Err(WriteError::MixedFastxFormats.into());
+            }
+            process(readers, n, interleaved, &mut encoder, self.threads)?;
         }
-        .map_err(IntoBinseqError::into_binseq_error)?;
         encoder.finish()?;
 
         Ok(())
     }
+}
+
+/// Opens one group's readers.
+fn open(group: &[Source], n: usize, interleaved: bool) -> Result<Vec<fastx::Reader<BoxedRead>>> {
+    let mut readers = group
+        .iter()
+        .map(|source| {
+            match source {
+                Source::Stdin => ReaderBuilder::stdin(),
+                Source::Path(path) => ReaderBuilder::path(path),
+            }
+            .build()
+            .map_err(IntoBinseqError::into_binseq_error)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if interleaved && n > 2 {
+        // paraseq splits interleaved batches into whole records
+        let batch = paraseq::DEFAULT_MAX_RECORDS / n * n;
+        readers[0]
+            .set_batch_size(batch)
+            .map_err(IntoBinseqError::into_binseq_error)?;
+    }
+    Ok(readers)
+}
+
+/// Encodes one group's records into `encoder`.
+fn process(
+    mut readers: Vec<fastx::Reader<BoxedRead>>,
+    n: usize,
+    interleaved: bool,
+    encoder: &mut Encoder<'_>,
+    threads: usize,
+) -> Result<()> {
+    let r1 = readers.remove(0);
+    match (n, interleaved) {
+        (1, _) => r1.process_parallel(encoder, threads),
+        (2, true) => r1.process_parallel_interleaved(encoder, threads),
+        (2, false) => r1.process_parallel_paired(readers.remove(0), encoder, threads),
+        (_, true) => r1.process_parallel_multi_interleaved(n, encoder, threads),
+        (_, false) => r1.process_parallel_multi(readers, encoder, threads),
+    }
+    .map_err(IntoBinseqError::into_binseq_error)
 }
 
 /// Fills a record set with the reader's first batch; give it back with `reload`.
@@ -434,7 +514,7 @@ mod tests {
         let handle = Box::new(Cursor::new(Vec::new()));
         let encoder_builder = FastxEncoderBuilder::new(builder, handle);
 
-        assert!(encoder_builder.input.is_none());
+        assert!(encoder_builder.input.is_empty());
         assert_eq!(encoder_builder.threads, 0);
         assert!(!encoder_builder.ordered);
     }
@@ -456,7 +536,9 @@ mod tests {
             .input("test.fastq")
             .threads(4);
 
-        assert!(matches!(encoder_builder.input, Some(FastxInput::Single(_))));
+        assert!(
+            matches!(encoder_builder.input.as_slice(), [g] if matches!(g.as_slice(), [Source::Path(_)]))
+        );
         assert_eq!(encoder_builder.threads, 4);
     }
 
@@ -466,7 +548,9 @@ mod tests {
         let handle = Box::new(Cursor::new(Vec::new()));
         let encoder_builder = FastxEncoderBuilder::new(builder, handle).input_stdin();
 
-        assert!(matches!(encoder_builder.input, Some(FastxInput::Stdin)));
+        assert!(
+            matches!(encoder_builder.input.as_slice(), [g] if matches!(g.as_slice(), [Source::Stdin]))
+        );
     }
 
     #[test]
@@ -475,7 +559,9 @@ mod tests {
         let handle = Box::new(Cursor::new(Vec::new()));
         let encoder_builder = FastxEncoderBuilder::new(builder, handle).input(FASTQ_R1_PATH);
 
-        assert!(matches!(encoder_builder.input, Some(FastxInput::Single(_))));
+        assert!(
+            matches!(encoder_builder.input.as_slice(), [g] if matches!(g.as_slice(), [Source::Path(_)]))
+        );
 
         // Run the encoder builder and assert that it is successful
         assert!(encoder_builder.run().is_ok());
@@ -488,7 +574,7 @@ mod tests {
         let encoder_builder =
             FastxEncoderBuilder::new(builder, handle).input_paired(FASTQ_R1_PATH, FASTQ_R2_PATH);
 
-        assert!(matches!(&encoder_builder.input, Some(FastxInput::Multi(p)) if p.len() == 2));
+        assert!(matches!(encoder_builder.input.as_slice(), [g] if g.len() == 2));
         assert_eq!(encoder_builder.builder.segments, 2);
 
         // Run the encoder builder and assert that it is successful
@@ -691,6 +777,90 @@ mod tests {
                 assert_eq!(header, &format!("read_{i:06}:1"));
             }
         }
+    }
+
+    /// Paired groups encode in group order, byte-identically for any thread count, and
+    /// read back as the groups' records one after another.
+    #[test]
+    fn test_input_groups_concatenate_in_order() {
+        use crate::{BinseqReader, ParallelReader as DecodeReader};
+
+        const N_RECORDS: usize = 3_000;
+        let dir = tempfile::tempdir().unwrap();
+        let groups: Vec<[std::path::PathBuf; 2]> = (0..3)
+            .map(|g| {
+                [1, 2].map(|mate| {
+                    let path = dir.path().join(format!("g{g}_R{mate}.fq"));
+                    std::fs::write(&path, alternating_fastq(N_RECORDS, g * 10 + mate)).unwrap();
+                    path
+                })
+            })
+            .collect();
+        let encode = |threads| {
+            let mut out = Vec::new();
+            BinseqWriterBuilder::new(Format::Cbq)
+                .quality(true)
+                .headers(true)
+                .encode_fastx(&mut out)
+                .input_groups(&groups)
+                .threads(threads)
+                .ordered(true)
+                .run()
+                .unwrap();
+            out
+        };
+        let reference = encode(1);
+        assert!(encode(8) == reference);
+
+        let path = dir.path().join("out.cbq");
+        std::fs::write(&path, &reference).unwrap();
+        let processor = SegmentCollector::default();
+        let records = processor.0.clone();
+        BinseqReader::new(&path)
+            .unwrap()
+            .process_parallel(processor, 4)
+            .unwrap();
+        let mut records = records.lock().clone();
+        records.sort_by_key(|(idx, _)| *idx);
+        assert_eq!(records.len(), 3 * N_RECORDS);
+        for (i, (idx, segments)) in records.iter().enumerate() {
+            assert_eq!(*idx, i as u64);
+            let (g, r) = (i / N_RECORDS, i % N_RECORDS);
+            for (mate, (header, ..)) in segments.iter().enumerate() {
+                let seed = g * 10 + mate + 1;
+                assert_eq!(header, format!("read_{r:06}:{seed}").as_bytes());
+            }
+        }
+    }
+
+    /// FASTA turns quality off; mixing formats or group sizes is refused.
+    #[test]
+    fn test_input_groups_formats_and_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let fa = dir.path().join("a.fa");
+        let fq = dir.path().join("a.fq");
+        std::fs::write(&fa, ">a\nACGT\n>b\nGGCC\n").unwrap();
+        std::fs::write(&fq, "@a\nACGT\n+\nFFFF\n").unwrap();
+        let encode = |groups: &[&[&std::path::PathBuf]]| {
+            BinseqWriterBuilder::new(Format::Cbq)
+                .quality(true)
+                .encode_fastx(Vec::new())
+                .input_groups(groups.iter().copied())
+                .run()
+        };
+        encode(&[&[&fa], &[&fa]]).unwrap();
+        assert!(matches!(
+            encode(&[&[&fa], &[&fq]]),
+            Err(crate::Error::WriteError(WriteError::MixedFastxFormats))
+        ));
+        assert!(matches!(
+            encode(&[&[&fq, &fq], &[&fq]]),
+            Err(crate::Error::WriteError(WriteError::InputGroupSize {
+                group: 1,
+                expected: 2,
+                found: 1
+            }))
+        ));
     }
 
     /// Three FASTQ files and one file with the three interleaved encode the same records
