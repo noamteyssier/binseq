@@ -99,7 +99,8 @@ impl<'a> FastxEncoderBuilder<'a> {
     }
 
     /// Read one FASTX file per segment, in segment order (for example R1, R2 and an
-    /// index read); sets the writer's segment count to the number of files. Files are
+    /// index read); more than one file sets the writer's segment count to the number of
+    /// files. Files are
     /// read in lockstep, so they must hold the same number of records.
     ///
     /// For one interleaved file, use [`input`](Self::input) with
@@ -181,6 +182,16 @@ impl<'a> FastxEncoderBuilder<'a> {
             return Err(WriteError::MissingInput.into());
         };
         let width = first.len();
+        // check sizes before encoding anything: later groups open only when their turn comes
+        let groups: Vec<_> = groups.collect();
+        if let Some((i, g)) = groups.iter().enumerate().find(|(_, g)| g.len() != width) {
+            return Err(WriteError::InputGroupSize {
+                group: i + 1,
+                expected: width,
+                found: g.len(),
+            }
+            .into());
+        }
         // a single input with more than one segment configured is interleaved
         let n = usize::from(self.builder.segments);
         let interleaved = width == 1 && n > 1;
@@ -230,15 +241,7 @@ impl<'a> FastxEncoderBuilder<'a> {
         // input order across groups.
         let mut encoder = Encoder::new(writer, self.ordered)?;
         process(readers, n, interleaved, &mut encoder, self.threads)?;
-        for (i, group) in groups.enumerate() {
-            if group.len() != width {
-                return Err(WriteError::InputGroupSize {
-                    group: i + 1,
-                    expected: width,
-                    found: group.len(),
-                }
-                .into());
-            }
+        for group in groups {
             let readers = open(&group, n, interleaved)?;
             if readers.iter().any(|r| r.format() != format) {
                 return Err(WriteError::MixedFastxFormats.into());
@@ -853,8 +856,10 @@ mod tests {
             encode(&[&[&fa], &[&fq]]),
             Err(crate::Error::WriteError(WriteError::MixedFastxFormats))
         ));
+        // group 0's files don't exist: the size check must fire before anything opens
+        let missing = dir.path().join("missing.fq");
         assert!(matches!(
-            encode(&[&[&fq, &fq], &[&fq]]),
+            encode(&[&[&missing, &missing], &[&fq]]),
             Err(crate::Error::WriteError(WriteError::InputGroupSize {
                 group: 1,
                 expected: 2,

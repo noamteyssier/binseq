@@ -258,7 +258,7 @@ pub enum WriteError {
     #[error("Builder not provided with any input")]
     MissingInput,
 
-    /// FASTX input groups hold different numbers of files
+    /// FASTX input groups hold different numbers of files (`group` is 0-based)
     #[cfg(feature = "paraseq")]
     #[error("FASTX input group {group} has {found} files, but the first has {expected}")]
     InputGroupSize {
