@@ -10,7 +10,6 @@ use paraseq::{
     ReaderBuilder, Record, fastx,
     prelude::{
         IntoParaseqError, MultiParallelProcessor, PairedParallelProcessor, ParallelProcessor,
-        ParallelReader,
     },
 };
 use parking_lot::Mutex;
@@ -64,6 +63,7 @@ pub struct FastxEncoderBuilder<'a> {
     input: Vec<Group>,
     ordered: bool,
     threads: usize,
+    batch_size: Option<usize>,
 }
 
 impl<'a> FastxEncoderBuilder<'a> {
@@ -75,6 +75,7 @@ impl<'a> FastxEncoderBuilder<'a> {
             input: Vec::new(),
             threads: 0,     // 0 means use all available cores
             ordered: false, // default to unordered for speed
+            batch_size: None,
         }
     }
 
@@ -110,8 +111,13 @@ impl<'a> FastxEncoderBuilder<'a> {
         self.input_groups([paths])
     }
 
-    /// Read several groups of FASTX files into one output, one group after another
-    /// and in order: for example the R1/R2 pairs of several lanes or samples.
+    /// Read several groups of FASTX files into one output: for example the R1/R2 pairs
+    /// of several lanes or samples.
+    ///
+    /// With [`ordered(true)`](Self::ordered) groups run one after another, each with every
+    /// thread, and the output keeps group order. Otherwise they run concurrently, splitting
+    /// the threads between them: each file is parsed (and decompressed) on one thread, so
+    /// many small groups encode several times faster this way.
     ///
     /// Each group is what [`inputs`](Self::inputs) takes: one file per segment, read in
     /// lockstep. Every group must hold the same number of files. Groups of more than one
@@ -157,6 +163,16 @@ impl<'a> FastxEncoderBuilder<'a> {
         self
     }
 
+    /// Set the number of records per batch handed to a thread (default: paraseq's)
+    ///
+    /// Lower it for few, long records (e.g. genomes) to spread them across threads.
+    /// Interleaved input rounds it down to whole records.
+    #[must_use]
+    pub fn batch_size(mut self, n: usize) -> Self {
+        self.batch_size = Some(n);
+        self
+    }
+
     /// Set whether the output should be ordered as input (small perf cost, switch off for speed)
     ///
     /// Ordered output is also reproducible for any thread count; see [`run`](Self::run).
@@ -182,7 +198,7 @@ impl<'a> FastxEncoderBuilder<'a> {
             return Err(WriteError::MissingInput.into());
         };
         let width = first.len();
-        // check sizes before encoding anything: later groups open only when their turn comes
+        // check sizes before encoding anything: ordered, later groups open only when their turn comes
         let groups: Vec<_> = groups.collect();
         if let Some((i, g)) = groups.iter().enumerate().find(|(_, g)| g.len() != width) {
             return Err(WriteError::InputGroupSize {
@@ -195,7 +211,8 @@ impl<'a> FastxEncoderBuilder<'a> {
         // a single input with more than one segment configured is interleaved
         let n = usize::from(self.builder.segments);
         let interleaved = width == 1 && n > 1;
-        let mut readers = open(&first, n, interleaved)?;
+        // the read-ahead below uses the default batch; `batch_size` applies after it
+        let mut readers = open(&first, n, interleaved, None)?;
         let format = readers[0].format();
         if readers.iter().any(|r| r.format() != format) {
             return Err(WriteError::MixedFastxFormats.into());
@@ -236,18 +253,29 @@ impl<'a> FastxEncoderBuilder<'a> {
                 .reload(set)
                 .map_err(IntoBinseqError::into_binseq_error)?;
         }
+        set_batch_size(&mut readers, n, interleaved, self.batch_size)?;
 
-        // Groups run one after another through one encoder, so ordered output stays in
-        // input order across groups.
+        // Ordered: groups run one after another through one encoder, so output stays in
+        // input order across groups. Unordered: all groups go to paraseq at once.
         let mut encoder = Encoder::new(writer, self.ordered)?;
-        process(readers, n, interleaved, &mut encoder, self.threads)?;
+        let mut pending = readers;
         for group in groups {
-            let readers = open(&group, n, interleaved)?;
+            if self.ordered {
+                process(
+                    std::mem::take(&mut pending),
+                    n,
+                    interleaved,
+                    &mut encoder,
+                    self.threads,
+                )?;
+            }
+            let readers = open(&group, n, interleaved, self.batch_size)?;
             if readers.iter().any(|r| r.format() != format) {
                 return Err(WriteError::MixedFastxFormats.into());
             }
-            process(readers, n, interleaved, &mut encoder, self.threads)?;
+            pending.extend(readers);
         }
+        process(pending, n, interleaved, &mut encoder, self.threads)?;
         encoder.finish()?;
 
         Ok(())
@@ -255,7 +283,12 @@ impl<'a> FastxEncoderBuilder<'a> {
 }
 
 /// Opens one group's readers.
-fn open(group: &[Source], n: usize, interleaved: bool) -> Result<Vec<fastx::Reader<BoxedRead>>> {
+fn open(
+    group: &[Source],
+    n: usize,
+    interleaved: bool,
+    batch_size: Option<usize>,
+) -> Result<Vec<fastx::Reader<BoxedRead>>> {
     let mut readers = group
         .iter()
         .map(|source| {
@@ -267,31 +300,58 @@ fn open(group: &[Source], n: usize, interleaved: bool) -> Result<Vec<fastx::Read
             .map_err(IntoBinseqError::into_binseq_error)
         })
         .collect::<Result<Vec<_>>>()?;
-    if interleaved && n > 2 {
-        // paraseq splits interleaved batches into whole records
-        let batch = paraseq::DEFAULT_MAX_RECORDS / n * n;
-        readers[0]
-            .set_batch_size(batch)
-            .map_err(IntoBinseqError::into_binseq_error)?;
-    }
+    set_batch_size(&mut readers, n, interleaved, batch_size)?;
     Ok(readers)
 }
 
-/// Encodes one group's records into `encoder`.
+/// Sets `batch_size` (or, for more than two interleaved segments, paraseq's default
+/// rounded to whole records) on `readers`.
+fn set_batch_size(
+    readers: &mut [fastx::Reader<BoxedRead>],
+    n: usize,
+    interleaved: bool,
+    batch_size: Option<usize>,
+) -> Result<()> {
+    let per_reader = if interleaved { n } else { 1 };
+    // paraseq splits interleaved batches into whole records
+    let batch = batch_size.map(|b| (b / per_reader).max(1) * per_reader);
+    let batch = batch.or((interleaved && n > 2).then(|| paraseq::DEFAULT_MAX_RECORDS / n * n));
+    if let Some(batch) = batch {
+        for reader in readers {
+            reader
+                .set_batch_size(batch)
+                .map_err(IntoBinseqError::into_binseq_error)?;
+        }
+    }
+    Ok(())
+}
+
+/// Encodes the records of one or more groups into `encoder`, groups running concurrently.
 fn process(
-    mut readers: Vec<fastx::Reader<BoxedRead>>,
+    readers: Vec<fastx::Reader<BoxedRead>>,
     n: usize,
     interleaved: bool,
     encoder: &mut Encoder<'_>,
     threads: usize,
 ) -> Result<()> {
-    let r1 = readers.remove(0);
-    match (n, interleaved) {
-        (1, _) => r1.process_parallel(encoder, threads),
-        (2, true) => r1.process_parallel_interleaved(encoder, threads),
-        (2, false) => r1.process_parallel_paired(readers.remove(0), encoder, threads),
-        (_, true) => r1.process_parallel_multi_interleaved(n, encoder, threads),
-        (_, false) => r1.process_parallel_multi(readers, encoder, threads),
+    use fastx::CollectionType as C;
+    let ctype = match (n, interleaved) {
+        (1, _) => C::Single,
+        (2, true) => C::Interleaved,
+        (2, false) => C::Paired,
+        (arity, true) => C::InterleavedMulti { arity },
+        (arity, false) => C::Multi { arity },
+    };
+    let collection =
+        fastx::Collection::new(readers, ctype).map_err(IntoBinseqError::into_binseq_error)?;
+    match ctype {
+        C::Single => collection.process_parallel(encoder, threads, None),
+        C::Interleaved => collection.process_parallel_interleaved(encoder, threads, None),
+        C::Paired => collection.process_parallel_paired(encoder, threads, None),
+        C::InterleavedMulti { .. } => {
+            collection.process_parallel_multi_interleaved(encoder, threads, None)
+        }
+        C::Multi { .. } => collection.process_parallel_multi(encoder, threads, None),
     }
     .map_err(IntoBinseqError::into_binseq_error)
 }
@@ -305,10 +365,7 @@ fn peek(reader: &mut fastx::Reader<BoxedRead>) -> Result<fastx::RecordSet> {
 }
 
 /// Calls `f` with a record holding one segment per FASTX record.
-fn with_record<Rf: Record, T>(
-    records: &[Rf],
-    f: impl FnOnce(SequencingRecord) -> Result<T>,
-) -> Result<T> {
+fn with_record<Rf: Record, T>(records: &[Rf], f: impl FnOnce(SequencingRecord) -> T) -> T {
     // ponytail: two Vecs per record; only the sample and >2-segment paths come here
     let seqs: Vec<_> = records.iter().map(Record::seq).collect();
     let segments: Vec<_> = records
@@ -367,6 +424,13 @@ impl<'a> Encoder<'a> {
             pending: None,
         })
     }
+    /// Pushes a record into the thread-local writer.
+    fn push(&mut self, record: &SequencingRecord) -> paraseq::Result<()> {
+        self.thread_writer
+            .push(*record)
+            .map(drop)
+            .map_err(IntoParaseqError::into_paraseq_error)
+    }
     /// Finish the stream on the global writer
     pub fn finish(&mut self) -> Result<()> {
         self.writer.lock().finish()?;
@@ -417,10 +481,7 @@ impl<Rf: Record> ParallelProcessor<Rf> for Encoder<'_> {
                 .opt_qual(record.qual())
                 .header(record.id()),
         );
-        self.thread_writer
-            .push(seq_record)
-            .map_err(IntoParaseqError::into_paraseq_error)?;
-        Ok(())
+        self.push(&seq_record)
     }
 
     fn on_batch_complete(&mut self) -> paraseq::Result<()> {
@@ -456,10 +517,7 @@ impl<Rf: Record> PairedParallelProcessor<Rf> for Encoder<'_> {
                     .header(record2.id()),
             );
 
-        self.thread_writer
-            .push(seq_record)
-            .map_err(IntoParaseqError::into_paraseq_error)?;
-        Ok(())
+        self.push(&seq_record)
     }
 
     fn on_batch_complete(&mut self) -> paraseq::Result<()> {
@@ -481,8 +539,7 @@ impl<Rf: Record> PairedParallelProcessor<Rf> for Encoder<'_> {
 
 impl<Rf: Record> MultiParallelProcessor<Rf> for Encoder<'_> {
     fn process_multi_record(&mut self, records: &[Rf]) -> paraseq::Result<()> {
-        with_record(records, |record| self.thread_writer.push(record).map(drop))
-            .map_err(IntoParaseqError::into_paraseq_error)
+        with_record(records, |record| self.push(&record))
     }
 
     fn on_batch_complete(&mut self) -> paraseq::Result<()> {
@@ -866,6 +923,29 @@ mod tests {
                 found: 1
             }))
         ));
+    }
+
+    /// Concurrent groups with tiny batches encode every record.
+    #[test]
+    fn test_unordered_groups_small_batches() {
+        use crate::BinseqReader;
+        let dir = tempfile::tempdir().unwrap();
+        let fq = dir.path().join("a.fq");
+        let out = dir.path().join("a.cbq");
+        std::fs::write(
+            &fq,
+            "@a\nACGT\n+\nFFFF\n@b\nACNT\n+\nFFFF\n@c\nGGCC\n+\nFFFF\n",
+        )
+        .unwrap();
+        BinseqWriterBuilder::new(Format::Cbq)
+            .encode_fastx(std::fs::File::create(&out).unwrap())
+            .input_groups([[&fq], [&fq]])
+            .batch_size(1)
+            .threads(2)
+            .run()
+            .unwrap();
+        let reader = BinseqReader::new(out.to_str().unwrap()).unwrap();
+        assert_eq!(reader.num_records().unwrap(), Some(6));
     }
 
     /// Three FASTQ files and one file with the three interleaved encode the same records
