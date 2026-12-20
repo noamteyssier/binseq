@@ -512,7 +512,7 @@ mod tests {
     use super::*;
     use crate::{
         BinseqRecord, SequencingRecord, SequencingSegment,
-        cbq::{Reader, core::FileHeaderBuilder},
+        cbq::{AttributeSet, Reader, core::FileHeaderBuilder},
     };
 
     /// Build a `FileHeader` for sequence-only records with the given block size.
@@ -945,14 +945,56 @@ mod tests {
         Ok(())
     }
 
+    /// Case survives a round trip through the `Mask` column: runs that start or end a
+    /// block or cross records, lowercase among non-`ACGT` bytes, and decoding `Seq` alone.
+    /// A block without lowercase has no `Mask` column.
+    #[test]
+    fn test_roundtrip_soft_mask() -> Result<()> {
+        let masked: [&[u8]; 6] = [
+            b"acgtACGTacgt",
+            b"tttt",
+            b"GGnnNNrrRR..aa--",
+            b"ACGTacgtNNNNacgTAC",
+            b"aCgTaCgT",
+            b"cccc",
+        ];
+        let mut writer = ColumnarBlockWriter::new(Vec::new(), header(256))?;
+        let mut seqs: Vec<Vec<u8>> = (0..40).map(|i| masked[i % 6].to_vec()).collect();
+        seqs.extend((0..40).map(|_| b"ACGTNACGT".to_vec())); // fills blocks of its own
+        for seq in &seqs {
+            writer.push(record!(seq))?;
+        }
+        writer.finish()?;
+        let bytes = writer.inner;
+        assert_eq!(read_all_sequences(bytes.clone()), seqs);
+
+        let mut reader = Reader::new(Cursor::new(bytes))?;
+        reader.set_decode(AttributeSet::new(&[Attribute::Seq]));
+        let (mut i, mut unmasked_blocks) = (0, 0);
+        while let Some(block) = reader.next_block()? {
+            let lower = block
+                .records()
+                .any(|r| r.seg_seq(0).iter().any(u8::is_ascii_lowercase));
+            assert_eq!(block.header().get(Attribute::Mask).is_some(), lower);
+            unmasked_blocks += usize::from(!lower);
+            for rec in block.records() {
+                assert_eq!(rec.seg_seq(0), seqs[i], "record {i}");
+                i += 1;
+            }
+        }
+        assert_eq!(i, seqs.len());
+        assert!(unmasked_blocks > 0);
+        Ok(())
+    }
+
     /// A block with an `NChar` column plus flags, headers and qualities: every column
     /// is located by directory (attribute id) order, so `NChar` must be written last.
-    /// Lowercase `acgt` reads back uppercase; other bytes (here `n`) are kept as written.
+    /// Lowercase rides in the `Mask` column, the last of all.
     #[test]
     fn test_roundtrip_non_n_exceptions_with_all_columns() -> Result<()> {
         // (as written, as read back)
         const SEQS: [(&[u8], &[u8]); 3] = [
-            (b"ACGTRYSWKMNacgtn", b"ACGTRYSWKMNACGTn"),
+            (b"ACGTRYSWKMNacgtn", b"ACGTRYSWKMNacgtn"),
             (b"ACGTNNACGTACGTAC", b"ACGTNNACGTACGTAC"),
             (b"ACGTACGTACGTACGT", b"ACGTACGTACGTACGT"),
         ];

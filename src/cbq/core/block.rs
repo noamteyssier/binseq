@@ -2,7 +2,7 @@ use std::io;
 
 use bytemuck::{cast_slice, cast_slice_mut};
 use sucds::Serializable;
-use sucds::mii_sequences::{EliasFano, EliasFanoBuilder};
+use sucds::mii_sequences::EliasFanoBuilder;
 use xxhash_rust::xxh3::xxh3_64;
 use zstd::zstd_safe;
 
@@ -26,6 +26,24 @@ const RECORD_OVERHEAD: usize = 8;
 /// Sum of untrusted lengths, `None` on overflow.
 fn checked_sum(values: &[u64]) -> Option<u64> {
     values.iter().try_fold(0u64, |acc, &v| acc.checked_add(v))
+}
+
+/// Serialize the Elias-Fano encoding of sorted, distinct `positions` below `universe` into
+/// `out` (left empty when there are none).
+fn serialize_ef(universe: usize, positions: &[u64], out: &mut Vec<u8>) -> Result<()> {
+    if positions.is_empty() {
+        return Ok(());
+    }
+    let mut builder = EliasFanoBuilder::new(universe as u64, positions.len())
+        .map_err(IntoBinseqError::into_binseq_error)?;
+    builder
+        .extend(positions.iter().copied())
+        .map_err(IntoBinseqError::into_binseq_error)?;
+    builder
+        .build()
+        .serialize_into(out)
+        .map_err(IntoBinseqError::into_binseq_error)?;
+    Ok(())
 }
 
 /// A block of records where all data is stored in separate columns.
@@ -54,10 +72,13 @@ pub struct ColumnarBlock {
     /// Reusable 2-bit encoding buffer, zero-padded to whole 8-byte words (legacy u64 on-disk layout)
     ebuf: Vec<u8>,
 
-    /// An Elias-Fano encoding for the N-positions
-    pub(crate) ef: Option<EliasFano>,
-    /// Reusable buffer for encoding Elias-Fano struct
+    /// Serialized Elias-Fano encoding of `npos` (empty when there are none)
     pub(crate) ef_bytes: Vec<u8>,
+    /// Positions where the sequence switches case (the block starts uppercase): even
+    /// entries start a lowercase run, odd entries end it
+    mask: Vec<u64>,
+    /// Serialized Elias-Fano encoding of `mask` (empty when there are none)
+    mask_bytes: Vec<u8>,
 
     /// Stored column bytes of the block, in on-disk order
     zbuf: Vec<u8>,
@@ -211,7 +232,7 @@ impl ColumnarBlock {
             self.npos.clear();
             self.nchar.clear();
             self.tags.clear();
-            self.ef = None;
+            self.mask.clear();
         }
 
         // clear encodings
@@ -219,6 +240,7 @@ impl ColumnarBlock {
             self.ebuf.clear();
             self.zbuf.clear();
             self.ef_bytes.clear();
+            self.mask_bytes.clear();
         }
     }
 
@@ -336,28 +358,33 @@ impl ColumnarBlock {
                 .extend(self.npos.iter().map(|&i| self.seq[i as usize]));
         }
 
-        // build Elias-Fano encoding for N positions
-        if self.npos.is_empty() {
-            self.ef = None;
-            Ok(())
-        } else {
-            let mut ef_builder = EliasFanoBuilder::new(self.seq.len() as u64, self.npos.len())
-                .map_err(IntoBinseqError::into_binseq_error)?;
-            ef_builder
-                .extend(self.npos.iter().copied())
-                .map_err(IntoBinseqError::into_binseq_error)?;
-            let ef = ef_builder.build();
-
-            self.ef = Some(ef);
-            Ok(())
-        }
+        serialize_ef(self.seq.len(), &self.npos, &mut self.ef_bytes)
     }
 
-    /// Restore all non-`ACGT` bytes (as `N` when the block has no `NChar` column)
+    /// Find the positions where the sequence switches between upper and lowercase
+    fn fill_mask(&mut self) -> Result<()> {
+        let mut lower = false;
+        for (i, b) in self.seq.iter().enumerate() {
+            if b.is_ascii_lowercase() != lower {
+                lower = !lower;
+                self.mask.push(i as u64);
+            }
+        }
+        serialize_ef(self.seq.len(), &self.mask, &mut self.mask_bytes)
+    }
+
+    /// Restore all non-`ACGT` bytes (as `N` when the block has no `NChar` column), then
+    /// lowercase every run between a pair of `mask` positions (the last runs to the end)
     fn backfill_npos(&mut self) {
         for (k, &idx) in self.npos.iter().enumerate() {
             if let Some(base) = self.seq.get_mut(idx as usize) {
                 *base = self.nchar.get(k).copied().unwrap_or(b'N');
+            }
+        }
+        for run in self.mask.chunks(2) {
+            let end = run.get(1).map_or(self.seq.len(), |&e| e as usize);
+            if let Some(bases) = self.seq.get_mut(run[0] as usize..end) {
+                bases.make_ascii_lowercase();
             }
         }
     }
@@ -411,9 +438,7 @@ impl ColumnarBlock {
             Attribute::Seq,
             &[&self.ebuf],
         )?;
-        if let Some(ef) = self.ef.as_ref() {
-            ef.serialize_into(&mut self.ef_bytes)
-                .map_err(IntoBinseqError::into_binseq_error)?;
+        if !self.ef_bytes.is_empty() {
             put(
                 &mut columns,
                 &mut self.zbuf,
@@ -472,6 +497,15 @@ impl ColumnarBlock {
                 &self.zbuf[offset..],
                 self.l_tags.len() * 8 + self.tags.len(),
             ));
+        }
+        if !self.mask_bytes.is_empty() {
+            put(
+                &mut columns,
+                &mut self.zbuf,
+                cctx,
+                Attribute::Mask,
+                &[&self.mask_bytes],
+            )?;
         }
 
         Ok(BlockHeader::new(
@@ -651,6 +685,7 @@ impl ColumnarBlock {
 
         self.encode_sequence();
         self.fill_npos()?;
+        self.fill_mask()?;
         let header = self.compress_columns(cctx)?;
         header.write(writer)?;
         writer.write_all(&self.zbuf)?;
@@ -744,7 +779,7 @@ impl ColumnarBlock {
             .ok_or(CbqError::MalformedBlock("missing column").into())
     }
 
-    /// Decode the `NPos` column, and the `NChar` column alongside it.
+    /// Decode the `NPos` column, the `NChar` column alongside it, and the `Mask` column.
     fn decode_npos(
         &mut self,
         bytes: &[u8],
@@ -768,6 +803,17 @@ impl ColumnarBlock {
                 resize_uninit(&mut self.nchar, self.npos.len());
                 Self::decode_column(bytes, Attribute::NChar, col, &mut self.nchar, dctx)?;
             }
+        }
+        if let Some(col) = header.get(Attribute::Mask)
+            && self.decode.contains(Attribute::Mask)
+        {
+            // bounded as `NPos` is: at most `nuclen` positions below `nuclen`
+            if col.raw_len > header.nuclen.saturating_add(4096) {
+                return Err(CbqError::MalformedBlock("case mask exceeds the block").into());
+            }
+            resize_uninit(&mut self.mask_bytes, col.raw_len as usize);
+            Self::decode_column(bytes, Attribute::Mask, col, &mut self.mask_bytes, dctx)?;
+            npos::decode(&self.mask_bytes, header.nuclen, &mut self.mask)?;
         }
         Ok(())
     }
@@ -1788,9 +1834,9 @@ mod tests {
         let (header, bh, buffer) = encoded_full_block();
         let expected = records(&decode(header, &buffer).unwrap(), bh.num_records);
 
-        // forge a trailing column with attribute id 8 (unknown to this build)
+        // forge a trailing column with an attribute id unknown to this build
         let payload = b"from the future";
-        let mut entry = vec![8, 1, 0, 0, 0, 0, 0, 0];
+        let mut entry = vec![Attribute::COUNT as u8, 1, 0, 0, 0, 0, 0, 0];
         entry.extend_from_slice(&(payload.len() as u64).to_le_bytes());
         entry.extend_from_slice(&99u64.to_le_bytes());
         entry.extend_from_slice(&xxh3_64(payload).to_le_bytes());
@@ -1802,7 +1848,10 @@ mod tests {
         forged.extend_from_slice(payload);
 
         let fbh = BlockHeader::from_bytes(&forged).unwrap();
-        assert_eq!(fbh.unknown_attributes().collect::<Vec<_>>(), [8]);
+        assert_eq!(
+            fbh.unknown_attributes().collect::<Vec<_>>(),
+            [Attribute::COUNT as u8]
+        );
         assert_eq!(bh.unknown_attributes().count(), 0);
         assert_eq!(forged.len(), fbh.encoded_len() + fbh.block_len());
         assert_eq!(fbh.columns().count(), bh.columns().count());
