@@ -296,10 +296,6 @@ fn open(
         .map(|source| {
             match source {
                 Source::Stdin => ReaderBuilder::stdin(),
-                #[cfg(feature = "gcs")]
-                Source::Path(path) if path.starts_with("gs://") => {
-                    ReaderBuilder::gcs(path.to_string_lossy().as_ref())
-                }
                 Source::Path(path) => ReaderBuilder::path(path),
             }
             .build()

@@ -36,8 +36,6 @@ tempfile = "3.27.0"
 default = ["anyhow"]
 anyhow = ["dep:anyhow"]
 paraseq = ["dep:paraseq", "dep:parking_lot"]
-# read `gs://` FASTX inputs in `encode_fastx`
-gcs = ["paraseq", "paraseq/gcs"]
 
 [lints.rust]
 # set by cargo-fuzz; fuzz builds skip checksum verification
