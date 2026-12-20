@@ -10,7 +10,6 @@ use paraseq::{
     ReaderBuilder, Record, fastx,
     prelude::{
         IntoParaseqError, MultiParallelProcessor, PairedParallelProcessor, ParallelProcessor,
-        ParallelReader,
     },
 };
 use parking_lot::Mutex;
@@ -112,8 +111,13 @@ impl<'a> FastxEncoderBuilder<'a> {
         self.input_groups([paths])
     }
 
-    /// Read several groups of FASTX files into one output, one group after another
-    /// and in order: for example the R1/R2 pairs of several lanes or samples.
+    /// Read several groups of FASTX files into one output: for example the R1/R2 pairs
+    /// of several lanes or samples.
+    ///
+    /// With [`ordered(true)`](Self::ordered) groups run one after another, each with every
+    /// thread, and the output keeps group order. Otherwise they run concurrently, splitting
+    /// the threads between them: each file is parsed (and decompressed) on one thread, so
+    /// many small groups encode several times faster this way.
     ///
     /// Each group is what [`inputs`](Self::inputs) takes: one file per segment, read in
     /// lockstep. Every group must hold the same number of files. Groups of more than one
@@ -197,7 +201,7 @@ impl<'a> FastxEncoderBuilder<'a> {
             return Err(WriteError::MissingInput.into());
         };
         let width = first.len();
-        // check sizes before encoding anything: later groups open only when their turn comes
+        // check sizes before encoding anything: ordered, later groups open only when their turn comes
         let groups: Vec<_> = groups.collect();
         if let Some((i, g)) = groups.iter().enumerate().find(|(_, g)| g.len() != width) {
             return Err(WriteError::InputGroupSize {
@@ -256,17 +260,27 @@ impl<'a> FastxEncoderBuilder<'a> {
                 .map_err(IntoBinseqError::into_binseq_error)?;
         }
 
-        // Groups run one after another through one encoder, so ordered output stays in
-        // input order across groups.
+        // Ordered: groups run one after another through one encoder, so output stays in
+        // input order across groups. Unordered: all groups go to paraseq at once.
         let mut encoder = Encoder::new(writer, self.ordered)?;
-        process(readers, n, interleaved, &mut encoder, self.threads)?;
+        let mut pending = readers;
         for group in groups {
+            if self.ordered {
+                process(
+                    std::mem::take(&mut pending),
+                    n,
+                    interleaved,
+                    &mut encoder,
+                    self.threads,
+                )?;
+            }
             let readers = open(&group, n, interleaved, self.batch_size)?;
             if readers.iter().any(|r| r.format() != format) {
                 return Err(WriteError::MixedFastxFormats.into());
             }
-            process(readers, n, interleaved, &mut encoder, self.threads)?;
+            pending.extend(readers);
         }
+        process(pending, n, interleaved, &mut encoder, self.threads)?;
         encoder.finish()?;
 
         Ok(*encoder.totals.lock())
@@ -326,21 +340,32 @@ fn open(
     Ok(readers)
 }
 
-/// Encodes one group's records into `encoder`.
+/// Encodes the records of one or more groups into `encoder`, groups running concurrently.
 fn process(
-    mut readers: Vec<fastx::Reader<BoxedRead>>,
+    readers: Vec<fastx::Reader<BoxedRead>>,
     n: usize,
     interleaved: bool,
     encoder: &mut Encoder<'_>,
     threads: usize,
 ) -> Result<()> {
-    let r1 = readers.remove(0);
-    match (n, interleaved) {
-        (1, _) => r1.process_parallel(encoder, threads),
-        (2, true) => r1.process_parallel_interleaved(encoder, threads),
-        (2, false) => r1.process_parallel_paired(readers.remove(0), encoder, threads),
-        (_, true) => r1.process_parallel_multi_interleaved(n, encoder, threads),
-        (_, false) => r1.process_parallel_multi(readers, encoder, threads),
+    use fastx::CollectionType as C;
+    let ctype = match (n, interleaved) {
+        (1, _) => C::Single,
+        (2, true) => C::Interleaved,
+        (2, false) => C::Paired,
+        (arity, true) => C::InterleavedMulti { arity },
+        (arity, false) => C::Multi { arity },
+    };
+    let collection =
+        fastx::Collection::new(readers, ctype).map_err(IntoBinseqError::into_binseq_error)?;
+    match ctype {
+        C::Single => collection.process_parallel(encoder, threads, None),
+        C::Interleaved => collection.process_parallel_interleaved(encoder, threads, None),
+        C::Paired => collection.process_parallel_paired(encoder, threads, None),
+        C::InterleavedMulti { .. } => {
+            collection.process_parallel_multi_interleaved(encoder, threads, None)
+        }
+        C::Multi { .. } => collection.process_parallel_multi(encoder, threads, None),
     }
     .map_err(IntoBinseqError::into_binseq_error)
 }
