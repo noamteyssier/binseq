@@ -64,6 +64,7 @@ pub struct FastxEncoderBuilder<'a> {
     input: Vec<Group>,
     ordered: bool,
     threads: usize,
+    batch_size: Option<usize>,
 }
 
 impl<'a> FastxEncoderBuilder<'a> {
@@ -75,6 +76,7 @@ impl<'a> FastxEncoderBuilder<'a> {
             input: Vec::new(),
             threads: 0,     // 0 means use all available cores
             ordered: false, // default to unordered for speed
+            batch_size: None,
         }
     }
 
@@ -157,6 +159,16 @@ impl<'a> FastxEncoderBuilder<'a> {
         self
     }
 
+    /// Set the number of records per batch handed to a thread (default: paraseq's)
+    ///
+    /// Lower it for few, long records (e.g. genomes) to spread them across threads.
+    /// Interleaved input rounds it down to whole records.
+    #[must_use]
+    pub fn batch_size(mut self, n: usize) -> Self {
+        self.batch_size = Some(n);
+        self
+    }
+
     /// Set whether the output should be ordered as input (small perf cost, switch off for speed)
     ///
     /// Ordered output is also reproducible for any thread count; see [`run`](Self::run).
@@ -175,7 +187,10 @@ impl<'a> FastxEncoderBuilder<'a> {
     ///
     /// FASTA input has no quality scores, so FASTA turns quality off. All inputs must be
     /// FASTA, or all FASTQ.
-    pub fn run(mut self) -> Result<()> {
+    ///
+    /// Returns how many records were written, and how many the writer skipped (see
+    /// [`Policy`](crate::Policy)).
+    pub fn run(mut self) -> Result<EncodeCounts> {
         let mut groups = std::mem::take(&mut self.input).into_iter();
         let first = groups.next().filter(|g| !g.is_empty());
         let Some(first) = first else {
@@ -195,7 +210,7 @@ impl<'a> FastxEncoderBuilder<'a> {
         // a single input with more than one segment configured is interleaved
         let n = usize::from(self.builder.segments);
         let interleaved = width == 1 && n > 1;
-        let mut readers = open(&first, n, interleaved)?;
+        let mut readers = open(&first, n, interleaved, self.batch_size)?;
         let format = readers[0].format();
         if readers.iter().any(|r| r.format() != format) {
             return Err(WriteError::MixedFastxFormats.into());
@@ -205,7 +220,11 @@ impl<'a> FastxEncoderBuilder<'a> {
         }
 
         // Read ahead the first batch of records, for lengths and codec decisions.
-        let mut sets: Vec<_> = readers.iter_mut().map(peek).collect::<Result<_>>()?;
+        let per_reader = if interleaved { n } else { 1 };
+        let mut sets: Vec<_> = readers
+            .iter_mut()
+            .map(|r| peek(r, per_reader))
+            .collect::<Result<_>>()?;
         let slen = seq_len(&sets[0], 0)?;
         let xlen = match n {
             1 => 0,
@@ -242,7 +261,7 @@ impl<'a> FastxEncoderBuilder<'a> {
         let mut encoder = Encoder::new(writer, self.ordered)?;
         process(readers, n, interleaved, &mut encoder, self.threads)?;
         for group in groups {
-            let readers = open(&group, n, interleaved)?;
+            let readers = open(&group, n, interleaved, self.batch_size)?;
             if readers.iter().any(|r| r.format() != format) {
                 return Err(WriteError::MixedFastxFormats.into());
             }
@@ -250,29 +269,59 @@ impl<'a> FastxEncoderBuilder<'a> {
         }
         encoder.finish()?;
 
-        Ok(())
+        Ok(*encoder.totals.lock())
+    }
+}
+
+/// Records written and skipped by [`FastxEncoderBuilder::run`]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EncodeCounts {
+    /// Records written to the output
+    pub written: usize,
+    /// Records the writer's [`Policy`](crate::Policy) skipped
+    pub skipped: usize,
+}
+impl EncodeCounts {
+    /// Adds `other` into `self` and zeroes `other`.
+    fn drain(&mut self, other: &mut Self) {
+        self.written += other.written;
+        self.skipped += other.skipped;
+        *other = Self::default();
     }
 }
 
 /// Opens one group's readers.
-fn open(group: &[Source], n: usize, interleaved: bool) -> Result<Vec<fastx::Reader<BoxedRead>>> {
+fn open(
+    group: &[Source],
+    n: usize,
+    interleaved: bool,
+    batch_size: Option<usize>,
+) -> Result<Vec<fastx::Reader<BoxedRead>>> {
     let mut readers = group
         .iter()
         .map(|source| {
             match source {
                 Source::Stdin => ReaderBuilder::stdin(),
+                #[cfg(feature = "gcs")]
+                Source::Path(path) if path.starts_with("gs://") => {
+                    ReaderBuilder::gcs(path.to_string_lossy().as_ref())
+                }
                 Source::Path(path) => ReaderBuilder::path(path),
             }
             .build()
             .map_err(IntoBinseqError::into_binseq_error)
         })
         .collect::<Result<Vec<_>>>()?;
-    if interleaved && n > 2 {
-        // paraseq splits interleaved batches into whole records
-        let batch = paraseq::DEFAULT_MAX_RECORDS / n * n;
-        readers[0]
-            .set_batch_size(batch)
-            .map_err(IntoBinseqError::into_binseq_error)?;
+    let per_reader = if interleaved { n } else { 1 };
+    // paraseq splits interleaved batches into whole records
+    let batch = batch_size.map(|b| (b / per_reader).max(1) * per_reader);
+    let batch = batch.or((interleaved && n > 2).then(|| paraseq::DEFAULT_MAX_RECORDS / n * n));
+    if let Some(batch) = batch {
+        for reader in &mut readers {
+            reader
+                .set_batch_size(batch)
+                .map_err(IntoBinseqError::into_binseq_error)?;
+        }
     }
     Ok(readers)
 }
@@ -296,19 +345,20 @@ fn process(
     .map_err(IntoBinseqError::into_binseq_error)
 }
 
-/// Fills a record set with the reader's first batch; give it back with `reload`.
-fn peek(reader: &mut fastx::Reader<BoxedRead>) -> Result<fastx::RecordSet> {
-    let mut rset = reader.new_record_set();
+/// Records read ahead per segment, for lengths and codec decisions
+const SAMPLE_RECORDS: usize = 4096;
+
+/// Fills a record set with the reader's first [`SAMPLE_RECORDS`] spots (of `per_reader`
+/// records each); give it back with `reload`.
+fn peek(reader: &mut fastx::Reader<BoxedRead>, per_reader: usize) -> Result<fastx::RecordSet> {
+    let mut rset = reader.new_record_set_with_size(SAMPLE_RECORDS * per_reader);
     rset.fill(reader)
         .map_err(IntoBinseqError::into_binseq_error)?;
     Ok(rset)
 }
 
 /// Calls `f` with a record holding one segment per FASTX record.
-fn with_record<Rf: Record, T>(
-    records: &[Rf],
-    f: impl FnOnce(SequencingRecord) -> Result<T>,
-) -> Result<T> {
+fn with_record<Rf: Record, T>(records: &[Rf], f: impl FnOnce(SequencingRecord) -> T) -> T {
     // ponytail: two Vecs per record; only the sample and >2-segment paths come here
     let seqs: Vec<_> = records.iter().map(Record::seq).collect();
     let segments: Vec<_> = records
@@ -343,6 +393,10 @@ struct Encoder<'a> {
     ordered: bool,
     /// Turn of the CBQ block in `thread_writer` this thread still has to compress
     pending: Option<crate::cbq::DeferredTurn>,
+    /// This thread's counts since its last batch
+    counts: EncodeCounts,
+    /// Counts of every finished batch
+    totals: Arc<Mutex<EncodeCounts>>,
 }
 /// paraseq clones each worker from a template; a turn belongs to one thread, so clones start without one.
 impl Clone for Encoder<'_> {
@@ -352,6 +406,8 @@ impl Clone for Encoder<'_> {
             thread_writer: self.thread_writer.clone(),
             ordered: self.ordered,
             pending: None,
+            counts: EncodeCounts::default(),
+            totals: Arc::clone(&self.totals),
         }
     }
 }
@@ -365,7 +421,22 @@ impl<'a> Encoder<'a> {
             thread_writer,
             ordered,
             pending: None,
+            counts: EncodeCounts::default(),
+            totals: Arc::default(),
         })
+    }
+    /// Pushes a record into the thread-local writer, counting it as written or skipped.
+    fn push(&mut self, record: &SequencingRecord) -> paraseq::Result<()> {
+        let written = self
+            .thread_writer
+            .push(*record)
+            .map_err(IntoParaseqError::into_paraseq_error)?;
+        if written {
+            self.counts.written += 1;
+        } else {
+            self.counts.skipped += 1;
+        }
+        Ok(())
     }
     /// Finish the stream on the global writer
     pub fn finish(&mut self) -> Result<()> {
@@ -376,6 +447,7 @@ impl<'a> Encoder<'a> {
     /// hands its block encoding back to this thread (see `compress_pending`).
     fn flush_batch(&mut self) -> paraseq::Result<()> {
         self.compress_pending()?; // a no-op: on_batch_released did it
+        self.totals.lock().drain(&mut self.counts);
         let mut writer = self.writer.lock();
         match (&mut *writer, &mut self.thread_writer) {
             (BinseqWriter::Cbq(w), BinseqWriter::Cbq(t)) if self.ordered => {
@@ -402,6 +474,7 @@ impl<'a> Encoder<'a> {
     }
     fn complete_thread(&mut self) -> paraseq::Result<()> {
         self.compress_pending()?;
+        self.totals.lock().drain(&mut self.counts);
         self.writer
             .lock()
             .ingest(&mut self.thread_writer)
@@ -417,10 +490,7 @@ impl<Rf: Record> ParallelProcessor<Rf> for Encoder<'_> {
                 .opt_qual(record.qual())
                 .header(record.id()),
         );
-        self.thread_writer
-            .push(seq_record)
-            .map_err(IntoParaseqError::into_paraseq_error)?;
-        Ok(())
+        self.push(&seq_record)
     }
 
     fn on_batch_complete(&mut self) -> paraseq::Result<()> {
@@ -456,10 +526,7 @@ impl<Rf: Record> PairedParallelProcessor<Rf> for Encoder<'_> {
                     .header(record2.id()),
             );
 
-        self.thread_writer
-            .push(seq_record)
-            .map_err(IntoParaseqError::into_paraseq_error)?;
-        Ok(())
+        self.push(&seq_record)
     }
 
     fn on_batch_complete(&mut self) -> paraseq::Result<()> {
@@ -481,8 +548,7 @@ impl<Rf: Record> PairedParallelProcessor<Rf> for Encoder<'_> {
 
 impl<Rf: Record> MultiParallelProcessor<Rf> for Encoder<'_> {
     fn process_multi_record(&mut self, records: &[Rf]) -> paraseq::Result<()> {
-        with_record(records, |record| self.thread_writer.push(record).map(drop))
-            .map_err(IntoParaseqError::into_paraseq_error)
+        with_record(records, |record| self.push(&record))
     }
 
     fn on_batch_complete(&mut self) -> paraseq::Result<()> {
@@ -866,6 +932,34 @@ mod tests {
                 found: 1
             }))
         ));
+    }
+
+    /// `run` counts written and skipped records, across groups and with tiny batches.
+    #[test]
+    fn test_run_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let fq = dir.path().join("a.fq");
+        // the N record is skipped by BQ's IgnoreSequence policy
+        std::fs::write(
+            &fq,
+            "@a\nACGT\n+\nFFFF\n@b\nACNT\n+\nFFFF\n@c\nGGCC\n+\nFFFF\n",
+        )
+        .unwrap();
+        let counts = BinseqWriterBuilder::new(Format::Bq)
+            .policy(crate::Policy::IgnoreSequence)
+            .encode_fastx(Vec::new())
+            .input_groups([[&fq], [&fq]])
+            .batch_size(1)
+            .threads(2)
+            .run()
+            .unwrap();
+        assert_eq!(
+            counts,
+            EncodeCounts {
+                written: 4,
+                skipped: 2
+            }
+        );
     }
 
     /// Three FASTQ files and one file with the three interleaved encode the same records
