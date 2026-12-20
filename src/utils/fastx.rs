@@ -211,7 +211,8 @@ impl<'a> FastxEncoderBuilder<'a> {
         // a single input with more than one segment configured is interleaved
         let n = usize::from(self.builder.segments);
         let interleaved = width == 1 && n > 1;
-        let mut readers = open(&first, n, interleaved, self.batch_size)?;
+        // the read-ahead below uses the default batch; `batch_size` applies after it
+        let mut readers = open(&first, n, interleaved, None)?;
         let format = readers[0].format();
         if readers.iter().any(|r| r.format() != format) {
             return Err(WriteError::MixedFastxFormats.into());
@@ -221,11 +222,7 @@ impl<'a> FastxEncoderBuilder<'a> {
         }
 
         // Read ahead the first batch of records, for lengths and codec decisions.
-        let per_reader = if interleaved { n } else { 1 };
-        let mut sets: Vec<_> = readers
-            .iter_mut()
-            .map(|r| peek(r, per_reader))
-            .collect::<Result<_>>()?;
+        let mut sets: Vec<_> = readers.iter_mut().map(peek).collect::<Result<_>>()?;
         let slen = seq_len(&sets[0], 0)?;
         let xlen = match n {
             1 => 0,
@@ -256,6 +253,7 @@ impl<'a> FastxEncoderBuilder<'a> {
                 .reload(set)
                 .map_err(IntoBinseqError::into_binseq_error)?;
         }
+        set_batch_size(&mut readers, n, interleaved, self.batch_size)?;
 
         // Ordered: groups run one after another through one encoder, so output stays in
         // input order across groups. Unordered: all groups go to paraseq at once.
@@ -302,18 +300,30 @@ fn open(
             .map_err(IntoBinseqError::into_binseq_error)
         })
         .collect::<Result<Vec<_>>>()?;
+    set_batch_size(&mut readers, n, interleaved, batch_size)?;
+    Ok(readers)
+}
+
+/// Sets `batch_size` (or, for more than two interleaved segments, paraseq's default
+/// rounded to whole records) on `readers`.
+fn set_batch_size(
+    readers: &mut [fastx::Reader<BoxedRead>],
+    n: usize,
+    interleaved: bool,
+    batch_size: Option<usize>,
+) -> Result<()> {
     let per_reader = if interleaved { n } else { 1 };
     // paraseq splits interleaved batches into whole records
     let batch = batch_size.map(|b| (b / per_reader).max(1) * per_reader);
     let batch = batch.or((interleaved && n > 2).then(|| paraseq::DEFAULT_MAX_RECORDS / n * n));
     if let Some(batch) = batch {
-        for reader in &mut readers {
+        for reader in readers {
             reader
                 .set_batch_size(batch)
                 .map_err(IntoBinseqError::into_binseq_error)?;
         }
     }
-    Ok(readers)
+    Ok(())
 }
 
 /// Encodes the records of one or more groups into `encoder`, groups running concurrently.
@@ -346,13 +356,9 @@ fn process(
     .map_err(IntoBinseqError::into_binseq_error)
 }
 
-/// Records read ahead per segment, for lengths and codec decisions
-const SAMPLE_RECORDS: usize = 4096;
-
-/// Fills a record set with the reader's first [`SAMPLE_RECORDS`] spots (of `per_reader`
-/// records each); give it back with `reload`.
-fn peek(reader: &mut fastx::Reader<BoxedRead>, per_reader: usize) -> Result<fastx::RecordSet> {
-    let mut rset = reader.new_record_set_with_size(SAMPLE_RECORDS * per_reader);
+/// Fills a record set with the reader's first batch; give it back with `reload`.
+fn peek(reader: &mut fastx::Reader<BoxedRead>) -> Result<fastx::RecordSet> {
+    let mut rset = reader.new_record_set();
     rset.fill(reader)
         .map_err(IntoBinseqError::into_binseq_error)?;
     Ok(rset)
