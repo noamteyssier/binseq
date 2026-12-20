@@ -151,17 +151,7 @@ fn expected(cfg: &Cfg, r: &Rec) -> Rec {
         segs: r.segs[..n]
             .iter()
             .map(|s| Seg {
-                seq: s
-                    .seq
-                    .iter()
-                    .map(|&b| match b {
-                        b'a' => b'A',
-                        b'c' => b'C',
-                        b'g' => b'G',
-                        b't' => b'T',
-                        b => b,
-                    })
-                    .collect(),
+                seq: s.seq.clone(),
                 qual: if cfg.qualities {
                     s.qual.clone()
                 } else {

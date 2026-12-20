@@ -13,7 +13,8 @@
 //!
 //! Sequences are two-bit encoded and lossless by default: the positions of
 //! non-`ACGT` bytes are tracked in an Elias-Fano encoded column. When any such
-//! byte differs from `N`, the NChar column preserves the original bytes.
+//! byte differs from `N`, the NChar column preserves the original bytes. Lowercase
+//! (soft-masked) runs are kept as the Elias-Fano encoded positions where the case changes.
 //!
 //! ## Usage
 //!
@@ -84,6 +85,8 @@
 //! 6. `Quality` - quality scores (optional)
 //! 7. `NChar` - the original byte at each `NPos` position (only if any of them isn't `N`)
 //! 8. `Tags` - per-record tags as SAM/BAM aux bytes (only if any record in the block has tags)
+//! 9. `Mask` - Elias-Fano encoded positions where the sequence switches between upper and
+//!    lowercase, starting uppercase (only if the block has any lowercase)
 //!
 //! Each record has the same number of segments (a read, its mate, index reads), set in the
 //! file header ([`FileHeader::num_segments`](crate::cbq::FileHeader::num_segments)). The

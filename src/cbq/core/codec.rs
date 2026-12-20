@@ -29,6 +29,7 @@ use crate::error::CbqError;
 /// | `Quality` | concatenated quality scores (`nuclen` bytes) |
 /// | `NChar` | the original byte at each `NPos` position (column only present if any isn't `N`) |
 /// | `Tags` | `num_records` little-endian `u64` tag lengths, then the concatenated SAM/BAM aux bytes of each record (column only present if any record has tags) |
+/// | `Mask` | serialized Elias-Fano set of the positions where the sequence switches between upper and lowercase, starting uppercase (column only present if any byte is lowercase) |
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 #[non_exhaustive]
@@ -41,11 +42,12 @@ pub enum Attribute {
     Quality = 5,
     NChar = 6,
     Tags = 7,
+    Mask = 8,
 }
 
 impl Attribute {
     /// Number of attributes; also the bound on columns per block.
-    pub(crate) const COUNT: usize = 8;
+    pub(crate) const COUNT: usize = 9;
 
     /// All attributes in on-disk (ascending id) order.
     pub const ALL: [Self; Self::COUNT] = [
@@ -57,6 +59,7 @@ impl Attribute {
         Self::Quality,
         Self::NChar,
         Self::Tags,
+        Self::Mask,
     ];
 
     pub(crate) fn from_u8(id: u8) -> Option<Self> {
@@ -75,6 +78,7 @@ impl Attribute {
             Self::Quality => "quality",
             Self::NChar => "nchar",
             Self::Tags => "tags",
+            Self::Mask => "mask",
         }
     }
 }
@@ -93,7 +97,7 @@ impl std::fmt::Display for Attribute {
 ///
 /// - `SeqLen` is always decoded: every record's spans (and [`slen`](crate::BinseqRecord::slen))
 ///   come from it, and it validates the block's `nuclen`.
-/// - `Seq` pulls in `NPos` and `NChar`, so non-`ACGT` bytes are restored.
+/// - `Seq` pulls in `NPos`, `NChar` and `Mask`, so non-`ACGT` bytes and lowercase are restored.
 /// - `Headers` (any codec, including [`Codec::NameTok`]) and `Quality` need only the record
 ///   counts and `nuclen` of the block header and the paired flag of the file header, which are
 ///   always read.
@@ -132,7 +136,9 @@ impl AttributeSet {
     pub(crate) fn with_dependencies(self) -> Self {
         let mut bits = self.0 | 1 << Attribute::SeqLen as u8;
         if self.contains(Attribute::Seq) {
-            bits |= 1 << Attribute::NPos as u8 | 1 << Attribute::NChar as u8;
+            bits |= 1 << Attribute::NPos as u8
+                | 1 << Attribute::NChar as u8
+                | 1 << Attribute::Mask as u8;
         }
         Self(bits)
     }
@@ -427,7 +433,7 @@ mod tests {
         assert_eq!(
             attrs,
             [
-                "seq_len", "seq", "npos", "flags", "headers", "quality", "nchar", "tags"
+                "seq_len", "seq", "npos", "flags", "headers", "quality", "nchar", "tags", "mask"
             ]
         );
         let codecs: Vec<String> = (0..=4)
