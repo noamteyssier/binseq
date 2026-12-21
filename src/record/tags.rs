@@ -147,6 +147,25 @@ impl<'a> IntoIterator for &Tags<'a> {
 #[derive(Clone, Debug)]
 pub struct TagIter<'a>(&'a [u8]);
 
+impl<'a> TagIter<'a> {
+    /// The aux bytes of the tags not yet returned.
+    ///
+    /// One entry's stored bytes (key, type, value) are those that a call to `next` consumes:
+    ///
+    /// ```
+    /// let tags = binseq::Tags::parse(b"NMi\x01\0\0\0CBZACGT\0").unwrap();
+    /// let mut iter = tags.iter();
+    /// let before = iter.as_bytes();
+    /// iter.next();
+    /// let entry = &before[..before.len() - iter.as_bytes().len()];
+    /// assert_eq!(entry, b"NMi\x01\0\0\0");
+    /// ```
+    #[must_use]
+    pub const fn as_bytes(&self) -> &'a [u8] {
+        self.0
+    }
+}
+
 impl<'a> Iterator for TagIter<'a> {
     type Item = Tag<'a>;
 
@@ -452,6 +471,30 @@ mod tests {
         // hex strings, which TagBuf does not write, read like strings
         let hex = Tags::parse(b"XHH1AE3\0").unwrap();
         assert_eq!(hex.get(b"XH"), Some(TagValue::Hex(b"1AE3")));
+    }
+
+    #[test]
+    fn iter_as_bytes_delimits_entries() {
+        let entries = [
+            &b"NMi\x01\0\0\0"[..], // wider than TagBuf would write
+            b"CBZACGT-1\0",
+            b"XAAq",
+            b"fiBS\x02\0\0\0\x01\0\x02\0",
+        ];
+        let bytes = entries.concat();
+        let mut iter = Tags::parse(&bytes).unwrap().iter();
+        assert_eq!(iter.as_bytes(), bytes);
+        let mut found = Vec::new();
+        loop {
+            let before = iter.as_bytes();
+            if iter.next().is_none() {
+                break;
+            }
+            found.push(&before[..before.len() - iter.as_bytes().len()]);
+        }
+        assert_eq!(found, entries);
+        assert_eq!(found.concat(), bytes);
+        assert!(iter.as_bytes().is_empty());
     }
 
     #[test]
