@@ -153,23 +153,49 @@ impl<'a> Iterator for TagIter<'a> {
     fn next(&mut self) -> Option<Tag<'a>> {
         // the bytes were validated, so this stops only at the end
         let (key, ty, v, rest) = split_entry(self.0).ok()?;
+        let raw = &self.0[..self.0.len() - rest.len()];
         self.0 = rest;
         Some(Tag {
             key,
             value: TagValue::from_raw(ty, v),
+            raw,
         })
     }
 }
 
 /// One tag: a two-character key and its value.
-#[derive(Clone, Copy, Debug, PartialEq)]
+///
+/// Tags are equal when their keys and values are, whatever width an integer is stored in.
+#[derive(Clone, Copy, Debug)]
 pub struct Tag<'a> {
     pub key: [u8; 2],
     pub value: TagValue<'a>,
+    raw: &'a [u8],
 }
 
-/// A tag value. Integers of every width read as `Int`; [`Tag`]s keep their stored width
-/// in [`Tags::as_bytes`].
+impl<'a> Tag<'a> {
+    /// The tag's aux bytes (key, type and value), exactly as stored.
+    ///
+    /// ```
+    /// let tags = binseq::Tags::parse(b"NMi\x01\0\0\0CBZACGT\0").unwrap();
+    /// let nm = tags.iter().next().unwrap();
+    /// assert_eq!(nm.value, binseq::TagValue::Int(1));
+    /// assert_eq!(nm.as_bytes(), b"NMi\x01\0\0\0");
+    /// ```
+    #[must_use]
+    pub const fn as_bytes(&self) -> &'a [u8] {
+        self.raw
+    }
+}
+
+impl PartialEq for Tag<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && self.value == other.value
+    }
+}
+
+/// A tag value. Integers of every width read as `Int`; the stored width is
+/// in [`Tag::as_bytes`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TagValue<'a> {
     /// `A`
@@ -452,6 +478,26 @@ mod tests {
         // hex strings, which TagBuf does not write, read like strings
         let hex = Tags::parse(b"XHH1AE3\0").unwrap();
         assert_eq!(hex.get(b"XH"), Some(TagValue::Hex(b"1AE3")));
+    }
+
+    #[test]
+    fn tag_as_bytes_is_the_stored_entry() {
+        let entries = [
+            &b"NMi\x01\0\0\0"[..], // wider than TagBuf would write
+            b"CBZACGT-1\0",
+            b"XHH1AE3\0",
+            b"XAAq",
+            b"fiBS\x02\0\0\0\x01\0\x02\0",
+        ];
+        let bytes = entries.concat();
+        let tags = Tags::parse(&bytes).unwrap();
+        let found: Vec<_> = tags.iter().map(|t| t.as_bytes()).collect();
+        assert_eq!(found, entries);
+        // the stored width does not affect equality
+        let narrow = Tags::parse(b"NMC\x01").unwrap();
+        assert_eq!(tags.iter().next(), narrow.iter().next());
+        let other = Tags::parse(b"NMC\x02").unwrap();
+        assert_ne!(tags.iter().next(), other.iter().next());
     }
 
     #[test]
