@@ -218,5 +218,5 @@ records are then checked as in section 2, like tags read from any other codec.
 - Write: `SequencingRecord::tags(&[u8])` takes aux bytes, from a BAM record or from
   `TagBuf` (`push_char`, `push_int` (smallest width), `push_float`, `push_str`, `push_array`).
 - Read: `BinseqRecord::tags() -> Tags` (`iter`, `get(b"CB")`, `as_bytes`). It is empty for
-  BQ and VBQ.
+  BQ and VBQ. `Tag::as_bytes` is one tag exactly as stored, to copy it unchanged.
 - Tags-only decoding: `set_decode(AttributeSet::new(&[Attribute::Tags]))`.
