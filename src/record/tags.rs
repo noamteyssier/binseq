@@ -147,48 +147,55 @@ impl<'a> IntoIterator for &Tags<'a> {
 #[derive(Clone, Debug)]
 pub struct TagIter<'a>(&'a [u8]);
 
-impl<'a> TagIter<'a> {
-    /// The aux bytes of the tags not yet returned.
-    ///
-    /// One entry's stored bytes (key, type, value) are those that a call to `next` consumes:
-    ///
-    /// ```
-    /// let tags = binseq::Tags::parse(b"NMi\x01\0\0\0CBZACGT\0").unwrap();
-    /// let mut iter = tags.iter();
-    /// let before = iter.as_bytes();
-    /// iter.next();
-    /// let entry = &before[..before.len() - iter.as_bytes().len()];
-    /// assert_eq!(entry, b"NMi\x01\0\0\0");
-    /// ```
-    #[must_use]
-    pub const fn as_bytes(&self) -> &'a [u8] {
-        self.0
-    }
-}
-
 impl<'a> Iterator for TagIter<'a> {
     type Item = Tag<'a>;
 
     fn next(&mut self) -> Option<Tag<'a>> {
         // the bytes were validated, so this stops only at the end
         let (key, ty, v, rest) = split_entry(self.0).ok()?;
+        let raw = &self.0[..self.0.len() - rest.len()];
         self.0 = rest;
         Some(Tag {
             key,
             value: TagValue::from_raw(ty, v),
+            raw,
         })
     }
 }
 
 /// One tag: a two-character key and its value.
-#[derive(Clone, Copy, Debug, PartialEq)]
+///
+/// Tags are equal when their keys and values are, whatever width an integer is stored in.
+#[derive(Clone, Copy, Debug)]
 pub struct Tag<'a> {
     pub key: [u8; 2],
     pub value: TagValue<'a>,
+    raw: &'a [u8],
 }
 
-/// A tag value. Integers of every width read as `Int`; [`Tag`]s keep their stored width
-/// in [`Tags::as_bytes`].
+impl<'a> Tag<'a> {
+    /// The tag's aux bytes (key, type and value), exactly as stored.
+    ///
+    /// ```
+    /// let tags = binseq::Tags::parse(b"NMi\x01\0\0\0CBZACGT\0").unwrap();
+    /// let nm = tags.iter().next().unwrap();
+    /// assert_eq!(nm.value, binseq::TagValue::Int(1));
+    /// assert_eq!(nm.as_bytes(), b"NMi\x01\0\0\0");
+    /// ```
+    #[must_use]
+    pub const fn as_bytes(&self) -> &'a [u8] {
+        self.raw
+    }
+}
+
+impl PartialEq for Tag<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && self.value == other.value
+    }
+}
+
+/// A tag value. Integers of every width read as `Int`; the stored width is
+/// in [`Tag::as_bytes`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TagValue<'a> {
     /// `A`
@@ -474,27 +481,23 @@ mod tests {
     }
 
     #[test]
-    fn iter_as_bytes_delimits_entries() {
+    fn tag_as_bytes_is_the_stored_entry() {
         let entries = [
             &b"NMi\x01\0\0\0"[..], // wider than TagBuf would write
             b"CBZACGT-1\0",
+            b"XHH1AE3\0",
             b"XAAq",
             b"fiBS\x02\0\0\0\x01\0\x02\0",
         ];
         let bytes = entries.concat();
-        let mut iter = Tags::parse(&bytes).unwrap().iter();
-        assert_eq!(iter.as_bytes(), bytes);
-        let mut found = Vec::new();
-        loop {
-            let before = iter.as_bytes();
-            if iter.next().is_none() {
-                break;
-            }
-            found.push(&before[..before.len() - iter.as_bytes().len()]);
-        }
+        let tags = Tags::parse(&bytes).unwrap();
+        let found: Vec<_> = tags.iter().map(|t| t.as_bytes()).collect();
         assert_eq!(found, entries);
-        assert_eq!(found.concat(), bytes);
-        assert!(iter.as_bytes().is_empty());
+        // the stored width does not affect equality
+        let narrow = Tags::parse(b"NMC\x01").unwrap();
+        assert_eq!(tags.iter().next(), narrow.iter().next());
+        let other = Tags::parse(b"NMC\x02").unwrap();
+        assert_ne!(tags.iter().next(), other.iter().next());
     }
 
     #[test]
