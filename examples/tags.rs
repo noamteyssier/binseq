@@ -1,6 +1,9 @@
 //! Write paired CBQ records carrying SAM-style tags (a cell barcode, a UMI, an edit
 //! distance, ...), then read them back in parallel: look tags up by key, walk every tag
-//! of a record, and check each record's tags came back byte for byte.
+//! of a record, copy some of them, and check each record's tags came back byte for byte.
+//!
+//! BAM stores tags in the same encoding, so a BAM record's tags need no conversion. With
+//! `noodles`, for example, pass `bam_record.data().as_bytes()` to `SequencingRecord::tags`.
 //!
 //! ```sh
 //! cargo run --example tags
@@ -12,7 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use binseq::prelude::*;
 use binseq::write::{BinseqWriterBuilder, Format};
-use binseq::{Result, SequencingRecord, SequencingSegment, TagBuf, TagValue};
+use binseq::{Result, SequencingRecord, SequencingSegment, TagBuf, TagValue, Tags};
 
 const BARCODES: [&[u8]; 3] = [
     b"AAACCCAAGAAACACT",
@@ -71,6 +74,17 @@ impl ParallelProcessor for Barcodes {
                 };
                 println!("record 0: {} = {value}", String::from_utf8_lossy(&tag.key));
             }
+
+            // or copy them exactly as stored, here all but the UMI
+            let mut kept = Vec::new();
+            for tag in &tags {
+                if tag.key != *b"UB" {
+                    kept.extend_from_slice(tag.as_bytes());
+                }
+            }
+            let kept = Tags::parse(&kept)?; // ready for `SequencingRecord::tags`
+            assert_eq!(kept.get(b"UB"), None);
+            assert_eq!(kept.iter().count(), tags.iter().count() - 1);
         }
         Ok(())
     }
