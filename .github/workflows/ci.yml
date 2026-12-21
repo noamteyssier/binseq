@@ -77,5 +77,6 @@ jobs:
           cargo run --example write
           cargo run --example stream
           cargo run --example filter
+          cargo run --example tags
           cargo run --example encode_fastx -F paraseq
           for ext in bq vbq cbq; do cargo run --example read -- data/subset.$ext; done
